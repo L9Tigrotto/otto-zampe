@@ -1,3 +1,4 @@
+using System.Text;
 using MailKit;
 using MailKit.Net.Imap;
 using MailKit.Search;
@@ -107,8 +108,121 @@ public static class ImapScanner
     {
         var items = MessageSummaryItems.UniqueId | MessageSummaryItems.Envelope;
         if (includeGmailExtensions)
-            items |= MessageSummaryItems.GMailMessageId | MessageSummaryItems.GMailThreadId;
+            items |= MessageSummaryItems.GMailMessageId | MessageSummaryItems.GMailThreadId | MessageSummaryItems.GMailLabels;
         return new FetchRequest(items, HeaderNames);
+    }
+
+    // Decodes RFC 3501 modified UTF-7 (&...- and &-); leaves plain ASCII and already-decoded Unicode intact.
+    public static string DecodeImapUtf7(string value)
+    {
+        if (string.IsNullOrEmpty(value) || !value.Contains('&'))
+            return value;
+
+        var sb = new StringBuilder(value.Length);
+        int i = 0;
+        while (i < value.Length)
+        {
+            if (value[i] != '&')
+            {
+                sb.Append(value[i++]);
+                continue;
+            }
+
+            int dash = value.IndexOf('-', i + 1);
+            if (dash < 0)
+            {
+                sb.Append(value[i++]);
+                continue;
+            }
+
+            if (dash == i + 1)
+            {
+                sb.Append('&');
+                i = dash + 1;
+                continue;
+            }
+
+            if (TryDecodeModifiedBase64Utf16Be(value.AsSpan(i + 1, dash - i - 1), out var decoded))
+            {
+                sb.Append(decoded);
+                i = dash + 1;
+            }
+            else
+            {
+                sb.Append(value[i++]);
+            }
+        }
+
+        return sb.ToString();
+    }
+
+    private static bool TryDecodeModifiedBase64Utf16Be(ReadOnlySpan<char> encoded, out string decoded)
+    {
+        decoded = "";
+        if (encoded.Length == 0)
+            return false;
+
+        int maxBytes = (encoded.Length * 6) / 8;
+        if (maxBytes < 2 || (maxBytes % 2) != 0)
+            return false;
+
+        var bytes = new byte[maxBytes];
+        int bitBuffer = 0;
+        int bitCount = 0;
+        int byteIndex = 0;
+
+        foreach (char ch in encoded)
+        {
+            int sextet = ch switch
+            {
+                >= 'A' and <= 'Z' => ch - 'A',
+                >= 'a' and <= 'z' => ch - 'a' + 26,
+                >= '0' and <= '9' => ch - '0' + 52,
+                '+' => 62,
+                ',' => 63,
+                _ => -1
+            };
+
+            if (sextet < 0)
+                return false;
+
+            bitBuffer = (bitBuffer << 6) | sextet;
+            bitCount += 6;
+
+            if (bitCount >= 8)
+            {
+                bitCount -= 8;
+                bytes[byteIndex++] = (byte)((bitBuffer >> bitCount) & 0xFF);
+                bitBuffer &= (1 << bitCount) - 1;
+            }
+        }
+
+        // RFC 3501 requires unused trailing pad bits to be zero and complete UTF-16 code units.
+        if (bitBuffer != 0 || byteIndex == 0 || (byteIndex % 2) != 0)
+            return false;
+
+        decoded = Encoding.BigEndianUnicode.GetString(bytes, 0, byteIndex);
+        return true;
+    }
+
+    public static IReadOnlyList<string>? NormalizeGmailLabels(IEnumerable<string>? rawLabels)
+    {
+        if (rawLabels is null)
+            return null;
+
+        var result = new List<string>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var raw in rawLabels)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+                continue;
+
+            var decoded = DecodeImapUtf7(raw.Trim());
+            if (decoded.Length > 0 && seen.Add(decoded))
+                result.Add(decoded);
+        }
+
+        return result;
     }
 
     public static bool IsGmailHost(string? host)
@@ -306,13 +420,12 @@ public static class ImapScanner
         return cleaned.Trim('<', '>', '"', '\'', ' ');
     }
 
-    public static (List<ScannedMessage> Kept, int SkippedCount) FilterConversations(
+    public static List<ScannedMessage> ClassifyConversations(
         IReadOnlyList<ScannedMessage> messages,
-        IReadOnlyCollection<string> ownerAddresses,
-        bool includeConversations)
+        IReadOnlyCollection<string> ownerAddresses)
     {
-        if (includeConversations || messages.Count == 0)
-            return (messages.ToList(), 0);
+        if (messages.Count == 0)
+            return [];
 
         var owners = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var addr in ownerAddresses)
@@ -337,14 +450,33 @@ public static class ImapScanner
                 conversationThreads.Add(threadId);
         }
 
-        var kept = new List<ScannedMessage>(messages.Count);
-        var skipped = 0;
-
+        var classified = new List<ScannedMessage>(messages.Count);
         for (int i = 0; i < messages.Count; i++)
         {
             var m = messages[i];
-            var inConversationThread = m.GmailThreadId is ulong tid && tid != 0 && conversationThreads.Contains(tid);
-            if (directFlags[i] || inConversationThread)
+            var isConversation = directFlags[i]
+                || (m.GmailThreadId is ulong tid && tid != 0 && conversationThreads.Contains(tid));
+            classified.Add(m.IsConversation == isConversation ? m : m with { IsConversation = isConversation });
+        }
+
+        return classified;
+    }
+
+    public static (List<ScannedMessage> Kept, int SkippedCount) FilterConversations(
+        IReadOnlyList<ScannedMessage> messages,
+        IReadOnlyCollection<string> ownerAddresses,
+        bool includeConversations)
+    {
+        if (includeConversations || messages.Count == 0)
+            return (messages.ToList(), 0);
+
+        var classified = ClassifyConversations(messages, ownerAddresses);
+        var kept = new List<ScannedMessage>(classified.Count);
+        var skipped = 0;
+
+        foreach (var m in classified)
+        {
+            if (m.IsConversation)
                 skipped++;
             else
                 kept.Add(m);
@@ -361,6 +493,8 @@ public static class ImapScanner
         var from = ExtractEmailAddress(message.FromAddress);
         return from.Length > 0 && ownerAddresses.Contains(from);
     }
+
+    public static string NormalizeHeaderValue(string? value) => NormalizeHeaderToken(value);
 
     private static string NormalizeHeaderToken(string? value)
     {
@@ -519,6 +653,7 @@ public static class ImapScanner
                         {
                             var mailbox = summary.Envelope?.From?.Mailboxes.FirstOrDefault();
                             var fromAddress = mailbox?.Address ?? summary.Envelope?.From?.ToString() ?? "";
+                            var fromDisplay = string.IsNullOrWhiteSpace(mailbox?.Name) ? null : mailbox.Name.Trim();
                             var subject = summary.Envelope?.Subject ?? "";
                             var date = summary.Envelope?.Date;
                             var listUnsubscribe = summary.Headers?["List-Unsubscribe"];
@@ -528,6 +663,7 @@ public static class ImapScanner
                                 inReplyTo = summary.Envelope?.InReplyTo;
                             var references = summary.Headers?["References"];
                             var messageId = summary.Envelope?.MessageId;
+                            var gmailLabels = useGmailExtensions ? NormalizeGmailLabels(summary.GMailLabels) : null;
 
                             return new ScannedMessage(
                                 account.Name,
@@ -542,7 +678,10 @@ public static class ImapScanner
                                 GmailThreadId: useGmailExtensions ? summary.GMailThreadId : null,
                                 MessageId: string.IsNullOrWhiteSpace(messageId) ? null : messageId.Trim(),
                                 InReplyTo: string.IsNullOrWhiteSpace(inReplyTo) ? null : inReplyTo.Trim(),
-                                References: string.IsNullOrWhiteSpace(references) ? null : references.Trim());
+                                References: string.IsNullOrWhiteSpace(references) ? null : references.Trim(),
+                                FromDisplay: fromDisplay,
+                                UidValidity: folder.UidValidity,
+                                GmailLabels: gmailLabels);
                         }).ToList();
                     },
                     state,
@@ -572,11 +711,18 @@ public static class ImapScanner
 
         var deduped = DeduplicateMessages(rawResult.Messages);
         var ownerAddresses = GetOwnerAddresses(account);
-        var (kept, skippedConversations) = FilterConversations(deduped, ownerAddresses, options.IncludeConversations);
+        var classified = ClassifyConversations(deduped, ownerAddresses);
+        var kept = options.IncludeConversations
+            ? classified
+            : classified.Where(m => !m.IsConversation).ToList();
+        var skippedConversations = options.IncludeConversations
+            ? 0
+            : classified.Count - kept.Count;
 
         return rawResult with
         {
             Messages = kept,
+            PersistedMessages = classified,
             SkippedConversations = skippedConversations
         };
     }
@@ -632,6 +778,7 @@ public static class ImapScanner
                 var result = await scanSingleAccountAsync(account, trackingReporter, ct);
                 slots[index] = new AccountSlot(
                     result.Messages,
+                    result.PersistedMessages ?? result.Messages,
                     result.FolderProgress,
                     result.PendingStateUpdates,
                     accountErrors,
@@ -644,7 +791,7 @@ public static class ImapScanner
                 foreach (var folder in folders)
                     innerReporter.ReportFolderFailed(account.Name, folder, ex);
 
-                slots[index] = new AccountSlot([], [], [], accountErrors, HadError: true, SkippedConversations: 0);
+                slots[index] = new AccountSlot([], [], [], [], accountErrors, HadError: true, SkippedConversations: 0);
             }
         });
 
@@ -652,6 +799,7 @@ public static class ImapScanner
 
         // Merge slots in config order so reports, summary, errors, and state updates are deterministic.
         var allMessages = new List<ScannedMessage>();
+        var allPersistedMessages = new List<ScannedMessage>();
         var allProgress = new List<FolderProgress>();
         var allPendingUpdates = new List<PendingStateUpdate>();
         var allErrors = new List<ScanError>();
@@ -663,6 +811,7 @@ public static class ImapScanner
             if (slot is null)
                 continue;
             allMessages.AddRange(slot.Messages);
+            allPersistedMessages.AddRange(slot.PersistedMessages);
             allProgress.AddRange(slot.FolderProgress);
             allPendingUpdates.AddRange(slot.PendingStateUpdates);
             allErrors.AddRange(slot.Errors);
@@ -671,11 +820,19 @@ public static class ImapScanner
                 hadError = true;
         }
 
-        return new MultiAccountScanResult(allMessages, allProgress, allPendingUpdates, allErrors, hadError, skippedConversations);
+        return new MultiAccountScanResult(
+            allMessages,
+            allProgress,
+            allPendingUpdates,
+            allErrors,
+            hadError,
+            skippedConversations,
+            allPersistedMessages);
     }
 
     private sealed record AccountSlot(
         List<ScannedMessage> Messages,
+        List<ScannedMessage> PersistedMessages,
         List<FolderProgress> FolderProgress,
         List<PendingStateUpdate> PendingStateUpdates,
         List<ScanError> Errors,
@@ -809,7 +966,7 @@ public static class ImapScanner
                 : $"[{accountName}/{folderName}] Backfill: found {olderUids.Count} older message(s); scanning newest {toScan.Count}...");
 
             var (minUid, maxUid, fetchedCount) = await FetchInBatchesAsync(
-                accountName, folderName, reportFolder, toScan, fetchBatchAsync, results, log, "Backfill progress", reporter, cancellationToken);
+                accountName, folderName, reportFolder, uidValidity, toScan, fetchBatchAsync, results, log, "Backfill progress", reporter, cancellationToken);
 
             if (reachesStart)
                 log.WriteLine($"[{accountName}/{folderName}] Folder is fully covered.");
@@ -854,7 +1011,7 @@ public static class ImapScanner
 
             // Descending order on first run keeps [first_uid, last_uid] contiguous at the newest end if interrupted.
             var (minUid, maxUid, fetchedCount) = await FetchInBatchesAsync(
-                accountName, folderName, reportFolder, toScan, fetchBatchAsync, results, log, "Progress", reporter, cancellationToken);
+                accountName, folderName, reportFolder, uidValidity, toScan, fetchBatchAsync, results, log, "Progress", reporter, cancellationToken);
 
             reporter?.ReportFolderFinished(accountName, reportFolder);
             pendingUpdate = new PendingStateUpdate(accountName, folderName, uidValidity, minUid, maxUid, fetchedCount);
@@ -886,7 +1043,7 @@ public static class ImapScanner
 
         // Ascending order after first run ensures last_uid advances without gaps even if interrupted.
         var (newMinUid, newMaxUid, newFetchedCount) = await FetchInBatchesAsync(
-            accountName, folderName, reportFolder, newUids, fetchBatchAsync, results, log, "Progress", reporter, cancellationToken);
+            accountName, folderName, reportFolder, uidValidity, newUids, fetchBatchAsync, results, log, "Progress", reporter, cancellationToken);
 
         reporter?.ReportFolderFinished(accountName, reportFolder);
         pendingUpdate = new PendingStateUpdate(accountName, folderName, uidValidity, newMinUid, newMaxUid, newFetchedCount);
@@ -898,6 +1055,7 @@ public static class ImapScanner
         string accountName,
         string folderName,
         string reportFolder,
+        uint uidValidity,
         List<uint> uidsToScan,
         Func<IReadOnlyList<uint>, CancellationToken, Task<IReadOnlyList<ScannedMessage>>> fetchBatchAsync,
         List<ScannedMessage> results,
@@ -918,7 +1076,8 @@ public static class ImapScanner
             cancellationToken.ThrowIfCancellationRequested();
             var batch = uidsToScan.GetRange(offset, Math.Min(BatchSize, uidsToScan.Count - offset));
             var fetched = await fetchBatchAsync(batch, cancellationToken);
-            results.AddRange(fetched);
+            foreach (var msg in fetched)
+                results.Add(msg.UidValidity == 0 ? msg with { UidValidity = uidValidity } : msg);
             fetchedCount += fetched.Count;
 
             foreach (var uid in batch)

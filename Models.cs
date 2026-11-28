@@ -44,7 +44,11 @@ public sealed record ScannedMessage(
     ulong? GmailThreadId = null,
     string? MessageId = null,
     string? InReplyTo = null,
-    string? References = null);
+    string? References = null,
+    string? FromDisplay = null,
+    uint UidValidity = 0,
+    IReadOnlyList<string>? GmailLabels = null,
+    bool IsConversation = false);
 
 public sealed record FolderProgress(
     string Account,
@@ -77,7 +81,8 @@ public sealed record AccountScanResult(
     List<FolderProgress> FolderProgress,
     List<PendingStateUpdate> PendingStateUpdates,
     List<string> FailedFolders,
-    int SkippedConversations = 0);
+    int SkippedConversations = 0,
+    List<ScannedMessage>? PersistedMessages = null);
 
 public sealed record ScanError(
     string Scope,
@@ -90,7 +95,8 @@ public sealed record MultiAccountScanResult(
     List<PendingStateUpdate> PendingStateUpdates,
     List<ScanError> Errors,
     bool HadError,
-    int SkippedConversations = 0);
+    int SkippedConversations = 0,
+    List<ScannedMessage>? PersistedMessages = null);
 
 public sealed record CliOptions(
     string ConfigPath,
@@ -107,9 +113,24 @@ public sealed record CliOptions(
     bool ListFolders,
     string? AccountFilter,
     bool IncludeConversations,
-    string? Error)
+    string? Error,
+    bool Summary = false,
+    int Top = 30,
+    int MinCount = 1,
+    bool UnsubOnly = false,
+    string Sort = "count",
+    string? Format = null,
+    string? VerdictFilter = null,
+    bool Schema = false,
+    string? Query = null,
+    int Rows = 200,
+    string? SetVerdictAddress = null,
+    string? SetVerdictValue = null,
+    string? Note = null)
 {
     public const int MaxDefaultParallelism = 6;
+    public const int DefaultQueryRows = 200;
+    public const int MaxQueryRows = 2000;
 
     public static int ResolveParallelism(int? requested, int accountCount)
     {
@@ -139,6 +160,19 @@ public sealed record CliOptions(
         var listFolders = false;
         string? accountFilter = null;
         var includeConversations = false;
+        var summary = false;
+        var top = 30;
+        var minCount = 1;
+        var unsubOnly = false;
+        var sort = "count";
+        string? format = null;
+        string? verdictFilter = null;
+        var schema = false;
+        string? query = null;
+        var rows = DefaultQueryRows;
+        string? setVerdictAddress = null;
+        string? setVerdictValue = null;
+        string? note = null;
         string? argError = null;
 
         for (int i = 0; i < args.Length; i++)
@@ -189,6 +223,56 @@ public sealed record CliOptions(
                 case "--include-conversations":
                     includeConversations = true;
                     break;
+                case "--summary":
+                    summary = true;
+                    break;
+                case "--top" when i + 1 < args.Length:
+                    if (!int.TryParse(args[++i], out top) || top <= 0)
+                        argError ??= "--top must be a positive integer.";
+                    break;
+                case "--min-count" when i + 1 < args.Length:
+                    if (!int.TryParse(args[++i], out minCount) || minCount <= 0)
+                        argError ??= "--min-count must be a positive integer.";
+                    break;
+                case "--unsub-only":
+                    unsubOnly = true;
+                    break;
+                case "--sort" when i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal):
+                    sort = args[++i].Trim().ToLowerInvariant();
+                    if (sort is not ("count" or "recent"))
+                        argError ??= "--sort must be 'count' or 'recent'.";
+                    break;
+                case "--format" when i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal):
+                    format = args[++i].Trim().ToLowerInvariant();
+                    if (format is not ("table" or "md" or "json" or "compact"))
+                        argError ??= "--format must be 'table', 'md', 'json', or 'compact'.";
+                    break;
+                case "--verdict" when i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal):
+                    verdictFilter = args[++i].Trim().ToLowerInvariant();
+                    if (verdictFilter is not ("keep" or "junk" or "unsure" or "none"))
+                        argError ??= "--verdict must be 'keep', 'junk', 'unsure', or 'none'.";
+                    break;
+                case "--schema":
+                    schema = true;
+                    break;
+                case "--query" when i + 1 < args.Length:
+                    query = args[++i];
+                    break;
+                case "--rows" when i + 1 < args.Length:
+                    if (!int.TryParse(args[++i], out rows) || rows <= 0 || rows > MaxQueryRows)
+                        argError ??= $"--rows must be an integer between 1 and {MaxQueryRows}.";
+                    break;
+                case "--set-verdict" when i + 2 < args.Length:
+                    setVerdictAddress = args[++i];
+                    setVerdictValue = args[++i];
+                    break;
+                case "--set-verdict":
+                    argError ??= "--set-verdict requires <sender_address> and <keep|junk|unsure>.";
+                    i = args.Length;
+                    break;
+                case "--note" when i + 1 < args.Length:
+                    note = args[++i];
+                    break;
                 case "-h":
                 case "--help":
                     showHelp = true;
@@ -198,6 +282,9 @@ public sealed record CliOptions(
                     break;
             }
         }
+
+        if (argError is null && query is not null && format is "md")
+            argError = "--query supports --format compact, json, or table.";
 
         return new CliOptions(
             configPath,
@@ -214,7 +301,20 @@ public sealed record CliOptions(
             listFolders,
             accountFilter,
             includeConversations,
-            argError);
+            argError,
+            summary,
+            top,
+            minCount,
+            unsubOnly,
+            sort,
+            format,
+            verdictFilter,
+            schema,
+            query,
+            rows,
+            setVerdictAddress,
+            setVerdictValue,
+            note);
     }
 }
 

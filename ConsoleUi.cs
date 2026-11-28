@@ -419,6 +419,10 @@ public sealed class ConsoleUi
             _plainOut.WriteLine("Usage:");
             _plainOut.WriteLine("  dotnet run -- [--config accounts.json] [--account <name>] [--limit 2000] [--backfill] [--backfill-size 5000] [--parallel N] [--include-conversations] [--plain] [--verbose]");
             _plainOut.WriteLine("  dotnet run -- --list-folders [--config accounts.json] [--account <name>] [--parallel N] [--plain] [--verbose]");
+            _plainOut.WriteLine("  dotnet run -- --summary [--config accounts.json] [--account <name>] [--top 30] [--min-count 1] [--unsub-only] [--sort count|recent] [--verdict keep|junk|unsure|none] [--format table|md|json|compact] [--include-conversations] [--plain]");
+            _plainOut.WriteLine("  dotnet run -- --schema");
+            _plainOut.WriteLine("  dotnet run -- --query \"SELECT ...\" [--config accounts.json] [--rows 200] [--format compact|json|table] [--plain]");
+            _plainOut.WriteLine("  dotnet run -- --set-verdict <sender_address> <keep|junk|unsure> [--note \"text\"] [--config accounts.json] [--plain]");
             _plainOut.WriteLine("  dotnet run -- --set-password <account> [--config accounts.json] [--plain]");
             _plainOut.WriteLine("  dotnet run -- --delete-password <account> [--plain]");
             _plainOut.WriteLine("  dotnet run -- --list-passwords [--config accounts.json] [--plain]");
@@ -430,6 +434,10 @@ public sealed class ConsoleUi
             "[bold]Usage:[/]\n" +
             "  dotnet run -- [[--config accounts.json]] [[--account <name>]] [[--limit 2000]] [[--backfill]] [[--backfill-size 5000]] [[--parallel N]] [[--include-conversations]] [[--plain]] [[--verbose]]\n" +
             "  dotnet run -- --list-folders [[--config accounts.json]] [[--account <name>]] [[--parallel N]] [[--plain]] [[--verbose]]\n" +
+            "  dotnet run -- --summary [[--config accounts.json]] [[--account <name>]] [[--top 30]] [[--min-count 1]] [[--unsub-only]] [[--sort count|recent]] [[--verdict keep|junk|unsure|none]] [[--format table|md|json|compact]] [[--include-conversations]] [[--plain]]\n" +
+            "  dotnet run -- --schema\n" +
+            "  dotnet run -- --query \"SELECT ...\" [[--config accounts.json]] [[--rows 200]] [[--format compact|json|table]] [[--plain]]\n" +
+            "  dotnet run -- --set-verdict <sender_address> <keep|junk|unsure> [[--note \"text\"]] [[--config accounts.json]] [[--plain]]\n" +
             "  dotnet run -- --set-password <account> [[--config accounts.json]] [[--plain]]\n" +
             "  dotnet run -- --delete-password <account> [[--plain]]\n" +
             "  dotnet run -- --list-passwords [[--config accounts.json]] [[--plain]]"))
@@ -733,6 +741,166 @@ public sealed class ConsoleUi
 
         _out.MarkupLine($"[dim]Report:[/] [dim underline]{Markup.Escape(cleanPath)}[/]");
         _out.MarkupLine($"[dim]{elapsedLine}[/]");
+    }
+
+    public void WriteDatabaseSummaryTable(SummaryResult summary)
+    {
+        if (_plain)
+        {
+            if (summary.Senders.Count == 0)
+            {
+                _plainOut.WriteLine("No matching senders in database.");
+            }
+            else
+            {
+                _plainOut.WriteLine($"Top {summary.Senders.Count} of {summary.TotalMatchingSenders} sender(s):");
+                foreach (var row in summary.Senders)
+                {
+                    var unsub = row.HasListUnsubscribe ? "yes" : "no";
+                    var accounts = SanitizeForTerminal(string.Join(", ", row.Accounts));
+                    var dates = DatabaseQuery.FormatDateRange(row.FirstDate, row.LastDate);
+                    var labels = row.TopLabels.Count > 0 ? SanitizeForTerminal(string.Join(", ", row.TopLabels)) : "-";
+                    var verdict = string.IsNullOrWhiteSpace(row.Verdict) ? "-" : SanitizeForTerminal(row.Verdict);
+                    var subjects = row.SampleSubjects.Count > 0
+                        ? SanitizeForTerminal(string.Join("; ", row.SampleSubjects))
+                        : "(no subject)";
+                    _plainOut.WriteLine($"  {row.Count,6} | unsub:{unsub,-3} | {verdict,-6} | {SanitizeForTerminal(row.Sender)} | {accounts} | {dates} | {labels} | {subjects}");
+                }
+            }
+
+            foreach (var acc in summary.AccountTotals)
+            {
+                _plainOut.WriteLine($"Account {SanitizeForTerminal(acc.Account)}: {acc.IncludedMessages} message(s) ({acc.TotalMessages} total, {acc.SkippedConversations} conversation(s) skipped)");
+            }
+
+            _plainOut.WriteLine($"Totals: {summary.TotalIncludedMessages} message(s) across {summary.TotalMatchingSenders} matching sender(s); {summary.SkippedConversations} conversation(s) skipped.");
+
+            if (summary.LabelsSeen.Count > 0)
+            {
+                _plainOut.WriteLine("Labels seen:");
+                foreach (var label in summary.LabelsSeen)
+                    _plainOut.WriteLine($"  {label.Messages,6} | {SanitizeForTerminal(label.Label)}");
+            }
+            return;
+        }
+
+        if (summary.Senders.Count == 0)
+        {
+            _out.MarkupLine("[dim]No matching senders in database.[/]");
+        }
+        else
+        {
+            var table = new Table
+            {
+                Border = SummaryTableBorder(_out),
+                UseSafeBorder = true,
+                BorderStyle = new Style(Color.Grey)
+            };
+            table.AddColumn(new TableColumn("Sender"));
+            table.AddColumn(new TableColumn("Count").RightAligned());
+            table.AddColumn(new TableColumn("Unsub").Centered());
+            table.AddColumn(new TableColumn("Accounts"));
+            table.AddColumn(new TableColumn("Dates"));
+            table.AddColumn(new TableColumn("Labels"));
+            table.AddColumn(new TableColumn("Verdict").Centered());
+            table.AddColumn(new TableColumn("Sample Subjects"));
+
+            foreach (var row in summary.Senders)
+            {
+                var verdictMarkup = row.Verdict switch
+                {
+                    "keep" => "[green]keep[/]",
+                    "junk" => "[red]junk[/]",
+                    "unsure" => "[yellow]unsure[/]",
+                    _ => "[dim]-[/]"
+                };
+                var accountsText = EscapeMarkup(string.Join(", ", row.Accounts));
+                var datesText = EscapeMarkup(DatabaseQuery.FormatDateRange(row.FirstDate, row.LastDate));
+                var labelsText = row.TopLabels.Count > 0
+                    ? EscapeMarkup(string.Join(", ", row.TopLabels))
+                    : "[dim]-[/]";
+                var subjectsText = row.SampleSubjects.Count > 0
+                    ? EscapeMarkup(string.Join("; ", row.SampleSubjects))
+                    : "[dim](no subject)[/]";
+
+                table.AddRow(
+                    new Markup(EscapeMarkup(row.Sender)),
+                    new Markup(Markup.Escape(row.Count.ToString(CultureInfo.InvariantCulture))),
+                    new Markup(row.HasListUnsubscribe ? "[green]yes[/]" : "[dim]no[/]"),
+                    new Markup(accountsText),
+                    new Markup(datesText),
+                    new Markup(labelsText),
+                    new Markup(verdictMarkup),
+                    new Markup(subjectsText));
+            }
+
+            _out.Write(table);
+        }
+
+        foreach (var acc in summary.AccountTotals)
+        {
+            _out.MarkupLine(
+                $"[dim]Account[/] [bold]{EscapeMarkup(acc.Account)}[/]: [bold]{acc.IncludedMessages}[/] message(s) [dim]({acc.TotalMessages} total, {acc.SkippedConversations} conversation(s) skipped)[/]");
+        }
+
+        var topNote = summary.TotalMatchingSenders > summary.Senders.Count
+            ? $" [dim](top {summary.Senders.Count} shown)[/]"
+            : "";
+        _out.MarkupLine($"[bold]{summary.TotalIncludedMessages}[/] message(s) across [bold]{summary.TotalMatchingSenders}[/] matching sender(s){topNote}");
+        _out.MarkupLine($"[dim]{summary.SkippedConversations} conversation message(s) skipped[/]");
+
+        if (summary.LabelsSeen.Count > 0)
+        {
+            var labelTable = new Table
+            {
+                Title = new TableTitle("[bold]Labels Seen[/]"),
+                Border = SummaryTableBorder(_out),
+                UseSafeBorder = true,
+                BorderStyle = new Style(Color.Grey)
+            };
+            labelTable.AddColumn(new TableColumn("Label"));
+            labelTable.AddColumn(new TableColumn("Messages").RightAligned());
+
+            foreach (var label in summary.LabelsSeen)
+            {
+                labelTable.AddRow(
+                    new Markup(EscapeMarkup(label.Label)),
+                    new Markup(Markup.Escape(label.Messages.ToString(CultureInfo.InvariantCulture))));
+            }
+
+            _out.Write(labelTable);
+        }
+    }
+
+    public void WriteQueryTable(QueryResult result)
+    {
+        if (_plain)
+        {
+            _plainOut.Write(DatabaseQuery.FormatQueryCompact(result));
+            return;
+        }
+
+        var table = new Table
+        {
+            Border = SummaryTableBorder(_out),
+            UseSafeBorder = true,
+            BorderStyle = new Style(Color.Grey)
+        };
+
+        foreach (var col in result.Columns)
+            table.AddColumn(new TableColumn(EscapeMarkup(col)));
+
+        foreach (var row in result.Rows)
+        {
+            var cells = row
+                .Select(v => new Markup(EscapeMarkup(DatabaseQuery.FormatCellValue(v))))
+                .ToArray<IRenderable>();
+            table.AddRow(cells);
+        }
+
+        _out.Write(table);
+        if (result.Truncated)
+            _out.MarkupLine($"[yellow]truncated at {result.RowCap} rows[/]");
     }
 
     // Immutable snapshot swapped atomically on ProgressTask.Tag so the render thread never sees torn state.

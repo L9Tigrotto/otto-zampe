@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Microsoft.Data.Sqlite;
 using OttoZampe;
 
 var cli = CliOptions.Parse(args);
@@ -21,12 +22,131 @@ var commandCount =
     (cli.SetPasswordAccount is not null ? 1 : 0) +
     (cli.DeletePasswordAccount is not null ? 1 : 0) +
     (cli.ListPasswords ? 1 : 0) +
-    (cli.ListFolders ? 1 : 0);
+    (cli.ListFolders ? 1 : 0) +
+    (cli.Summary ? 1 : 0) +
+    (cli.Schema ? 1 : 0) +
+    (cli.Query is not null ? 1 : 0) +
+    (cli.SetVerdictAddress is not null ? 1 : 0);
 
 if (commandCount > 1)
 {
-    ui.WriteError("Specify only one of --set-password, --delete-password, --list-passwords, or --list-folders.");
+    ui.WriteError("Specify only one of --set-password, --delete-password, --list-passwords, --list-folders, --summary, --schema, --query, or --set-verdict.");
     return 1;
+}
+
+if (cli.Schema)
+{
+    Console.Out.WriteLine(DatabaseQuery.RenderSchema());
+    return 0;
+}
+
+if (cli.Summary)
+{
+    var (summaryStatePath, _) = ConfigLoader.ResolveOutputPaths(cli.ConfigPath);
+    if (!File.Exists(summaryStatePath))
+    {
+        ui.WriteError($"Database not found: {summaryStatePath}");
+        return 1;
+    }
+
+    try
+    {
+        var summaryOptions = new SummaryOptions(
+            AccountFilter: cli.AccountFilter,
+            Top: cli.Top,
+            MinCount: cli.MinCount,
+            UnsubOnly: cli.UnsubOnly,
+            Sort: cli.Sort,
+            IncludeConversations: cli.IncludeConversations,
+            VerdictFilter: cli.VerdictFilter);
+        var summaryResult = DatabaseQuery.LoadSummary(summaryStatePath, summaryOptions);
+        var format = cli.Format ?? "table";
+        switch (format)
+        {
+            case "compact":
+                Console.Out.Write(DatabaseQuery.FormatSummaryCompact(summaryResult));
+                break;
+            case "json":
+                Console.Out.WriteLine(DatabaseQuery.FormatSummaryJson(summaryResult));
+                break;
+            case "md":
+                Console.Out.Write(DatabaseQuery.FormatSummaryMarkdown(summaryResult));
+                break;
+            default:
+                ui.WriteDatabaseSummaryTable(summaryResult);
+                break;
+        }
+        return 0;
+    }
+    catch (SqliteException ex)
+    {
+        Console.Error.WriteLine(ex.Message);
+        return 1;
+    }
+    catch (Exception ex)
+    {
+        ui.WriteError(ex.Message, ex);
+        return 1;
+    }
+}
+
+if (cli.Query is not null)
+{
+    var (queryStatePath, _) = ConfigLoader.ResolveOutputPaths(cli.ConfigPath);
+    if (!File.Exists(queryStatePath))
+    {
+        Console.Error.WriteLine($"Database not found: {queryStatePath}");
+        return 1;
+    }
+
+    try
+    {
+        var queryResult = DatabaseQuery.ExecuteReadOnlyQuery(queryStatePath, cli.Query, cli.Rows);
+        var format = cli.Format ?? "compact";
+        switch (format)
+        {
+            case "json":
+                Console.Out.WriteLine(DatabaseQuery.FormatQueryJson(queryResult));
+                if (queryResult.Truncated)
+                    Console.Error.WriteLine($"truncated at {queryResult.RowCap} rows");
+                break;
+            case "table":
+                ui.WriteQueryTable(queryResult);
+                break;
+            default:
+                Console.Out.Write(DatabaseQuery.FormatQueryCompact(queryResult));
+                break;
+        }
+        return 0;
+    }
+    catch (SqliteException ex)
+    {
+        Console.Error.WriteLine(ex.Message);
+        return 1;
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine(ex.Message);
+        return 1;
+    }
+}
+
+if (cli.SetVerdictAddress is not null)
+{
+    var (verdictStatePath, _) = ConfigLoader.ResolveOutputPaths(cli.ConfigPath);
+    try
+    {
+        using var verdictStore = new StateStore(verdictStatePath, TextWriter.Null);
+        var record = verdictStore.SetVerdict(cli.SetVerdictAddress, cli.SetVerdictValue ?? "", cli.Note);
+        var noteSuffix = record.Note is null ? "" : $" ({record.Note})";
+        ui.WriteSuccess($"Verdict set: {record.SenderAddress} -> {record.Verdict}{noteSuffix}");
+        return 0;
+    }
+    catch (Exception ex)
+    {
+        ui.WriteError(ex.Message, ex);
+        return 1;
+    }
 }
 
 var resolver = new PasswordResolver(new WindowsCredentialStore());
@@ -312,7 +432,8 @@ try
             scanResult.FolderProgress,
             state,
             scanResult.PendingStateUpdates,
-            scanResult.SkippedConversations);
+            scanResult.SkippedConversations,
+            scanResult.PersistedMessages);
     }
     catch (Exception ex)
     {

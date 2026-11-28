@@ -158,10 +158,11 @@ public static class Reporter
         IReadOnlyList<FolderProgress>? folderProgress,
         StateStore state,
         IReadOnlyList<PendingStateUpdate> pendingUpdates,
-        int skippedConversations = 0)
+        int skippedConversations = 0,
+        IReadOnlyList<ScannedMessage>? messagesToPersist = null)
     {
         var path = WriteReport(reportsDir, generatedAt, messages, folderProgress, skippedConversations);
-        state.ApplyUpdates(pendingUpdates);
+        state.ApplyUpdates(pendingUpdates, messagesToPersist ?? messages);
         return path;
     }
 
