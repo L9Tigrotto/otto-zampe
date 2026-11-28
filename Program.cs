@@ -71,6 +71,7 @@ public static class CliDispatcher
             (cli.RebindCredentials ? 1 : 0) +
             (cli.ListFolders ? 1 : 0) +
             (cli.Summary ? 1 : 0) +
+            (cli.Evidence ? 1 : 0) +
             (cli.Schema ? 1 : 0) +
             (cli.Query is not null ? 1 : 0) +
             (cli.SetVerdictAddress is not null ? 1 : 0);
@@ -96,11 +97,11 @@ public static class CliDispatcher
                 || cli.RebindCredentials
                 || cli.ListFolders)
             {
-                ui.WriteError("Command is not allowed in agent mode. Allowed: --schema, --query, --summary, --set-verdict, --help.");
+                ui.WriteError("Command is not allowed in agent mode. Allowed: --schema, --query, --summary, --evidence, --set-verdict, --help.");
                 return AgentBlockedExitCode;
             }
 
-            if ((cli.Summary || cli.Query is not null) && cli.Format is "table" or "md")
+            if ((cli.Summary || cli.Query is not null || cli.Evidence) && cli.Format is "table" or "md")
             {
                 ui.WriteError($"--format {cli.Format} is not allowed in agent mode. Use compact or json.");
                 return AgentBlockedExitCode;
@@ -121,7 +122,7 @@ public static class CliDispatcher
 
             if (commandCount == 0)
             {
-                ui.WriteError("Scanning is not allowed in agent mode. Allowed: --schema, --query, --summary, --set-verdict, --help.");
+                ui.WriteError("Scanning is not allowed in agent mode. Allowed: --schema, --query, --summary, --evidence, --set-verdict, --help.");
                 return AgentBlockedExitCode;
             }
         }
@@ -141,7 +142,7 @@ public static class CliDispatcher
 
         if (commandCount > 1)
         {
-            ui.WriteError("Specify only one of --set-password, --delete-password, --list-passwords, --rebind-credentials, --list-folders, --summary, --schema, --query, or --set-verdict.");
+            ui.WriteError("Specify only one of --set-password, --delete-password, --list-passwords, --rebind-credentials, --list-folders, --summary, --evidence, --schema, --query, or --set-verdict.");
             return 1;
         }
 
@@ -189,6 +190,52 @@ public static class CliDispatcher
                         break;
                     default:
                         ui.WriteDatabaseSummaryTable(summaryResult);
+                        break;
+                }
+                return 0;
+            }
+            catch (SqliteException ex)
+            {
+                errWriter.WriteLine(ex.Message);
+                return 1;
+            }
+            catch (Exception ex)
+            {
+                ui.WriteError(ex.Message, ex);
+                return 1;
+            }
+        }
+
+        if (cli.Evidence)
+        {
+            var evidenceStatePath = ResolveDbPath();
+            if (!File.Exists(evidenceStatePath))
+            {
+                ui.WriteError($"Database not found: {evidenceStatePath}");
+                return 1;
+            }
+
+            try
+            {
+                var evidenceOptions = new EvidenceOptions(
+                    AccountFilter: cli.AccountFilter,
+                    Top: cli.Top,
+                    Offset: cli.Offset,
+                    MinCount: cli.MinCountSpecified ? cli.MinCount : CliOptions.DefaultEvidenceMinCount,
+                    Unverdicted: cli.Unverdicted,
+                    VerdictFilter: cli.VerdictFilter);
+                var evidenceResult = DatabaseQuery.LoadEvidence(evidenceStatePath, evidenceOptions);
+                var format = cli.Format ?? "compact";
+                switch (format)
+                {
+                    case "json":
+                        outWriter.WriteLine(DatabaseQuery.FormatEvidenceJson(evidenceResult));
+                        break;
+                    case "table":
+                        ui.WriteEvidenceTable(evidenceResult);
+                        break;
+                    default:
+                        outWriter.Write(DatabaseQuery.FormatEvidenceCompact(evidenceResult));
                         break;
                 }
                 return 0;

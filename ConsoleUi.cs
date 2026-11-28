@@ -511,11 +511,12 @@ public sealed class ConsoleUi
             _plainOut.WriteLine("Usage:");
             _plainOut.WriteLine("  dotnet run -- [--config accounts.json] [--account <name>] [--limit 2000] [--backfill] [--backfill-size 5000] [--parallel N] [--include-conversations] [--plain] [--verbose]");
             _plainOut.WriteLine("  dotnet run -- --list-folders [--config accounts.json] [--account <name>] [--parallel N] [--plain] [--verbose]");
-            _plainOut.WriteLine("  dotnet run -- --summary [--config accounts.json] [--account <name>] [--top 30] [--min-count 1] [--unsub-only] [--sort count|recent] [--verdict keep|junk|unsure|none|agent|human] [--format table|md|json|compact] [--include-conversations] [--plain]");
+            _plainOut.WriteLine("  dotnet run -- --summary [--config accounts.json] [--account <name>] [--top 30] [--min-count 1] [--unsub-only] [--sort count|recent] [--verdict keep|junk|unsure|mixed|none|agent|human] [--format table|md|json|compact] [--include-conversations] [--plain]");
+            _plainOut.WriteLine("  dotnet run -- --evidence [--config accounts.json] [--account <name>] [--top 30] [--offset 0] [--min-count 3] [--unverdicted] [--verdict keep|junk|unsure|mixed|none] [--format compact|json|table] [--plain]");
             _plainOut.WriteLine("  dotnet run -- --schema");
             _plainOut.WriteLine("  dotnet run -- --query \"SELECT ...\" [--config accounts.json] [--rows 200] [--format compact|json|table] [--plain]");
-            _plainOut.WriteLine("  dotnet run -- --set-verdict <sender_address> <keep|junk|unsure> [--note \"text\"] [--force] [--config accounts.json] [--plain]");
-            _plainOut.WriteLine("  dotnet run -- --agent <command> (or OTTOZAMPE_AGENT=1; allows --schema, --query, --summary, --set-verdict, --help)");
+            _plainOut.WriteLine("  dotnet run -- --set-verdict <sender_address> <keep|junk|unsure|mixed> [--note \"text\"] [--force] [--config accounts.json] [--plain]");
+            _plainOut.WriteLine("  dotnet run -- --agent <command> (or OTTOZAMPE_AGENT=1; allows --schema, --query, --summary, --evidence, --set-verdict, --help)");
             _plainOut.WriteLine("  dotnet run -- --set-password <account> [--config accounts.json] [--plain]");
             _plainOut.WriteLine("  dotnet run -- --delete-password <account> [--plain]");
             _plainOut.WriteLine("  dotnet run -- --list-passwords [--config accounts.json] [--plain]");
@@ -528,11 +529,12 @@ public sealed class ConsoleUi
             "[bold]Usage:[/]\n" +
             "  dotnet run -- [[--config accounts.json]] [[--account <name>]] [[--limit 2000]] [[--backfill]] [[--backfill-size 5000]] [[--parallel N]] [[--include-conversations]] [[--plain]] [[--verbose]]\n" +
             "  dotnet run -- --list-folders [[--config accounts.json]] [[--account <name>]] [[--parallel N]] [[--plain]] [[--verbose]]\n" +
-            "  dotnet run -- --summary [[--config accounts.json]] [[--account <name>]] [[--top 30]] [[--min-count 1]] [[--unsub-only]] [[--sort count|recent]] [[--verdict keep|junk|unsure|none|agent|human]] [[--format table|md|json|compact]] [[--include-conversations]] [[--plain]]\n" +
+            "  dotnet run -- --summary [[--config accounts.json]] [[--account <name>]] [[--top 30]] [[--min-count 1]] [[--unsub-only]] [[--sort count|recent]] [[--verdict keep|junk|unsure|mixed|none|agent|human]] [[--format table|md|json|compact]] [[--include-conversations]] [[--plain]]\n" +
+            "  dotnet run -- --evidence [[--config accounts.json]] [[--account <name>]] [[--top 30]] [[--offset 0]] [[--min-count 3]] [[--unverdicted]] [[--verdict keep|junk|unsure|mixed|none]] [[--format compact|json|table]] [[--plain]]\n" +
             "  dotnet run -- --schema\n" +
             "  dotnet run -- --query \"SELECT ...\" [[--config accounts.json]] [[--rows 200]] [[--format compact|json|table]] [[--plain]]\n" +
-            "  dotnet run -- --set-verdict <sender_address> <keep|junk|unsure> [[--note \"text\"]] [[--force]] [[--config accounts.json]] [[--plain]]\n" +
-            "  dotnet run -- --agent <command> (or OTTOZAMPE_AGENT=1; allows --schema, --query, --summary, --set-verdict, --help)\n" +
+            "  dotnet run -- --set-verdict <sender_address> <keep|junk|unsure|mixed> [[--note \"text\"]] [[--force]] [[--config accounts.json]] [[--plain]]\n" +
+            "  dotnet run -- --agent <command> (or OTTOZAMPE_AGENT=1; allows --schema, --query, --summary, --evidence, --set-verdict, --help)\n" +
             "  dotnet run -- --set-password <account> [[--config accounts.json]] [[--plain]]\n" +
             "  dotnet run -- --delete-password <account> [[--plain]]\n" +
             "  dotnet run -- --list-passwords [[--config accounts.json]] [[--plain]]\n" +
@@ -910,16 +912,7 @@ public sealed class ConsoleUi
 
             foreach (var row in summary.Senders)
             {
-                var isAgentProposed = !string.IsNullOrWhiteSpace(row.Verdict)
-                    && !string.Equals(row.ApprovedBy, "human", StringComparison.OrdinalIgnoreCase);
-                var agentTag = isAgentProposed ? "[dim](agent)[/]" : "";
-                var verdictMarkup = row.Verdict switch
-                {
-                    "keep" => $"[green]keep[/]{agentTag}",
-                    "junk" => $"[red]junk[/]{agentTag}",
-                    "unsure" => $"[yellow]unsure[/]{agentTag}",
-                    _ => "[dim]-[/]"
-                };
+                var verdictMarkup = FormatVerdictMarkup(row.Verdict, row.ApprovedBy);
                 var accountsText = EscapeMarkup(string.Join(", ", row.Accounts));
                 var datesText = EscapeMarkup(DatabaseQuery.FormatDateRange(row.FirstDate, row.LastDate));
                 var labelsText = row.TopLabels.Count > 0
@@ -976,6 +969,88 @@ public sealed class ConsoleUi
 
             _out.Write(labelTable);
         }
+    }
+
+    private static string FormatVerdictMarkup(string? verdict, string? approvedBy)
+    {
+        var isAgentProposed = !string.IsNullOrWhiteSpace(verdict)
+            && !string.Equals(approvedBy, "human", StringComparison.OrdinalIgnoreCase);
+        var agentTag = isAgentProposed ? "[dim](agent)[/]" : "";
+        return verdict switch
+        {
+            "keep" => $"[green]keep[/]{agentTag}",
+            "junk" => $"[red]junk[/]{agentTag}",
+            "unsure" => $"[yellow]unsure[/]{agentTag}",
+            "mixed" => $"[cyan]mixed[/]{agentTag}",
+            _ => "[dim]-[/]"
+        };
+    }
+
+    public void WriteEvidenceTable(EvidenceResult evidence)
+    {
+        if (_plain)
+        {
+            _plainOut.Write(DatabaseQuery.FormatEvidenceCompact(evidence));
+            return;
+        }
+
+        _out.MarkupLine($"[dim]{Markup.Escape(DatabaseQuery.UntrustedCompactHeader)}[/]");
+        if (evidence.Senders.Count == 0)
+        {
+            _out.MarkupLine("[dim]No matching senders in database.[/]");
+        }
+        else
+        {
+            var table = new Table
+            {
+                Border = SummaryTableBorder(_out),
+                UseSafeBorder = true,
+                BorderStyle = new Style(Color.Grey)
+            };
+            table.AddColumn(new TableColumn("Sender"));
+            table.AddColumn(new TableColumn("Msgs").RightAligned());
+            table.AddColumn(new TableColumn("Accts").RightAligned());
+            table.AddColumn(new TableColumn("Dates"));
+            table.AddColumn(new TableColumn("UniqSubj").RightAligned());
+            table.AddColumn(new TableColumn("Unsub%").RightAligned());
+            table.AddColumn(new TableColumn("Conv").RightAligned());
+            table.AddColumn(new TableColumn("Imp%").RightAligned());
+            table.AddColumn(new TableColumn("Tx").RightAligned());
+            table.AddColumn(new TableColumn("Promo").RightAligned());
+            table.AddColumn(new TableColumn("Verdict").Centered());
+            table.AddColumn(new TableColumn("Tx Samples"));
+            table.AddColumn(new TableColumn("Other Samples"));
+
+            foreach (var row in evidence.Senders)
+            {
+                var txText = row.SampleTransactionalSubjects.Count > 0
+                    ? EscapeMarkup(string.Join("; ", row.SampleTransactionalSubjects))
+                    : "[dim]-[/]";
+                var otherText = row.SampleOtherSubjects.Count > 0
+                    ? EscapeMarkup(string.Join("; ", row.SampleOtherSubjects))
+                    : "[dim]-[/]";
+
+                table.AddRow(
+                    new Markup(EscapeMarkup(row.SenderAddress)),
+                    new Markup(Markup.Escape(row.Count.ToString(CultureInfo.InvariantCulture))),
+                    new Markup(Markup.Escape(row.AccountCount.ToString(CultureInfo.InvariantCulture))),
+                    new Markup(EscapeMarkup(DatabaseQuery.FormatDateRange(row.FirstDate, row.LastDate))),
+                    new Markup(Markup.Escape(row.DistinctSubjectCount.ToString(CultureInfo.InvariantCulture))),
+                    new Markup(Markup.Escape($"{row.UnsubscribePercent}%")),
+                    new Markup(Markup.Escape(row.ConversationCount.ToString(CultureInfo.InvariantCulture))),
+                    new Markup(Markup.Escape($"{row.ImportantLabelPercent}%")),
+                    new Markup(Markup.Escape(row.TransactionalCount.ToString(CultureInfo.InvariantCulture))),
+                    new Markup(Markup.Escape(row.PromotionalCount.ToString(CultureInfo.InvariantCulture))),
+                    new Markup(FormatVerdictMarkup(row.Verdict, row.ApprovedBy)),
+                    new Markup(txText),
+                    new Markup(otherText));
+            }
+
+            _out.Write(table);
+        }
+
+        _out.MarkupLine(
+            $"[dim]Showing {evidence.Senders.Count} of {evidence.TotalMatchingSenders} matching sender(s) (offset {evidence.Offset}, top {evidence.Top}, min_count {evidence.MinCount})[/]");
     }
 
     public void WriteQueryTable(QueryResult result)

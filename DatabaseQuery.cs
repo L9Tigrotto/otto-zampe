@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using Microsoft.Data.Sqlite;
 using SQLitePCL;
 
@@ -53,6 +54,39 @@ public sealed record QueryResult(
     int RowCap,
     bool TruncatedByOutputLimit = false);
 
+public sealed record EvidenceOptions(
+    string? AccountFilter = null,
+    int Top = CliOptions.DefaultEvidenceTop,
+    int Offset = 0,
+    int MinCount = CliOptions.DefaultEvidenceMinCount,
+    bool Unverdicted = false,
+    string? VerdictFilter = null);
+
+public sealed record SenderEvidenceRow(
+    [property: JsonPropertyName("sender_address")] string SenderAddress,
+    [property: JsonPropertyName("count")] int Count,
+    [property: JsonPropertyName("account_count")] int AccountCount,
+    [property: JsonPropertyName("first_date")] string? FirstDate,
+    [property: JsonPropertyName("last_date")] string? LastDate,
+    [property: JsonPropertyName("distinct_subject_count")] int DistinctSubjectCount,
+    [property: JsonPropertyName("unsubscribe_percent")] int UnsubscribePercent,
+    [property: JsonPropertyName("conversation_count")] int ConversationCount,
+    [property: JsonPropertyName("important_label_percent")] int ImportantLabelPercent,
+    [property: JsonPropertyName("transactional_count")] int TransactionalCount,
+    [property: JsonPropertyName("promotional_count")] int PromotionalCount,
+    [property: JsonPropertyName("sample_transactional_subjects")] IReadOnlyList<string> SampleTransactionalSubjects,
+    [property: JsonPropertyName("sample_other_subjects")] IReadOnlyList<string> SampleOtherSubjects,
+    [property: JsonPropertyName("verdict")] string? Verdict,
+    [property: JsonPropertyName("verdict_source")] string? VerdictSource = null,
+    [property: JsonPropertyName("approved_by")] string? ApprovedBy = null);
+
+public sealed record EvidenceResult(
+    IReadOnlyList<SenderEvidenceRow> Senders,
+    int TotalMatchingSenders,
+    int Offset,
+    int Top,
+    int MinCount);
+
 public static class DatabaseQuery
 {
     public const int DefaultQueryTimeoutSeconds = 10;
@@ -63,7 +97,13 @@ public static class DatabaseQuery
     public const int SummaryMaxSampleSubjects = 2;
     public const int SummaryMaxTopLabels = 5;
     public const int SummaryMaxLabelsSeen = 20;
+    public const int EvidenceSubjectMaxLength = 80;
+    public const int EvidenceMaxTransactionalSamples = 3;
+    public const int EvidenceMaxOtherSamples = 2;
     public const int MaxSqlValueLength = 65_536;
+
+    private static readonly Regex DigitsRegex = new(@"\d+", RegexOptions.Compiled);
+    private static readonly Regex WhitespaceRegex = new(@"\s+", RegexOptions.Compiled);
     public const long SoftHeapLimitBytes = 64L * 1024 * 1024;
     public const int MaxQueryColumns = 64;
     public const int MaxQueryOutputChars = 200_000;
@@ -154,30 +194,48 @@ public static class DatabaseQuery
         }
     }
 
-    public static SummaryResult LoadSummary(string dbPath, SummaryOptions options)
+    public static string NormalizeSubjectForDistinct(string? subject)
     {
-        using var connection = OpenReadOnlyConnection(dbPath);
+        var clean = ConsoleUi.SanitizeForTerminal(subject);
+        if (clean.Length == 0)
+            return "";
+        var collapsedDigits = DigitsRegex.Replace(clean, "#");
+        return WhitespaceRegex.Replace(collapsedDigits, " ").Trim().ToLowerInvariant();
+    }
 
-        var verdicts = LoadVerdicts(connection);
+    private static int ComputePercent(int part, int total) =>
+        total <= 0 ? 0 : (int)Math.Round(100.0 * part / total, MidpointRounding.AwayFromZero);
+
+    private static bool MatchesVerdictFilter(VerdictRecord? verdictRecord, string? filter)
+    {
+        if (filter is null)
+            return true;
+
+        if (string.Equals(filter, "none", StringComparison.OrdinalIgnoreCase))
+            return verdictRecord is null;
+        if (string.Equals(filter, "human", StringComparison.OrdinalIgnoreCase))
+            return verdictRecord is not null && verdictRecord.IsHumanApproved;
+        if (string.Equals(filter, "agent", StringComparison.OrdinalIgnoreCase))
+            return verdictRecord is not null && !verdictRecord.IsHumanApproved;
+
+        return string.Equals(verdictRecord?.Verdict, filter, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static (List<StoredMessageRow> Rows, HashSet<(string Account, string ThreadId)> ConversationThreads) ReadStoredMessages(
+        SqliteConnection connection,
+        string? accountFilter)
+    {
         var useUniqueView = ObjectExists(connection, "view", "messages_unique");
         if (!useUniqueView && !TableExists(connection, "messages"))
-        {
-            return new SummaryResult([], 0, 0, 0, [], []);
-        }
+            return ([], new HashSet<(string, string)>(AccountThreadComparer.Instance));
 
         var sourceName = useUniqueView ? "messages_unique" : "messages";
-        var accountStats = new Dictionary<string, AccountAccumulator>(StringComparer.OrdinalIgnoreCase);
-        var labelTotals = new Dictionary<string, int>(StringComparer.Ordinal);
-        var senderBuckets = new Dictionary<string, SenderAccumulator>(StringComparer.Ordinal);
-        int skippedConversations = 0;
-        int totalIncludedMessages = 0;
-
         var rowsRead = new List<StoredMessageRow>();
         var conversationThreads = new HashSet<(string Account, string ThreadId)>(AccountThreadComparer.Instance);
 
         using var cmd = connection.CreateCommand();
         cmd.CommandTimeout = DefaultQueryTimeoutSeconds;
-        cmd.CommandText = options.AccountFilter is null
+        cmd.CommandText = accountFilter is null
             ? $"""
                SELECT account, sender_address, subject, date, has_list_unsubscribe, list_id, has_in_reply_to, gm_thread_id, is_conversation, labels
                FROM {sourceName}
@@ -189,47 +247,63 @@ public static class DatabaseQuery
                WHERE LOWER(account) = LOWER($account)
                ORDER BY COALESCE(date, '') DESC, uid DESC;
                """;
-        if (options.AccountFilter is not null)
-            cmd.Parameters.AddWithValue("$account", options.AccountFilter.Trim());
+        if (accountFilter is not null)
+            cmd.Parameters.AddWithValue("$account", accountFilter.Trim());
 
-        using (var reader = cmd.ExecuteReader())
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
         {
-            while (reader.Read())
+            var account = ConsoleUi.SanitizeForTerminal(reader.GetString(0));
+            var rawSender = reader.GetString(1);
+            var normalizedSender = StateStore.NormalizeSenderAddress(rawSender);
+            var sender = normalizedSender.Length == 0 ? "(unknown)" : normalizedSender;
+            var subject = reader.IsDBNull(2) ? "" : reader.GetString(2);
+            var date = reader.IsDBNull(3) ? null : ConsoleUi.SanitizeForTerminal(reader.GetString(3));
+            var hasUnsub = reader.GetInt64(4) != 0;
+            var listId = reader.IsDBNull(5) ? null : reader.GetString(5);
+            var hasInReplyTo = reader.GetInt64(6) != 0;
+            var gmThreadId = reader.IsDBNull(7) ? null : reader.GetString(7);
+            var storedIsConversation = reader.GetInt64(8) != 0;
+            var rawLabels = reader.IsDBNull(9) ? null : reader.GetString(9);
+
+            var hasListSignal = hasUnsub || ImapScanner.HasHeaderValue(listId);
+            if (!hasListSignal
+                && (hasInReplyTo || storedIsConversation)
+                && !string.IsNullOrWhiteSpace(gmThreadId))
             {
-                var account = ConsoleUi.SanitizeForTerminal(reader.GetString(0));
-                var rawSender = reader.GetString(1);
-                var normalizedSender = StateStore.NormalizeSenderAddress(rawSender);
-                var sender = normalizedSender.Length == 0 ? "(unknown)" : normalizedSender;
-                var subject = reader.IsDBNull(2) ? "" : reader.GetString(2);
-                var date = reader.IsDBNull(3) ? null : ConsoleUi.SanitizeForTerminal(reader.GetString(3));
-                var hasUnsub = reader.GetInt64(4) != 0;
-                var listId = reader.IsDBNull(5) ? null : reader.GetString(5);
-                var hasInReplyTo = reader.GetInt64(6) != 0;
-                var gmThreadId = reader.IsDBNull(7) ? null : reader.GetString(7);
-                var storedIsConversation = reader.GetInt64(8) != 0;
-                var rawLabels = reader.IsDBNull(9) ? null : reader.GetString(9);
-
-                var hasListSignal = hasUnsub || ImapScanner.HasHeaderValue(listId);
-                if (!hasListSignal
-                    && (hasInReplyTo || storedIsConversation)
-                    && !string.IsNullOrWhiteSpace(gmThreadId))
-                {
-                    conversationThreads.Add((account, gmThreadId.Trim()));
-                }
-
-                rowsRead.Add(new StoredMessageRow(
-                    account,
-                    sender,
-                    subject,
-                    date,
-                    hasUnsub,
-                    hasListSignal,
-                    hasInReplyTo,
-                    string.IsNullOrWhiteSpace(gmThreadId) ? null : gmThreadId.Trim(),
-                    storedIsConversation,
-                    rawLabels));
+                conversationThreads.Add((account, gmThreadId.Trim()));
             }
+
+            rowsRead.Add(new StoredMessageRow(
+                account,
+                sender,
+                subject,
+                date,
+                hasUnsub,
+                hasListSignal,
+                hasInReplyTo,
+                string.IsNullOrWhiteSpace(gmThreadId) ? null : gmThreadId.Trim(),
+                storedIsConversation,
+                rawLabels));
         }
+
+        return (rowsRead, conversationThreads);
+    }
+
+    public static SummaryResult LoadSummary(string dbPath, SummaryOptions options)
+    {
+        using var connection = OpenReadOnlyConnection(dbPath);
+
+        var verdicts = LoadVerdicts(connection);
+        var (rowsRead, conversationThreads) = ReadStoredMessages(connection, options.AccountFilter);
+        if (rowsRead.Count == 0)
+            return new SummaryResult([], 0, 0, 0, [], []);
+
+        var accountStats = new Dictionary<string, AccountAccumulator>(StringComparer.OrdinalIgnoreCase);
+        var labelTotals = new Dictionary<string, int>(StringComparer.Ordinal);
+        var senderBuckets = new Dictionary<string, SenderAccumulator>(StringComparer.Ordinal);
+        int skippedConversations = 0;
+        int totalIncludedMessages = 0;
 
         foreach (var m in rowsRead)
         {
@@ -313,30 +387,9 @@ public static class DatabaseQuery
                 continue;
 
             verdicts.TryGetValue(bucket.Sender, out var verdictRecord);
+            if (!MatchesVerdictFilter(verdictRecord, options.VerdictFilter))
+                continue;
             var verdict = verdictRecord?.Verdict;
-
-            if (options.VerdictFilter is not null)
-            {
-                if (string.Equals(options.VerdictFilter, "none", StringComparison.OrdinalIgnoreCase))
-                {
-                    if (verdict is not null)
-                        continue;
-                }
-                else if (string.Equals(options.VerdictFilter, "human", StringComparison.OrdinalIgnoreCase))
-                {
-                    if (verdictRecord is null || !verdictRecord.IsHumanApproved)
-                        continue;
-                }
-                else if (string.Equals(options.VerdictFilter, "agent", StringComparison.OrdinalIgnoreCase))
-                {
-                    if (verdictRecord is null || verdictRecord.IsHumanApproved)
-                        continue;
-                }
-                else if (!string.Equals(verdict, options.VerdictFilter, StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-            }
 
             var orderedAccounts = bucket.Accounts.OrderBy(a => a, StringComparer.OrdinalIgnoreCase).ToList();
             var topLabels = bucket.LabelCounts
@@ -394,6 +447,174 @@ public static class DatabaseQuery
             SkippedConversations: skippedConversations,
             AccountTotals: accountRows,
             LabelsSeen: labelRows);
+    }
+
+    public static EvidenceResult LoadEvidence(string dbPath, EvidenceOptions options)
+    {
+        if (options.Top <= 0 || options.Top > CliOptions.MaxEvidenceTop)
+            throw new ArgumentOutOfRangeException(nameof(options), $"--top for --evidence must be between 1 and {CliOptions.MaxEvidenceTop}.");
+        if (options.Offset < 0)
+            throw new ArgumentOutOfRangeException(nameof(options), "--offset must be a non-negative integer.");
+        if (options.MinCount <= 0)
+            throw new ArgumentOutOfRangeException(nameof(options), "--min-count must be a positive integer.");
+
+        using var connection = OpenReadOnlyConnection(dbPath);
+
+        var verdicts = LoadVerdicts(connection);
+        var (rowsRead, conversationThreads) = ReadStoredMessages(connection, options.AccountFilter);
+        if (rowsRead.Count == 0)
+            return new EvidenceResult([], 0, options.Offset, options.Top, options.MinCount);
+
+        var senderBuckets = new Dictionary<string, SenderEvidenceAccumulator>(StringComparer.Ordinal);
+        foreach (var m in rowsRead)
+        {
+            if (!senderBuckets.TryGetValue(m.Sender, out var bucket))
+            {
+                bucket = new SenderEvidenceAccumulator(m.Sender);
+                senderBuckets[m.Sender] = bucket;
+            }
+
+            bucket.Count++;
+            bucket.Accounts.Add(m.Account);
+            if (m.HasListUnsubscribe)
+                bucket.UnsubCount++;
+
+            var isConversation = !m.HasListSignal
+                && (m.StoredIsConversation
+                    || m.HasInReplyTo
+                    || (m.GmThreadId is not null && conversationThreads.Contains((m.Account, m.GmThreadId))));
+            if (isConversation)
+                bucket.ConversationCount++;
+
+            if (ParseStoredLabels(m.RawLabels)
+                .Any(l => string.Equals(ConsoleUi.SanitizeForTerminal(l), "\\Important", StringComparison.OrdinalIgnoreCase)))
+            {
+                bucket.ImportantCount++;
+            }
+
+            if (!string.IsNullOrWhiteSpace(m.Date))
+            {
+                if (bucket.FirstDate is null || string.CompareOrdinal(m.Date, bucket.FirstDate) < 0)
+                    bucket.FirstDate = m.Date;
+                if (bucket.LastDate is null || string.CompareOrdinal(m.Date, bucket.LastDate) > 0)
+                    bucket.LastDate = m.Date;
+            }
+
+            var cleanSubject = ConsoleUi.SanitizeForTerminal(m.Subject);
+            var normalizedSubject = NormalizeSubjectForDistinct(cleanSubject);
+            if (normalizedSubject.Length > 0)
+                bucket.DistinctSubjects.Add(normalizedSubject);
+
+            if (TransactionalSubjectMatcher.IsTransactional(cleanSubject))
+            {
+                bucket.TransactionalCount++;
+                if (bucket.SampleTransactionalSubjects.Count < EvidenceMaxTransactionalSamples && cleanSubject.Length > 0)
+                {
+                    var truncated = ConsoleUi.Truncate(cleanSubject, EvidenceSubjectMaxLength);
+                    if (bucket.SeenTransactionalSamples.Add(truncated))
+                        bucket.SampleTransactionalSubjects.Add(truncated);
+                }
+            }
+            else
+            {
+                if (TransactionalSubjectMatcher.IsPromotional(cleanSubject))
+                    bucket.PromotionalCount++;
+
+                if (bucket.SampleOtherSubjects.Count < EvidenceMaxOtherSamples && cleanSubject.Length > 0)
+                {
+                    var truncated = ConsoleUi.Truncate(cleanSubject, EvidenceSubjectMaxLength);
+                    if (bucket.SeenOtherSamples.Add(truncated))
+                        bucket.SampleOtherSubjects.Add(truncated);
+                }
+            }
+        }
+
+        var effectiveVerdictFilter = options.Unverdicted ? "none" : options.VerdictFilter;
+        var matching = new List<(SenderEvidenceAccumulator Bucket, VerdictRecord? Verdict)>();
+        foreach (var bucket in senderBuckets.Values)
+        {
+            if (bucket.Count < options.MinCount)
+                continue;
+
+            verdicts.TryGetValue(bucket.Sender, out var verdictRecord);
+            if (!MatchesVerdictFilter(verdictRecord, effectiveVerdictFilter))
+                continue;
+
+            matching.Add((bucket, verdictRecord));
+        }
+
+        var sorted = matching
+            .OrderByDescending(x => x.Bucket.Count)
+            .ThenBy(x => x.Bucket.Sender, StringComparer.Ordinal)
+            .ToList();
+
+        var page = sorted
+            .Skip(options.Offset)
+            .Take(options.Top)
+            .Select(x =>
+            {
+                var b = x.Bucket;
+                var v = x.Verdict;
+                return new SenderEvidenceRow(
+                    SenderAddress: ConsoleUi.FormatSenderForDisplay(b.Sender, MaxSenderFieldLength),
+                    Count: b.Count,
+                    AccountCount: b.Accounts.Count,
+                    FirstDate: b.FirstDate,
+                    LastDate: b.LastDate,
+                    DistinctSubjectCount: b.DistinctSubjects.Count,
+                    UnsubscribePercent: ComputePercent(b.UnsubCount, b.Count),
+                    ConversationCount: b.ConversationCount,
+                    ImportantLabelPercent: ComputePercent(b.ImportantCount, b.Count),
+                    TransactionalCount: b.TransactionalCount,
+                    PromotionalCount: b.PromotionalCount,
+                    SampleTransactionalSubjects: b.SampleTransactionalSubjects,
+                    SampleOtherSubjects: b.SampleOtherSubjects,
+                    Verdict: v?.Verdict is null ? null : ConsoleUi.SanitizeForTerminal(v.Verdict),
+                    VerdictSource: v is null ? null : ConsoleUi.SanitizeForTerminal(v.Source),
+                    ApprovedBy: v?.ApprovedBy is null ? null : ConsoleUi.SanitizeForTerminal(v.ApprovedBy));
+            })
+            .ToList();
+
+        return new EvidenceResult(page, sorted.Count, options.Offset, options.Top, options.MinCount);
+    }
+
+    public static string FormatEvidenceCompact(EvidenceResult evidence)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine(UntrustedCompactHeader);
+        sb.AppendLine("sender | msgs | accts | dates | uniq_subj | unsub% | conv | imp% | tx | promo | verdict | tx_samples | other_samples");
+
+        foreach (var row in evidence.Senders)
+        {
+            var sender = SanitizeCompactCell(row.SenderAddress, MaxSenderFieldLength);
+            var dates = FormatDateRange(row.FirstDate, row.LastDate);
+            var verdictDisplay = FormatVerdictDisplay(row.Verdict, row.ApprovedBy);
+            var verdict = verdictDisplay.Length == 0 ? "-" : SanitizeCompactCell(verdictDisplay);
+            var txSamples = row.SampleTransactionalSubjects.Count > 0
+                ? string.Join(" ; ", row.SampleTransactionalSubjects.Select(s => SanitizeCompactCell(s, EvidenceSubjectMaxLength)))
+                : "-";
+            var otherSamples = row.SampleOtherSubjects.Count > 0
+                ? string.Join(" ; ", row.SampleOtherSubjects.Select(s => SanitizeCompactCell(s, EvidenceSubjectMaxLength)))
+                : "-";
+
+            sb.AppendLine(
+                $"{sender} | {row.Count} | {row.AccountCount} | {dates} | {row.DistinctSubjectCount} | {row.UnsubscribePercent}% | {row.ConversationCount} | {row.ImportantLabelPercent}% | {row.TransactionalCount} | {row.PromotionalCount} | {verdict} | {txSamples} | {otherSamples}");
+        }
+
+        if (evidence.Senders.Count > 0)
+            sb.AppendLine();
+
+        sb.AppendLine($"Showing {evidence.Senders.Count} of {evidence.TotalMatchingSenders} matching senders (offset {evidence.Offset}, top {evidence.Top}, min_count {evidence.MinCount})");
+        return sb.ToString();
+    }
+
+    public static string FormatEvidenceJson(EvidenceResult evidence)
+    {
+        var envelope = new UntrustedJsonEnvelope<SenderEvidenceRow>(
+            UntrustedEmailData: true,
+            Note: UntrustedJsonNote,
+            Rows: evidence.Senders);
+        return JsonSerializer.Serialize(envelope, PrettyJsonOptions);
     }
 
     public static string FormatDateRange(string? firstDate, string? lastDate)
@@ -581,7 +802,7 @@ public static class DatabaseQuery
 
         TABLE verdicts (PRIMARY KEY: sender_address)
           sender_address       TEXT PRIMARY KEY  Normalized sender email address (lowercased, sanitized, max 254 chars)
-          verdict              TEXT NOT NULL     One of: keep, junk, unsure
+          verdict              TEXT NOT NULL     One of: keep, junk, unsure, mixed
           note                 TEXT              Optional sanitized rationale (max 200 chars), nullable
           decided_at           TEXT NOT NULL     ISO-8601 UTC timestamp when recorded
           source               TEXT NOT NULL     Origin of verdict: 'cli' (terminal) or 'agent' (agent mode)
@@ -595,6 +816,14 @@ public static class DatabaseQuery
           first_uid            INTEGER NOT NULL  Oldest scanned UID in this folder
           last_uid             INTEGER NOT NULL  Newest scanned UID in this folder
           scanned_count        INTEGER NOT NULL  Approximate scanned message count
+
+        Per-sender evidence report (--evidence):
+          Read-only report over messages_unique ranked by message count descending (stable tie-break by address).
+          Computes message count, account count, date range, distinct normalized subjects, unsubscribe %, conversation count,
+          \Important label %, transactional/promotional subject counts, sample subjects (up to 3 transactional, 2 other),
+          and current verdict. Supports --account, --top (default 30, max 200), --offset (default 0), --min-count (default 3),
+          --unverdicted, --verdict keep|junk|unsure|mixed|none, and --format compact|json|table (default compact).
+          Example: dotnet run -- --evidence --unverdicted --top 30 --offset 0 --format compact
 
         Example queries (--query "..." --format compact):
 
@@ -1053,5 +1282,24 @@ public static class DatabaseQuery
         public Dictionary<string, int> LabelCounts { get; } = new(StringComparer.Ordinal);
         public List<string> SampleSubjects { get; } = [];
         public HashSet<string> SeenSubjects { get; } = new(StringComparer.OrdinalIgnoreCase);
+    }
+
+    private sealed class SenderEvidenceAccumulator(string sender)
+    {
+        public string Sender { get; } = sender;
+        public int Count { get; set; }
+        public HashSet<string> Accounts { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public string? FirstDate { get; set; }
+        public string? LastDate { get; set; }
+        public HashSet<string> DistinctSubjects { get; } = new(StringComparer.Ordinal);
+        public int UnsubCount { get; set; }
+        public int ConversationCount { get; set; }
+        public int ImportantCount { get; set; }
+        public int TransactionalCount { get; set; }
+        public int PromotionalCount { get; set; }
+        public List<string> SampleTransactionalSubjects { get; } = [];
+        public HashSet<string> SeenTransactionalSamples { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public List<string> SampleOtherSubjects { get; } = [];
+        public HashSet<string> SeenOtherSamples { get; } = new(StringComparer.OrdinalIgnoreCase);
     }
 }

@@ -133,11 +133,18 @@ public sealed record CliOptions(
     bool ConfigSpecified = false,
     bool StateSpecified = false,
     bool HasDisallowedAgentCommand = false,
-    bool RebindCredentials = false)
+    bool RebindCredentials = false,
+    bool Evidence = false,
+    int Offset = 0,
+    bool Unverdicted = false,
+    bool MinCountSpecified = false)
 {
     public const int MaxDefaultParallelism = 6;
     public const int DefaultQueryRows = 200;
     public const int MaxQueryRows = 2000;
+    public const int DefaultEvidenceTop = 30;
+    public const int MaxEvidenceTop = 200;
+    public const int DefaultEvidenceMinCount = 3;
 
     private static bool HasValueToken(string[] args, int index) =>
         index < args.Length && !args[index].StartsWith("--", StringComparison.Ordinal);
@@ -172,8 +179,12 @@ public sealed record CliOptions(
         string? accountFilter = null;
         var includeConversations = false;
         var summary = false;
+        var evidence = false;
         var top = 30;
+        var offset = 0;
         var minCount = 1;
+        var minCountSpecified = false;
+        var unverdicted = false;
         var unsubOnly = false;
         var sort = "count";
         string? format = null;
@@ -310,13 +321,24 @@ public sealed record CliOptions(
                 case "--summary":
                     summary = true;
                     break;
+                case "--evidence":
+                    evidence = true;
+                    break;
                 case "--top" when HasValueToken(args, i + 1):
                     if (!int.TryParse(args[++i], out top) || top <= 0)
                         argError ??= "--top must be a positive integer.";
                     break;
+                case "--offset" when HasValueToken(args, i + 1):
+                    if (!int.TryParse(args[++i], out offset) || offset < 0)
+                        argError ??= "--offset must be a non-negative integer.";
+                    break;
                 case "--min-count" when HasValueToken(args, i + 1):
+                    minCountSpecified = true;
                     if (!int.TryParse(args[++i], out minCount) || minCount <= 0)
                         argError ??= "--min-count must be a positive integer.";
+                    break;
+                case "--unverdicted":
+                    unverdicted = true;
                     break;
                 case "--unsub-only":
                     unsubOnly = true;
@@ -333,8 +355,8 @@ public sealed record CliOptions(
                     break;
                 case "--verdict" when HasValueToken(args, i + 1):
                     verdictFilter = args[++i].Trim().ToLowerInvariant();
-                    if (verdictFilter is not ("keep" or "junk" or "unsure" or "none" or "agent" or "human"))
-                        argError ??= "--verdict must be 'keep', 'junk', 'unsure', 'none', 'agent', or 'human'.";
+                    if (verdictFilter is not ("keep" or "junk" or "unsure" or "mixed" or "none" or "agent" or "human"))
+                        argError ??= "--verdict must be 'keep', 'junk', 'unsure', 'mixed', 'none', 'agent', or 'human'.";
                     break;
                 case "--schema":
                     schema = true;
@@ -351,7 +373,7 @@ public sealed record CliOptions(
                     setVerdictValue = args[++i];
                     break;
                 case "--set-verdict":
-                    argError ??= "--set-verdict requires <sender_address> and <keep|junk|unsure>.";
+                    argError ??= "--set-verdict requires <sender_address> and <keep|junk|unsure|mixed>.";
                     break;
                 case "--note" when HasValueToken(args, i + 1):
                     note = args[++i];
@@ -371,6 +393,16 @@ public sealed record CliOptions(
 
         if (argError is null && query is not null && format is "md")
             argError = "--query supports --format compact, json, or table.";
+
+        if (argError is null && evidence)
+        {
+            if (format is "md")
+                argError = "--evidence supports --format compact, json, or table.";
+            else if (top > MaxEvidenceTop)
+                argError = $"--top for --evidence must be between 1 and {MaxEvidenceTop}.";
+            else if (unverdicted && verdictFilter is not null)
+                argError = "Cannot combine --unverdicted with --verdict.";
+        }
 
         return new CliOptions(
             configPath,
@@ -406,7 +438,11 @@ public sealed record CliOptions(
             configSpecified,
             stateSpecified,
             hasDisallowedAgentCommand,
-            rebindCredentials);
+            rebindCredentials,
+            evidence,
+            offset,
+            unverdicted,
+            minCountSpecified);
     }
 }
 

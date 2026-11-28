@@ -21,7 +21,7 @@ public sealed record VerdictRecord(
 
 public sealed class StateStore : IDisposable
 {
-    public const int CurrentSchemaVersion = 3;
+    public const int CurrentSchemaVersion = 4;
     public const int MaxSenderAddressLength = 254;
     public const int MaxVerdictNoteLength = 200;
     public const int MaxVerdictEchoNoteLength = 80;
@@ -59,7 +59,8 @@ public sealed class StateStore : IDisposable
                 walCmd.ExecuteNonQuery();
             }
 
-            EnsureSchema(schemaVersion, log ?? Console.Out);
+            if (schemaVersion < CurrentSchemaVersion)
+                EnsureSchema(schemaVersion, log ?? Console.Out);
         }
         catch
         {
@@ -111,154 +112,93 @@ public sealed class StateStore : IDisposable
         return existsCmd.ExecuteScalar() is not null;
     }
 
+    private const string MessagesUniqueViewSql = """
+        DROP VIEW IF EXISTS messages_unique;
+        CREATE VIEW messages_unique AS
+        SELECT
+            account,
+            folder,
+            uidvalidity,
+            uid,
+            message_key,
+            sender_address,
+            sender_display,
+            subject,
+            date,
+            has_list_unsubscribe,
+            list_id,
+            has_in_reply_to,
+            gm_thread_id,
+            is_conversation,
+            labels
+        FROM (
+            SELECT
+                *,
+                ROW_NUMBER() OVER (
+                    PARTITION BY account COLLATE NOCASE, COALESCE(message_key, folder || ':' || uid)
+                    ORDER BY folder ASC, uidvalidity ASC, uid ASC
+                ) AS _rn
+            FROM messages
+        )
+        WHERE _rn = 1;
+        """;
+
+    private const string VerdictsTableColumnsSql = """
+        sender_address TEXT PRIMARY KEY,
+        verdict TEXT NOT NULL CHECK (verdict IN ('keep', 'junk', 'unsure', 'mixed')),
+        note TEXT,
+        decided_at TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT 'cli',
+        approved_by TEXT NULL,
+        approved_at TEXT NULL
+        """;
+
+    private void ExecuteSql(string sql, SqliteTransaction tx)
+    {
+        using var cmd = _connection.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = sql;
+        cmd.ExecuteNonQuery();
+    }
+
     private void EnsureSchema(int schemaVersion, TextWriter log)
     {
         using var tx = _connection.BeginTransaction();
         try
         {
-            var folderStateColumns = GetTableColumns("folder_state", tx);
-            bool hadFolderState = folderStateColumns.Count > 0;
-
-            if (hadFolderState && (!folderStateColumns.Contains("first_uid") || !folderStateColumns.Contains("scanned_count")))
-            {
-                using var dropCmd = _connection.CreateCommand();
-                dropCmd.Transaction = tx;
-                dropCmd.CommandText = "DROP TABLE folder_state;";
-                dropCmd.ExecuteNonQuery();
-                hadFolderState = false;
-                log.WriteLine("State schema changed (missing first_uid); state was reset.");
-            }
-
+            bool hadFolderState = TableExists("folder_state", tx);
             bool hadMessagesTable = TableExists("messages", tx);
             bool hadVerdictsTable = TableExists("verdicts", tx);
 
-            // Pre-v2 databases either lack messages or have an incompatible messages schema;
-            // clear folder_state whenever messages is dropped or recreated so scan positions match messages, while keeping verdicts.
-            if (schemaVersion < 2 && (hadMessagesTable || hadFolderState))
+            if (schemaVersion == 0 && !hadFolderState && !hadMessagesTable && !hadVerdictsTable)
             {
-                using var migrateCmd = _connection.CreateCommand();
-                migrateCmd.Transaction = tx;
-                var sql = """
-                    DROP VIEW IF EXISTS messages_unique;
-                    DROP INDEX IF EXISTS idx_messages_account;
-                    DROP TABLE IF EXISTS messages;
-                    """;
-                if (hadFolderState)
-                    sql += "\nDELETE FROM folder_state;";
-                migrateCmd.CommandText = sql;
-                migrateCmd.ExecuteNonQuery();
-
-                log.WriteLine(hadMessagesTable
-                    ? $"Schema version changed (v{schemaVersion} -> v{CurrentSchemaVersion}); messages table recreated and folder_state cleared (verdicts kept). Rescan to repopulate messages."
-                    : $"Schema version changed (v{schemaVersion} -> v{CurrentSchemaVersion}); messages table created and folder_state cleared (verdicts kept). Rescan to populate messages.");
+                CreateCurrentSchema(tx);
+                ExecuteSql($"PRAGMA user_version = {CurrentSchemaVersion};", tx);
+                tx.Commit();
+                return;
             }
 
-            // Additive v2 -> v3 migration: add verdict provenance columns without touching messages or folder_state.
-            if (schemaVersion < 3 && hadVerdictsTable)
+            // Ordered migration steps: each step advances the stored version by one.
+            int version = schemaVersion;
+            if (version < 2)
             {
-                var verdictColumns = GetTableColumns("verdicts", tx);
-                if (!verdictColumns.Contains("approved_by"))
-                {
-                    using var alterBy = _connection.CreateCommand();
-                    alterBy.Transaction = tx;
-                    alterBy.CommandText = "ALTER TABLE verdicts ADD COLUMN approved_by TEXT NULL;";
-                    alterBy.ExecuteNonQuery();
-                }
-
-                if (!verdictColumns.Contains("approved_at"))
-                {
-                    using var alterAt = _connection.CreateCommand();
-                    alterAt.Transaction = tx;
-                    alterAt.CommandText = "ALTER TABLE verdicts ADD COLUMN approved_at TEXT NULL;";
-                    alterAt.ExecuteNonQuery();
-                }
-
-                using var updateVerdicts = _connection.CreateCommand();
-                updateVerdicts.Transaction = tx;
-                updateVerdicts.CommandText = "UPDATE verdicts SET source = 'agent', approved_by = NULL, approved_at = NULL;";
-                updateVerdicts.ExecuteNonQuery();
-
-                if (schemaVersion == 2)
-                    log.WriteLine($"Schema migrated (v2 -> v{CurrentSchemaVersion}); added verdict provenance columns (messages and folder_state preserved).");
+                MigrateToV2(tx, log, hadFolderState, hadMessagesTable, schemaVersion);
+                version = 2;
             }
 
-            using var createCmd = _connection.CreateCommand();
-            createCmd.Transaction = tx;
-            createCmd.CommandText = $"""
-                CREATE TABLE IF NOT EXISTS folder_state (
-                    account TEXT NOT NULL,
-                    folder TEXT NOT NULL,
-                    uid_validity INTEGER NOT NULL,
-                    first_uid INTEGER NOT NULL,
-                    last_uid INTEGER NOT NULL,
-                    scanned_count INTEGER NOT NULL DEFAULT 0,
-                    PRIMARY KEY (account, folder)
-                );
+            if (version < 3)
+            {
+                MigrateV2ToV3(tx, log, originalVersion: schemaVersion);
+                version = 3;
+            }
 
-                CREATE TABLE IF NOT EXISTS messages (
-                    account TEXT NOT NULL,
-                    folder TEXT NOT NULL,
-                    uidvalidity INTEGER NOT NULL,
-                    uid INTEGER NOT NULL,
-                    message_key TEXT,
-                    sender_address TEXT NOT NULL,
-                    sender_display TEXT,
-                    subject TEXT NOT NULL,
-                    date TEXT,
-                    has_list_unsubscribe INTEGER NOT NULL,
-                    list_id TEXT,
-                    has_in_reply_to INTEGER NOT NULL DEFAULT 0,
-                    gm_thread_id TEXT,
-                    is_conversation INTEGER NOT NULL,
-                    labels TEXT,
-                    PRIMARY KEY (account, folder, uidvalidity, uid)
-                );
+            if (version < 4)
+            {
+                MigrateV3ToV4(tx, log, originalVersion: schemaVersion);
+                version = 4;
+            }
 
-                CREATE INDEX IF NOT EXISTS idx_messages_sender_address ON messages (sender_address);
-
-                DROP VIEW IF EXISTS messages_unique;
-                CREATE VIEW messages_unique AS
-                SELECT
-                    account,
-                    folder,
-                    uidvalidity,
-                    uid,
-                    message_key,
-                    sender_address,
-                    sender_display,
-                    subject,
-                    date,
-                    has_list_unsubscribe,
-                    list_id,
-                    has_in_reply_to,
-                    gm_thread_id,
-                    is_conversation,
-                    labels
-                FROM (
-                    SELECT
-                        *,
-                        ROW_NUMBER() OVER (
-                            PARTITION BY account COLLATE NOCASE, COALESCE(message_key, folder || ':' || uid)
-                            ORDER BY folder ASC, uidvalidity ASC, uid ASC
-                        ) AS _rn
-                    FROM messages
-                )
-                WHERE _rn = 1;
-
-                CREATE TABLE IF NOT EXISTS verdicts (
-                    sender_address TEXT PRIMARY KEY,
-                    verdict TEXT NOT NULL CHECK (verdict IN ('keep', 'junk', 'unsure')),
-                    note TEXT,
-                    decided_at TEXT NOT NULL,
-                    source TEXT NOT NULL DEFAULT 'cli',
-                    approved_by TEXT NULL,
-                    approved_at TEXT NULL
-                );
-
-                PRAGMA user_version = {CurrentSchemaVersion};
-                """;
-            createCmd.ExecuteNonQuery();
-
+            ExecuteSql($"PRAGMA user_version = {version};", tx);
             tx.Commit();
         }
         catch
@@ -266,6 +206,166 @@ public sealed class StateStore : IDisposable
             tx.Rollback();
             throw;
         }
+    }
+
+    private void CreateCurrentSchema(SqliteTransaction tx)
+    {
+        ExecuteSql($"""
+            CREATE TABLE IF NOT EXISTS folder_state (
+                account TEXT NOT NULL,
+                folder TEXT NOT NULL,
+                uid_validity INTEGER NOT NULL,
+                first_uid INTEGER NOT NULL,
+                last_uid INTEGER NOT NULL,
+                scanned_count INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (account, folder)
+            );
+
+            CREATE TABLE IF NOT EXISTS messages (
+                account TEXT NOT NULL,
+                folder TEXT NOT NULL,
+                uidvalidity INTEGER NOT NULL,
+                uid INTEGER NOT NULL,
+                message_key TEXT,
+                sender_address TEXT NOT NULL,
+                sender_display TEXT,
+                subject TEXT NOT NULL,
+                date TEXT,
+                has_list_unsubscribe INTEGER NOT NULL,
+                list_id TEXT,
+                has_in_reply_to INTEGER NOT NULL DEFAULT 0,
+                gm_thread_id TEXT,
+                is_conversation INTEGER NOT NULL,
+                labels TEXT,
+                PRIMARY KEY (account, folder, uidvalidity, uid)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_messages_sender_address ON messages (sender_address);
+
+            {MessagesUniqueViewSql}
+
+            CREATE TABLE IF NOT EXISTS verdicts (
+                {VerdictsTableColumnsSql}
+            );
+            """, tx);
+    }
+
+    private void MigrateToV2(SqliteTransaction tx, TextWriter log, bool hadFolderState, bool hadMessagesTable, int originalVersion)
+    {
+        if (hadFolderState)
+        {
+            var folderStateColumns = GetTableColumns("folder_state", tx);
+            if (!folderStateColumns.Contains("first_uid") || !folderStateColumns.Contains("scanned_count"))
+            {
+                ExecuteSql("DROP TABLE folder_state;", tx);
+                hadFolderState = false;
+                log.WriteLine("State schema changed (missing first_uid); state was reset.");
+            }
+        }
+
+        // Pre-v2 databases either lack messages or have an incompatible messages schema;
+        // clear folder_state whenever messages is dropped or recreated so scan positions match messages, while keeping verdicts.
+        if (hadMessagesTable || hadFolderState)
+        {
+            var sql = """
+                DROP VIEW IF EXISTS messages_unique;
+                DROP INDEX IF EXISTS idx_messages_account;
+                DROP TABLE IF EXISTS messages;
+                """;
+            if (hadFolderState)
+                sql += "\nDELETE FROM folder_state;";
+            ExecuteSql(sql, tx);
+
+            log.WriteLine(hadMessagesTable
+                ? $"Schema version changed (v{originalVersion} -> v{CurrentSchemaVersion}); messages table recreated and folder_state cleared (verdicts kept). Rescan to repopulate messages."
+                : $"Schema version changed (v{originalVersion} -> v{CurrentSchemaVersion}); messages table created and folder_state cleared (verdicts kept). Rescan to populate messages.");
+        }
+
+        ExecuteSql($"""
+            CREATE TABLE IF NOT EXISTS folder_state (
+                account TEXT NOT NULL,
+                folder TEXT NOT NULL,
+                uid_validity INTEGER NOT NULL,
+                first_uid INTEGER NOT NULL,
+                last_uid INTEGER NOT NULL,
+                scanned_count INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (account, folder)
+            );
+
+            CREATE TABLE IF NOT EXISTS messages (
+                account TEXT NOT NULL,
+                folder TEXT NOT NULL,
+                uidvalidity INTEGER NOT NULL,
+                uid INTEGER NOT NULL,
+                message_key TEXT,
+                sender_address TEXT NOT NULL,
+                sender_display TEXT,
+                subject TEXT NOT NULL,
+                date TEXT,
+                has_list_unsubscribe INTEGER NOT NULL,
+                list_id TEXT,
+                has_in_reply_to INTEGER NOT NULL DEFAULT 0,
+                gm_thread_id TEXT,
+                is_conversation INTEGER NOT NULL,
+                labels TEXT,
+                PRIMARY KEY (account, folder, uidvalidity, uid)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_messages_sender_address ON messages (sender_address);
+
+            {MessagesUniqueViewSql}
+            """, tx);
+    }
+
+    private void MigrateV2ToV3(SqliteTransaction tx, TextWriter log, int originalVersion)
+    {
+        if (TableExists("verdicts", tx))
+        {
+            var verdictColumns = GetTableColumns("verdicts", tx);
+            if (!verdictColumns.Contains("approved_by"))
+                ExecuteSql("ALTER TABLE verdicts ADD COLUMN approved_by TEXT NULL;", tx);
+            if (!verdictColumns.Contains("approved_at"))
+                ExecuteSql("ALTER TABLE verdicts ADD COLUMN approved_at TEXT NULL;", tx);
+
+            ExecuteSql("UPDATE verdicts SET source = 'agent', approved_by = NULL, approved_at = NULL;", tx);
+        }
+
+        // Refresh view definition on v2 -> v3 so account deduplication uses COLLATE NOCASE without touching messages or folder_state.
+        if (originalVersion == 2)
+        {
+            ExecuteSql(MessagesUniqueViewSql, tx);
+            log.WriteLine("Schema migrated (v2 -> v3); added verdict provenance columns (messages and folder_state preserved).");
+        }
+    }
+
+    private void MigrateV3ToV4(SqliteTransaction tx, TextWriter log, int originalVersion)
+    {
+        // Verdict-only step: widen CHECK constraint to allow 'mixed' without touching messages or folder_state.
+        if (TableExists("verdicts", tx))
+        {
+            ExecuteSql($"""
+                DROP TABLE IF EXISTS verdicts_new;
+                CREATE TABLE verdicts_new (
+                    {VerdictsTableColumnsSql}
+                );
+                INSERT INTO verdicts_new (sender_address, verdict, note, decided_at, source, approved_by, approved_at)
+                SELECT sender_address, verdict, note, decided_at, source, approved_by, approved_at
+                FROM verdicts;
+                DROP TABLE verdicts;
+                ALTER TABLE verdicts_new RENAME TO verdicts;
+                """, tx);
+        }
+        else
+        {
+            ExecuteSql($"""
+                CREATE TABLE verdicts (
+                    {VerdictsTableColumnsSql}
+                );
+                """, tx);
+        }
+
+        if (originalVersion >= 2)
+            log.WriteLine("Schema migrated (v3 -> v4); widened verdicts CHECK constraint to include 'mixed' (messages and folder_state preserved).");
     }
 
     public static string NormalizeFolder(string folder) =>
@@ -316,7 +416,7 @@ public sealed class StateStore : IDisposable
     }
 
     public static bool IsValidVerdict(string? verdict) =>
-        verdict?.Trim().ToLowerInvariant() is "keep" or "junk" or "unsure";
+        verdict?.Trim().ToLowerInvariant() is "keep" or "junk" or "unsure" or "mixed";
 
     public static FolderState ComputeNextState(
         FolderState? stored,
@@ -454,7 +554,7 @@ public sealed class StateStore : IDisposable
 
         var normalizedVerdict = verdict?.Trim().ToLowerInvariant() ?? "";
         if (!IsValidVerdict(normalizedVerdict))
-            throw new ArgumentException($"Invalid verdict '{verdict}'. Use keep, junk, or unsure.", nameof(verdict));
+            throw new ArgumentException($"Invalid verdict '{verdict}'. Use keep, junk, unsure, or mixed.", nameof(verdict));
 
         var sanitizedNote = ConsoleUi.SanitizeForTerminal(note);
         var normalizedNote = sanitizedNote.Length == 0
