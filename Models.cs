@@ -48,7 +48,8 @@ public sealed record ScannedMessage(
     string? FromDisplay = null,
     uint UidValidity = 0,
     IReadOnlyList<string>? GmailLabels = null,
-    bool IsConversation = false);
+    bool IsConversation = false,
+    bool IsJunkFolder = false);
 
 public sealed record FolderProgress(
     string Account,
@@ -126,11 +127,20 @@ public sealed record CliOptions(
     int Rows = 200,
     string? SetVerdictAddress = null,
     string? SetVerdictValue = null,
-    string? Note = null)
+    string? Note = null,
+    bool Force = false,
+    bool Agent = false,
+    bool ConfigSpecified = false,
+    bool StateSpecified = false,
+    bool HasDisallowedAgentCommand = false,
+    bool RebindCredentials = false)
 {
     public const int MaxDefaultParallelism = 6;
     public const int DefaultQueryRows = 200;
     public const int MaxQueryRows = 2000;
+
+    private static bool HasValueToken(string[] args, int index) =>
+        index < args.Length && !args[index].StartsWith("--", StringComparison.Ordinal);
 
     public static int ResolveParallelism(int? requested, int accountCount)
     {
@@ -157,6 +167,7 @@ public sealed record CliOptions(
         string? setPasswordAccount = null;
         string? deletePasswordAccount = null;
         var listPasswords = false;
+        var rebindCredentials = false;
         var listFolders = false;
         string? accountFilter = null;
         var includeConversations = false;
@@ -173,27 +184,84 @@ public sealed record CliOptions(
         string? setVerdictAddress = null;
         string? setVerdictValue = null;
         string? note = null;
+        var force = false;
+        var agent = false;
+        var configSpecified = false;
+        var stateSpecified = false;
+        var hasDisallowedAgentCommand = false;
         string? argError = null;
 
         for (int i = 0; i < args.Length; i++)
         {
-            switch (args[i])
+            var token = args[i];
+
+            if (token.StartsWith("--note=", StringComparison.Ordinal))
             {
-                case "--config" when i + 1 < args.Length:
+                note = token["--note=".Length..];
+                continue;
+            }
+
+            if (token.StartsWith("--query=", StringComparison.Ordinal))
+            {
+                query = token["--query=".Length..];
+                continue;
+            }
+
+            if (token.StartsWith("--config=", StringComparison.Ordinal))
+            {
+                configSpecified = true;
+                var val = token["--config=".Length..];
+                if (val.Length == 0)
+                    argError ??= "Unknown or incomplete argument: --config";
+                else
+                    configPath = val;
+                continue;
+            }
+
+            if (token.StartsWith("--state=", StringComparison.Ordinal))
+            {
+                stateSpecified = true;
+                argError ??= "Unknown or incomplete argument: --state";
+                continue;
+            }
+
+            switch (token)
+            {
+                case "--config" when HasValueToken(args, i + 1):
+                    configSpecified = true;
                     configPath = args[++i];
                     break;
-                case "--limit" when i + 1 < args.Length:
+                case "--config":
+                    configSpecified = true;
+                    argError ??= "Unknown or incomplete argument: --config";
+                    break;
+                case "--state" when HasValueToken(args, i + 1):
+                    stateSpecified = true;
+                    i++;
+                    argError ??= "Unknown or incomplete argument: --state";
+                    break;
+                case "--state":
+                    stateSpecified = true;
+                    argError ??= "Unknown or incomplete argument: --state";
+                    break;
+                case "--agent":
+                    agent = true;
+                    break;
+                case "--force":
+                    force = true;
+                    break;
+                case "--limit" when HasValueToken(args, i + 1):
                     if (!int.TryParse(args[++i], out limit) || limit <= 0)
                         argError ??= "--limit must be a positive integer.";
                     break;
                 case "--backfill":
                     backfill = true;
                     break;
-                case "--backfill-size" when i + 1 < args.Length:
+                case "--backfill-size" when HasValueToken(args, i + 1):
                     if (!int.TryParse(args[++i], out backfillSize) || backfillSize <= 0)
                         argError ??= "--backfill-size must be a positive integer.";
                     break;
-                case "--parallel" when i + 1 < args.Length:
+                case "--parallel" when HasValueToken(args, i + 1):
                     if (!int.TryParse(args[++i], out var parsedParallel) || parsedParallel <= 0)
                         argError ??= "--parallel must be a positive integer.";
                     else
@@ -205,19 +273,35 @@ public sealed record CliOptions(
                 case "--verbose":
                     verbose = true;
                     break;
-                case "--set-password" when i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal):
+                case "--set-password" when HasValueToken(args, i + 1):
+                    hasDisallowedAgentCommand = true;
                     setPasswordAccount = args[++i];
                     break;
-                case "--delete-password" when i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal):
+                case "--set-password":
+                    hasDisallowedAgentCommand = true;
+                    argError ??= "Unknown or incomplete argument: --set-password";
+                    break;
+                case "--delete-password" when HasValueToken(args, i + 1):
+                    hasDisallowedAgentCommand = true;
                     deletePasswordAccount = args[++i];
                     break;
+                case "--delete-password":
+                    hasDisallowedAgentCommand = true;
+                    argError ??= "Unknown or incomplete argument: --delete-password";
+                    break;
                 case "--list-passwords":
+                    hasDisallowedAgentCommand = true;
                     listPasswords = true;
                     break;
+                case "--rebind-credentials":
+                    hasDisallowedAgentCommand = true;
+                    rebindCredentials = true;
+                    break;
                 case "--list-folders":
+                    hasDisallowedAgentCommand = true;
                     listFolders = true;
                     break;
-                case "--account" when i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal):
+                case "--account" when HasValueToken(args, i + 1):
                     accountFilter = args[++i];
                     break;
                 case "--include-conversations":
@@ -226,59 +310,61 @@ public sealed record CliOptions(
                 case "--summary":
                     summary = true;
                     break;
-                case "--top" when i + 1 < args.Length:
+                case "--top" when HasValueToken(args, i + 1):
                     if (!int.TryParse(args[++i], out top) || top <= 0)
                         argError ??= "--top must be a positive integer.";
                     break;
-                case "--min-count" when i + 1 < args.Length:
+                case "--min-count" when HasValueToken(args, i + 1):
                     if (!int.TryParse(args[++i], out minCount) || minCount <= 0)
                         argError ??= "--min-count must be a positive integer.";
                     break;
                 case "--unsub-only":
                     unsubOnly = true;
                     break;
-                case "--sort" when i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal):
+                case "--sort" when HasValueToken(args, i + 1):
                     sort = args[++i].Trim().ToLowerInvariant();
                     if (sort is not ("count" or "recent"))
                         argError ??= "--sort must be 'count' or 'recent'.";
                     break;
-                case "--format" when i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal):
+                case "--format" when HasValueToken(args, i + 1):
                     format = args[++i].Trim().ToLowerInvariant();
                     if (format is not ("table" or "md" or "json" or "compact"))
                         argError ??= "--format must be 'table', 'md', 'json', or 'compact'.";
                     break;
-                case "--verdict" when i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal):
+                case "--verdict" when HasValueToken(args, i + 1):
                     verdictFilter = args[++i].Trim().ToLowerInvariant();
-                    if (verdictFilter is not ("keep" or "junk" or "unsure" or "none"))
-                        argError ??= "--verdict must be 'keep', 'junk', 'unsure', or 'none'.";
+                    if (verdictFilter is not ("keep" or "junk" or "unsure" or "none" or "agent" or "human"))
+                        argError ??= "--verdict must be 'keep', 'junk', 'unsure', 'none', 'agent', or 'human'.";
                     break;
                 case "--schema":
                     schema = true;
                     break;
-                case "--query" when i + 1 < args.Length:
+                case "--query" when HasValueToken(args, i + 1):
                     query = args[++i];
                     break;
-                case "--rows" when i + 1 < args.Length:
+                case "--rows" when HasValueToken(args, i + 1):
                     if (!int.TryParse(args[++i], out rows) || rows <= 0 || rows > MaxQueryRows)
                         argError ??= $"--rows must be an integer between 1 and {MaxQueryRows}.";
                     break;
-                case "--set-verdict" when i + 2 < args.Length:
+                case "--set-verdict" when HasValueToken(args, i + 1) && HasValueToken(args, i + 2):
                     setVerdictAddress = args[++i];
                     setVerdictValue = args[++i];
                     break;
                 case "--set-verdict":
                     argError ??= "--set-verdict requires <sender_address> and <keep|junk|unsure>.";
-                    i = args.Length;
                     break;
-                case "--note" when i + 1 < args.Length:
+                case "--note" when HasValueToken(args, i + 1):
                     note = args[++i];
+                    break;
+                case "--note":
+                    argError ??= "Missing or invalid value for --note (values starting with '--' must use --note=...).";
                     break;
                 case "-h":
                 case "--help":
                     showHelp = true;
                     break;
                 default:
-                    argError ??= $"Unknown or incomplete argument: {args[i]}";
+                    argError ??= $"Unknown or incomplete argument: {token}";
                     break;
             }
         }
@@ -314,7 +400,13 @@ public sealed record CliOptions(
             rows,
             setVerdictAddress,
             setVerdictValue,
-            note);
+            note,
+            force,
+            agent,
+            configSpecified,
+            stateSpecified,
+            hasDisallowedAgentCommand,
+            rebindCredentials);
     }
 }
 
@@ -421,5 +513,30 @@ public static class ConfigLoader
     {
         var configDir = Path.GetDirectoryName(Path.GetFullPath(configPath)) ?? Environment.CurrentDirectory;
         return (Path.Combine(configDir, "state.db"), Path.Combine(configDir, "reports"));
+    }
+
+    public static bool IsNonDefaultConfigPath(string configPath, string? defaultWorkingDir = null)
+    {
+        var defaultPath = string.IsNullOrWhiteSpace(defaultWorkingDir)
+            ? Path.GetFullPath("accounts.json")
+            : Path.Combine(Path.GetFullPath(defaultWorkingDir), "accounts.json");
+        var comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        return !string.Equals(Path.GetFullPath(configPath), defaultPath, comparison);
+    }
+
+    public static string ResolveAgentStatePath(
+        Func<string, string?>? getEnvVar = null,
+        string? defaultDir = null)
+    {
+        var home = (getEnvVar ?? Environment.GetEnvironmentVariable)("OTTOZAMPE_HOME");
+        if (!string.IsNullOrWhiteSpace(home))
+            return Path.Combine(Path.GetFullPath(home.Trim()), "state.db");
+
+        var baseDir = !string.IsNullOrWhiteSpace(defaultDir)
+            ? Path.GetFullPath(defaultDir)
+            : (Path.GetDirectoryName(Path.GetFullPath("accounts.json")) ?? Environment.CurrentDirectory);
+        return Path.Combine(baseDir, "state.db");
     }
 }

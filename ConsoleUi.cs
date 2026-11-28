@@ -32,7 +32,10 @@ public sealed class ConsoleUi
 {
     public const int DefaultTopSenders = 15;
     public const int DefaultMaxSubjectLength = 60;
+    public const int MaxCombiningMarksPerBase = 2;
+    public const string NonAsciiMarker = "[non-ascii]";
     public const int DefaultProgressBarWidth = 24;
+    private static readonly IdnMapping SenderIdnMapping = new();
     public const int MinProgressBarWidth = 8;
     public const int MinProgressLabelWidth = 8;
     public const int ProgressPercentageWidth = 4;
@@ -63,8 +66,6 @@ public sealed class ConsoleUi
         _plainOut = plainOut ?? Console.Out;
         _plainErr = plainErr ?? Console.Error;
     }
-
-    public bool IsPlain => _plain;
 
     public static bool ShouldUsePlainOutput(
         bool plainFlag,
@@ -125,45 +126,136 @@ public sealed class ConsoleUi
         return new ConsoleUi(outConsole, errConsole, plain, verbose, Console.Out, Console.Error);
     }
 
+    private static bool IsDroppedInvisibleCodePoint(int v) =>
+        v is (>= 0xFE00 and <= 0xFE0F)
+            or (>= 0xE0100 and <= 0xE01EF)
+            or 0x034F
+            or 0x115F
+            or 0x1160
+            or 0x3164
+            or 0xFFA0
+            or 0x2800
+            or (>= 0x180B and <= 0x180F)
+            or (>= 0x17B4 and <= 0x17B5);
+
     public static string SanitizeForTerminal(string? value)
     {
         if (string.IsNullOrEmpty(value))
             return "";
 
         var sb = new StringBuilder(value.Length);
-        foreach (var ch in value)
+        Span<char> buf = stackalloc char[2];
+        int combiningRun = 0;
+        bool hasBase = false;
+        foreach (var r in value.EnumerateRunes())
         {
-            switch (ch)
+            if (r.Value is '\r' or '\n' or '\t')
             {
-                case '\r':
-                case '\n':
-                case '\t':
-                    sb.Append(' ');
-                    break;
-                case var c when char.IsControl(c)
-                    || (c >= '\u202A' && c <= '\u202E')
-                    || (c >= '\u2066' && c <= '\u2069')
-                    || c == '\u200E'
-                    || c == '\u200F':
-                    break;
-                default:
-                    sb.Append(ch);
-                    break;
+                sb.Append(' ');
+                combiningRun = 0;
+                hasBase = false;
+                continue;
             }
+
+            if (IsDroppedInvisibleCodePoint(r.Value))
+                continue;
+
+            var c = Rune.GetUnicodeCategory(r);
+            if (c is UnicodeCategory.Control
+                or UnicodeCategory.Format
+                or UnicodeCategory.LineSeparator
+                or UnicodeCategory.ParagraphSeparator
+                or UnicodeCategory.OtherNotAssigned
+                or UnicodeCategory.PrivateUse)
+            {
+                continue;
+            }
+
+            if (c is UnicodeCategory.NonSpacingMark or UnicodeCategory.EnclosingMark)
+            {
+                if (!hasBase || combiningRun >= MaxCombiningMarksPerBase)
+                    continue;
+                combiningRun++;
+            }
+            else
+            {
+                combiningRun = 0;
+                hasBase = c is not UnicodeCategory.SpaceSeparator;
+            }
+
+            var written = r.EncodeToUtf16(buf);
+            sb.Append(buf[..written]);
         }
 
         return sb.ToString().Trim();
     }
 
+    public static string FormatSenderForDisplay(string? sender, int maxLength = 0)
+    {
+        var clean = SanitizeForTerminal(sender);
+        if (clean.Length == 0)
+            return "";
+
+        var suffix = "";
+        var formatted = clean;
+        int at = clean.LastIndexOf('@');
+        if (at > 0 && at < clean.Length - 1)
+        {
+            var local = clean[..at];
+            var domain = clean[(at + 1)..];
+            bool nonAsciiLocal = !Ascii.IsValid(local);
+            bool nonAsciiDomain = !Ascii.IsValid(domain);
+            bool domainFallback = false;
+
+            if (nonAsciiDomain)
+            {
+                try
+                {
+                    domain = SenderIdnMapping.GetAscii(domain);
+                }
+                catch (ArgumentException)
+                {
+                    domainFallback = true;
+                }
+            }
+
+            formatted = $"{local}@{domain}";
+            if (nonAsciiLocal || domainFallback)
+                suffix = $" {NonAsciiMarker}";
+        }
+        else if (!Ascii.IsValid(clean))
+        {
+            suffix = $" {NonAsciiMarker}";
+        }
+
+        if (maxLength <= 0 || formatted.Length + suffix.Length <= maxLength)
+            return formatted + suffix;
+
+        if (suffix.Length > 0 && maxLength > suffix.Length + 3)
+            return Truncate(formatted, maxLength - suffix.Length) + suffix;
+
+        return Truncate(formatted + suffix, maxLength);
+    }
+
     public static string Truncate(string value, int maxLength)
     {
-        if (maxLength <= 0 || value.Length <= maxLength)
-            return value;
+        if (string.IsNullOrEmpty(value) || maxLength <= 0 || value.Length <= maxLength)
+            return value ?? "";
 
-        if (maxLength <= 3)
-            return value[..maxLength];
+        int budget = maxLength <= 3 ? maxLength : maxLength - 3;
+        var enumerator = StringInfo.GetTextElementEnumerator(value);
+        int end = 0;
+        while (enumerator.MoveNext())
+        {
+            var element = enumerator.GetTextElement();
+            if (end + element.Length > budget)
+                break;
+            end += element.Length;
+        }
 
-        return string.Concat(value.AsSpan(0, maxLength - 3), "...");
+        return maxLength <= 3
+            ? value[..end]
+            : string.Concat(value.AsSpan(0, end), "...");
     }
 
     public static string EscapeMarkup(string? value) =>
@@ -183,7 +275,7 @@ public sealed class ConsoleUi
             .Take(topN)
             .Select(g =>
             {
-                var sender = SanitizeForTerminal(g.Sender);
+                var sender = FormatSenderForDisplay(g.Sender);
                 if (sender.Length == 0)
                     sender = "(unknown)";
 
@@ -419,13 +511,15 @@ public sealed class ConsoleUi
             _plainOut.WriteLine("Usage:");
             _plainOut.WriteLine("  dotnet run -- [--config accounts.json] [--account <name>] [--limit 2000] [--backfill] [--backfill-size 5000] [--parallel N] [--include-conversations] [--plain] [--verbose]");
             _plainOut.WriteLine("  dotnet run -- --list-folders [--config accounts.json] [--account <name>] [--parallel N] [--plain] [--verbose]");
-            _plainOut.WriteLine("  dotnet run -- --summary [--config accounts.json] [--account <name>] [--top 30] [--min-count 1] [--unsub-only] [--sort count|recent] [--verdict keep|junk|unsure|none] [--format table|md|json|compact] [--include-conversations] [--plain]");
+            _plainOut.WriteLine("  dotnet run -- --summary [--config accounts.json] [--account <name>] [--top 30] [--min-count 1] [--unsub-only] [--sort count|recent] [--verdict keep|junk|unsure|none|agent|human] [--format table|md|json|compact] [--include-conversations] [--plain]");
             _plainOut.WriteLine("  dotnet run -- --schema");
             _plainOut.WriteLine("  dotnet run -- --query \"SELECT ...\" [--config accounts.json] [--rows 200] [--format compact|json|table] [--plain]");
-            _plainOut.WriteLine("  dotnet run -- --set-verdict <sender_address> <keep|junk|unsure> [--note \"text\"] [--config accounts.json] [--plain]");
+            _plainOut.WriteLine("  dotnet run -- --set-verdict <sender_address> <keep|junk|unsure> [--note \"text\"] [--force] [--config accounts.json] [--plain]");
+            _plainOut.WriteLine("  dotnet run -- --agent <command> (or OTTOZAMPE_AGENT=1; allows --schema, --query, --summary, --set-verdict, --help)");
             _plainOut.WriteLine("  dotnet run -- --set-password <account> [--config accounts.json] [--plain]");
             _plainOut.WriteLine("  dotnet run -- --delete-password <account> [--plain]");
             _plainOut.WriteLine("  dotnet run -- --list-passwords [--config accounts.json] [--plain]");
+            _plainOut.WriteLine("  dotnet run -- --rebind-credentials [--config accounts.json] [--plain]");
             return;
         }
 
@@ -434,13 +528,15 @@ public sealed class ConsoleUi
             "[bold]Usage:[/]\n" +
             "  dotnet run -- [[--config accounts.json]] [[--account <name>]] [[--limit 2000]] [[--backfill]] [[--backfill-size 5000]] [[--parallel N]] [[--include-conversations]] [[--plain]] [[--verbose]]\n" +
             "  dotnet run -- --list-folders [[--config accounts.json]] [[--account <name>]] [[--parallel N]] [[--plain]] [[--verbose]]\n" +
-            "  dotnet run -- --summary [[--config accounts.json]] [[--account <name>]] [[--top 30]] [[--min-count 1]] [[--unsub-only]] [[--sort count|recent]] [[--verdict keep|junk|unsure|none]] [[--format table|md|json|compact]] [[--include-conversations]] [[--plain]]\n" +
+            "  dotnet run -- --summary [[--config accounts.json]] [[--account <name>]] [[--top 30]] [[--min-count 1]] [[--unsub-only]] [[--sort count|recent]] [[--verdict keep|junk|unsure|none|agent|human]] [[--format table|md|json|compact]] [[--include-conversations]] [[--plain]]\n" +
             "  dotnet run -- --schema\n" +
             "  dotnet run -- --query \"SELECT ...\" [[--config accounts.json]] [[--rows 200]] [[--format compact|json|table]] [[--plain]]\n" +
-            "  dotnet run -- --set-verdict <sender_address> <keep|junk|unsure> [[--note \"text\"]] [[--config accounts.json]] [[--plain]]\n" +
+            "  dotnet run -- --set-verdict <sender_address> <keep|junk|unsure> [[--note \"text\"]] [[--force]] [[--config accounts.json]] [[--plain]]\n" +
+            "  dotnet run -- --agent <command> (or OTTOZAMPE_AGENT=1; allows --schema, --query, --summary, --set-verdict, --help)\n" +
             "  dotnet run -- --set-password <account> [[--config accounts.json]] [[--plain]]\n" +
             "  dotnet run -- --delete-password <account> [[--plain]]\n" +
-            "  dotnet run -- --list-passwords [[--config accounts.json]] [[--plain]]"))
+            "  dotnet run -- --list-passwords [[--config accounts.json]] [[--plain]]\n" +
+            "  dotnet run -- --rebind-credentials [[--config accounts.json]] [[--plain]]"))
         {
             Border = PanelBorder(_out),
             UseSafeBorder = true,
@@ -664,6 +760,7 @@ public sealed class ConsoleUi
 
         if (_plain)
         {
+            _plainOut.WriteLine(DatabaseQuery.UntrustedCompactHeader);
             if (rows.Count == 0)
             {
                 _plainOut.WriteLine("No messages scanned in this run.");
@@ -674,7 +771,9 @@ public sealed class ConsoleUi
                 foreach (var row in rows)
                 {
                     var unsub = row.HasListUnsubscribe ? "yes" : "no";
-                    _plainOut.WriteLine($"  {row.Count,6} | unsub:{unsub,-3} | {row.Sender} | {row.SampleSubject}");
+                    var sender = DatabaseQuery.SanitizeCompactCell(row.Sender);
+                    var subject = DatabaseQuery.SanitizeCompactCell(row.SampleSubject);
+                    _plainOut.WriteLine($"  {row.Count,6} | unsub:{unsub,-3} | {sender} | {subject}");
                 }
             }
 
@@ -686,6 +785,7 @@ public sealed class ConsoleUi
             return;
         }
 
+        _out.MarkupLine($"[dim]{Markup.Escape(DatabaseQuery.UntrustedCompactHeader)}[/]");
         if (rows.Count == 0)
         {
             _out.MarkupLine("[dim]No messages scanned in this run.[/]");
@@ -747,6 +847,7 @@ public sealed class ConsoleUi
     {
         if (_plain)
         {
+            _plainOut.WriteLine(DatabaseQuery.UntrustedCompactHeader);
             if (summary.Senders.Count == 0)
             {
                 _plainOut.WriteLine("No matching senders in database.");
@@ -757,14 +858,15 @@ public sealed class ConsoleUi
                 foreach (var row in summary.Senders)
                 {
                     var unsub = row.HasListUnsubscribe ? "yes" : "no";
-                    var accounts = SanitizeForTerminal(string.Join(", ", row.Accounts));
+                    var accounts = DatabaseQuery.SanitizeCompactCell(string.Join(", ", row.Accounts));
                     var dates = DatabaseQuery.FormatDateRange(row.FirstDate, row.LastDate);
-                    var labels = row.TopLabels.Count > 0 ? SanitizeForTerminal(string.Join(", ", row.TopLabels)) : "-";
-                    var verdict = string.IsNullOrWhiteSpace(row.Verdict) ? "-" : SanitizeForTerminal(row.Verdict);
+                    var labels = row.TopLabels.Count > 0 ? DatabaseQuery.SanitizeCompactCell(string.Join(", ", row.TopLabels)) : "-";
+                    var verdictDisplay = DatabaseQuery.FormatVerdictDisplay(row.Verdict, row.ApprovedBy);
+                    var verdict = verdictDisplay.Length == 0 ? "-" : DatabaseQuery.SanitizeCompactCell(verdictDisplay);
                     var subjects = row.SampleSubjects.Count > 0
-                        ? SanitizeForTerminal(string.Join("; ", row.SampleSubjects))
+                        ? DatabaseQuery.SanitizeCompactCell(string.Join("; ", row.SampleSubjects))
                         : "(no subject)";
-                    _plainOut.WriteLine($"  {row.Count,6} | unsub:{unsub,-3} | {verdict,-6} | {SanitizeForTerminal(row.Sender)} | {accounts} | {dates} | {labels} | {subjects}");
+                    _plainOut.WriteLine($"  {row.Count,6} | unsub:{unsub,-3} | {verdict,-6} | {DatabaseQuery.SanitizeCompactCell(row.Sender)} | {accounts} | {dates} | {labels} | {subjects}");
                 }
             }
 
@@ -779,11 +881,12 @@ public sealed class ConsoleUi
             {
                 _plainOut.WriteLine("Labels seen:");
                 foreach (var label in summary.LabelsSeen)
-                    _plainOut.WriteLine($"  {label.Messages,6} | {SanitizeForTerminal(label.Label)}");
+                    _plainOut.WriteLine($"  {label.Messages,6} | {DatabaseQuery.SanitizeCompactCell(label.Label)}");
             }
             return;
         }
 
+        _out.MarkupLine($"[dim]{Markup.Escape(DatabaseQuery.UntrustedCompactHeader)}[/]");
         if (summary.Senders.Count == 0)
         {
             _out.MarkupLine("[dim]No matching senders in database.[/]");
@@ -807,11 +910,14 @@ public sealed class ConsoleUi
 
             foreach (var row in summary.Senders)
             {
+                var isAgentProposed = !string.IsNullOrWhiteSpace(row.Verdict)
+                    && !string.Equals(row.ApprovedBy, "human", StringComparison.OrdinalIgnoreCase);
+                var agentTag = isAgentProposed ? "[dim](agent)[/]" : "";
                 var verdictMarkup = row.Verdict switch
                 {
-                    "keep" => "[green]keep[/]",
-                    "junk" => "[red]junk[/]",
-                    "unsure" => "[yellow]unsure[/]",
+                    "keep" => $"[green]keep[/]{agentTag}",
+                    "junk" => $"[red]junk[/]{agentTag}",
+                    "unsure" => $"[yellow]unsure[/]{agentTag}",
                     _ => "[dim]-[/]"
                 };
                 var accountsText = EscapeMarkup(string.Join(", ", row.Accounts));
@@ -880,6 +986,7 @@ public sealed class ConsoleUi
             return;
         }
 
+        _out.MarkupLine($"[dim]{Markup.Escape(DatabaseQuery.UntrustedCompactHeader)}[/]");
         var table = new Table
         {
             Border = SummaryTableBorder(_out),

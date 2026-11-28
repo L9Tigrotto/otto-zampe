@@ -583,7 +583,7 @@ public class OttoZampeTests
 
         var newUids = Enumerable.Range(1, 20).Select(i => (uint)i).ToList();
 
-        // Backfill sees UIDVALIDITY change -> resets both markers to 0 and says so.
+        // Backfill sees UIDVALIDITY change -> resets markers and performs first scan under new UIDVALIDITY.
         var bfLog = new StringWriter();
         var bfResult = await ImapScanner.ScanFolderAsync(
             "personal",
@@ -593,20 +593,20 @@ public class OttoZampeTests
             (min, max, _) => FakeSearch(newUids, min, max),
             (batch, _) => FakeFetch("personal", "INBOX", batch),
             store,
-            new ScanOptions(Backfill: true, BackfillSize: 10),
+            new ScanOptions(Limit: 5, Backfill: true, BackfillSize: 10),
             bfLog);
         CommitIfAny(store, bfResult.PendingUpdate);
 
-        Assert.Empty(bfResult.Messages);
+        Assert.Equal(10, bfResult.Messages.Count);
         Assert.Contains("UIDVALIDITY changed", bfLog.ToString());
         var resetState = store.Get("personal", "INBOX")!;
         Assert.Equal(101u, resetState.UidValidity);
-        Assert.Equal(0u, resetState.FirstUid);
-        Assert.Equal(0u, resetState.LastUid);
+        Assert.Equal(11u, resetState.FirstUid);
+        Assert.Equal(20u, resetState.LastUid);
 
-        // Next normal run behaves as a first run under new UIDVALIDITY.
-        var normalLog = new StringWriter();
-        var normalResult = await ImapScanner.ScanFolderAsync(
+        // Subsequent backfill covers remaining older messages (1..10).
+        var bf2Log = new StringWriter();
+        var bf2Result = await ImapScanner.ScanFolderAsync(
             "personal",
             "INBOX",
             uidValidity: 101,
@@ -614,14 +614,14 @@ public class OttoZampeTests
             (min, max, _) => FakeSearch(newUids, min, max),
             (batch, _) => FakeFetch("personal", "INBOX", batch),
             store,
-            new ScanOptions(Limit: 5),
-            normalLog);
-        CommitIfAny(store, normalResult.PendingUpdate);
+            new ScanOptions(Limit: 5, Backfill: true, BackfillSize: 10),
+            bf2Log);
+        CommitIfAny(store, bf2Result.PendingUpdate);
 
-        Assert.Equal(5, normalResult.Messages.Count);
+        Assert.Equal(10, bf2Result.Messages.Count);
         var inboxAfter = store.Get("personal", "INBOX")!;
         Assert.Equal(101u, inboxAfter.UidValidity);
-        Assert.Equal(16u, inboxAfter.FirstUid);
+        Assert.Equal(1u, inboxAfter.FirstUid);
         Assert.Equal(20u, inboxAfter.LastUid);
 
         // Other folder remains untouched.
@@ -747,7 +747,7 @@ public class OttoZampeTests
         Assert.Equal("clean", Reporter.EscapeCell("\u202A\u202B\u202C\u202D\u202E\u2066\u2067\u2068\u2069\u200E\u200F\0\u0007clean\u001B"));
         Assert.Equal(@"a &amp; \*b\* \_c\_ \`d\`", Reporter.EscapeCell("a & *b* _c_ `d`"));
 
-        // Verify escaping is applied across sender, List-Id, and subject in rendered markdown.
+        // Verify escaping is applied across sender, List-Id, subject, and Folder Progress lines.
         var t0 = new DateTimeOffset(2026, 11, 27, 10, 0, 0, TimeSpan.Zero);
         var msg = new ScannedMessage(
             "a", "INBOX", 1,
@@ -756,8 +756,10 @@ public class OttoZampeTests
             t0,
             null,
             "<list|id>");
-        var md = Reporter.RenderMarkdown(Reporter.GroupBySender([msg]), t0, 1);
+        var progress = new[] { new FolderProgress("acct[1]\n\u202E", "fold|er<x>", 1, 10) };
+        var md = Reporter.RenderMarkdown(Reporter.GroupBySender([msg]), t0, 1, progress);
         Assert.Contains(@"| bad\|sender@example.com | 1 | no | &lt;list\|id&gt; | \!\[\]\(https://t\) &lt;img src=https://t/x&gt; |", md);
+        Assert.Contains(@"- [acct\[1\]] scanned 1 of 10 (fold\|er&lt;x&gt;) (approx.)", md);
     }
 
     [Fact]
@@ -890,15 +892,15 @@ public class OttoZampeTests
 
     private sealed class FakeCredentialStore(bool isAvailable = true) : ICredentialStore
     {
-        private readonly Dictionary<string, string> _entries = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, StoredCredential> _entries = new(StringComparer.Ordinal);
 
         public bool IsAvailable { get; } = isAvailable;
 
-        public string? Get(string accountName) =>
+        public StoredCredential? Get(string accountName) =>
             _entries.TryGetValue(accountName, out var value) ? value : null;
 
-        public void Set(string accountName, string password) =>
-            _entries[accountName] = password;
+        public void Set(string accountName, string password, string? binding = null) =>
+            _entries[accountName] = new StoredCredential(password, binding);
 
         public bool Delete(string accountName) =>
             _entries.Remove(accountName);
@@ -908,11 +910,12 @@ public class OttoZampeTests
     public void PasswordResolver_StoreWinsOverEnvVar()
     {
         var store = new FakeCredentialStore();
-        store.Set("leo", "from-store");
+        const string binding = "imap.gmail.com|993|leo@gmail.com";
+        store.Set("leo", "from-store", binding);
         var env = new Dictionary<string, string> { ["OTTOZAMPE_PASS_LEO"] = "from-env" };
         var resolver = new PasswordResolver(store, name => env.GetValueOrDefault(name));
 
-        var result = resolver.Resolve("leo");
+        var result = resolver.Resolve("leo", expectedBinding: binding);
 
         Assert.NotNull(result.Resolved);
         Assert.Null(result.ErrorMessage);
@@ -925,11 +928,12 @@ public class OttoZampeTests
     public void PasswordResolver_FallsBackToEnvVar_WhenStoreEmptyOrUnavailable()
     {
         var env = new Dictionary<string, string> { ["OTTOZAMPE_PASS_LEO"] = "from-env" };
+        const string binding = "imap.gmail.com|993|leo@gmail.com";
 
         // Store available, no entry for account -> falls back to env var.
         var emptyStore = new FakeCredentialStore(isAvailable: true);
         var resolver1 = new PasswordResolver(emptyStore, name => env.GetValueOrDefault(name));
-        var r1 = resolver1.Resolve("leo");
+        var r1 = resolver1.Resolve("leo", expectedBinding: binding);
         Assert.NotNull(r1.Resolved);
         Assert.Equal("from-env", r1.Resolved.Password);
         Assert.Equal(PasswordSource.EnvironmentVariable, r1.Resolved.Source);
@@ -937,9 +941,9 @@ public class OttoZampeTests
 
         // Store unavailable (non-Windows) -> ignores store, falls back to env var.
         var unavailableStore = new FakeCredentialStore(isAvailable: false);
-        unavailableStore.Set("leo", "ignored");
+        unavailableStore.Set("leo", "ignored", binding);
         var resolver2 = new PasswordResolver(unavailableStore, name => env.GetValueOrDefault(name));
-        var r2 = resolver2.Resolve("leo");
+        var r2 = resolver2.Resolve("leo", expectedBinding: binding);
         Assert.NotNull(r2.Resolved);
         Assert.Equal("from-env", r2.Resolved.Password);
         Assert.Equal(PasswordSource.EnvironmentVariable, r2.Resolved.Source);
@@ -952,7 +956,7 @@ public class OttoZampeTests
         var store = new FakeCredentialStore();
         var resolver = new PasswordResolver(store, _ => null);
 
-        var result = resolver.Resolve("Leo");
+        var result = resolver.Resolve("Leo", expectedBinding: "imap.gmail.com|993|leo@gmail.com");
 
         Assert.Null(result.Resolved);
         Assert.NotNull(result.ErrorMessage);
@@ -968,11 +972,12 @@ public class OttoZampeTests
         var store = new FakeCredentialStore();
         var env = new Dictionary<string, string>();
         var resolver = new PasswordResolver(store, name => env.GetValueOrDefault(name));
+        const string binding = "imap.gmail.com|993|leo@gmail.com";
 
-        resolver.StorePassword("  Leo ", "secret123");
+        resolver.StorePassword("  Leo ", "secret123", binding: " IMAP.GMAIL.COM|993|LEO@GMAIL.COM ");
 
         Assert.True(resolver.HasStoredPassword("LEO"));
-        var resolved = resolver.Resolve("LeO");
+        var resolved = resolver.Resolve("LeO", expectedBinding: binding);
         Assert.NotNull(resolved.Resolved);
         Assert.Equal("secret123", resolved.Resolved.Password);
 
@@ -981,26 +986,39 @@ public class OttoZampeTests
         Assert.False(resolver.HasStoredPassword("leo"));
 
         env["OTTOZAMPE_PASS_LEO"] = "env-secret";
-        var fromEnv = resolver.Resolve("  LeO ");
+        var fromEnv = resolver.Resolve("  LeO ", expectedBinding: binding);
         Assert.NotNull(fromEnv.Resolved);
         Assert.Equal("env-secret", fromEnv.Resolved.Password);
         Assert.Equal(PasswordSource.EnvironmentVariable, fromEnv.Resolved.Source);
     }
 
     [Fact]
-    public void PasswordResolver_StripsSpacesOnStore_AndRejectsEmpty()
+    public void PasswordResolver_StripsSpacesOnlyForGmail_OnStoreAndEnvVar_AndRejectsEmpty()
     {
         Assert.Equal("abcdefghijklmnop", PasswordResolver.StripSpaces("abcd efgh ijkl mnop"));
 
         var store = new FakeCredentialStore();
-        var resolver = new PasswordResolver(store, _ => null);
+        var env = new Dictionary<string, string>
+        {
+            ["OTTOZAMPE_PASS_GMAILENV"] = "abcd efgh ijkl mnop",
+            ["OTTOZAMPE_PASS_CUSTOMENV"] = "my pass phrase"
+        };
+        var resolver = new PasswordResolver(store, name => env.GetValueOrDefault(name));
+        const string gmailBinding = "imap.gmail.com|993|leo@gmail.com";
+        const string customBinding = "imap.example.com|993|work@example.com";
 
-        resolver.StorePassword("leo", "abcd efgh ijkl mnop");
-        var resolved = resolver.Resolve("leo");
-        Assert.NotNull(resolved.Resolved);
-        Assert.Equal("abcdefghijklmnop", resolved.Resolved.Password);
+        // Gmail strips spaces on store and env var.
+        resolver.StorePassword("leo", "abcd efgh ijkl mnop", provider: "gmail", binding: gmailBinding);
+        Assert.Equal("abcdefghijklmnop", resolver.Resolve("leo", provider: "gmail", expectedBinding: gmailBinding).Resolved!.Password);
+        Assert.Equal("abcdefghijklmnop", resolver.Resolve("gmailenv", provider: "gmail", expectedBinding: gmailBinding).Resolved!.Password);
 
-        Assert.Throws<ArgumentException>(() => resolver.StorePassword("leo", "   "));
+        // Non-Gmail providers preserve spaces on store and env var.
+        resolver.StorePassword("work", "my pass phrase", provider: "custom", binding: customBinding);
+        Assert.Equal("my pass phrase", resolver.Resolve("work", provider: "custom", expectedBinding: customBinding).Resolved!.Password);
+        Assert.Equal("my pass phrase", resolver.Resolve("customenv", provider: "outlook", expectedBinding: customBinding).Resolved!.Password);
+
+        Assert.Throws<ArgumentException>(() => resolver.StorePassword("leo", "   ", provider: "gmail", binding: gmailBinding));
+        Assert.Throws<ArgumentException>(() => resolver.StorePassword("work", "   ", provider: "custom", binding: customBinding));
         Assert.Throws<ArgumentException>(() => PasswordResolver.NormalizeAccountName("   "));
     }
 
@@ -2421,5 +2439,64 @@ public class OttoZampeTests
 
         Assert.NotNull(CliOptions.Parse(["--account"]).Error);
         Assert.NotNull(CliOptions.Parse(["--account", "--plain"]).Error);
+    }
+
+    [Fact]
+    public async Task Backfill_WithNoPriorState_PerformsFirstScanUsingLargerOfLimitAndBackfillSize()
+    {
+        var uids = Enumerable.Range(1, 50).Select(i => (uint)i).ToList();
+
+        // Case 1: BackfillSize (15) > Limit (10) -> scans newest 15 (36..50).
+        using (var store1 = new StateStore(":memory:", TextWriter.Null))
+        {
+            var log1 = new StringWriter();
+            var res1 = await ImapScanner.ScanFolderAsync(
+                "personal", "INBOX", uidValidity: 100, folderCount: uids.Count,
+                (min, max, _) => FakeSearch(uids, min, max),
+                (batch, _) => FakeFetch("personal", "INBOX", batch),
+                store1, new ScanOptions(Limit: 10, Backfill: true, BackfillSize: 15), log1);
+            CommitIfAny(store1, res1.PendingUpdate);
+
+            Assert.Equal(15, res1.Messages.Count);
+            var st1 = store1.Get("personal", "INBOX")!;
+            Assert.Equal(36u, st1.FirstUid);
+            Assert.Equal(50u, st1.LastUid);
+        }
+
+        // Case 2: Limit (20) > BackfillSize (10) -> scans newest 20 (31..50).
+        using (var store2 = new StateStore(":memory:", TextWriter.Null))
+        {
+            var log2 = new StringWriter();
+            var res2 = await ImapScanner.ScanFolderAsync(
+                "personal", "INBOX", uidValidity: 100, folderCount: uids.Count,
+                (min, max, _) => FakeSearch(uids, min, max),
+                (batch, _) => FakeFetch("personal", "INBOX", batch),
+                store2, new ScanOptions(Limit: 20, Backfill: true, BackfillSize: 10), log2);
+            CommitIfAny(store2, res2.PendingUpdate);
+
+            Assert.Equal(20, res2.Messages.Count);
+            var st2 = store2.Get("personal", "INBOX")!;
+            Assert.Equal(31u, st2.FirstUid);
+            Assert.Equal(50u, st2.LastUid);
+        }
+
+        // Case 3: Folder fits inside limit -> scans all and reports fully covered.
+        using (var store3 = new StateStore(":memory:", TextWriter.Null))
+        {
+            var log3 = new StringWriter();
+            var res3 = await ImapScanner.ScanFolderAsync(
+                "personal", "INBOX", uidValidity: 100, folderCount: uids.Count,
+                (min, max, _) => FakeSearch(uids, min, max),
+                (batch, _) => FakeFetch("personal", "INBOX", batch),
+                store3, new ScanOptions(Limit: 100, Backfill: true, BackfillSize: 50), log3);
+            CommitIfAny(store3, res3.PendingUpdate);
+
+            Assert.Equal(50, res3.Messages.Count);
+            Assert.Contains("fully covered", log3.ToString(), StringComparison.OrdinalIgnoreCase);
+        }
+
+        // Dead CSV fallback removed from ParseStoredLabels: non-JSON input returns empty.
+        Assert.Empty(DatabaseQuery.ParseStoredLabels("a,b,c"));
+        Assert.Equal(["\\Inbox", "News"], DatabaseQuery.ParseStoredLabels("[\"\\\\Inbox\",\"News\"]"));
     }
 }

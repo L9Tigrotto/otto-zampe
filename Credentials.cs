@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
 using System.Runtime.Versioning;
@@ -6,11 +7,13 @@ using System.Text;
 
 namespace OttoZampe;
 
+public sealed record StoredCredential(string Password, string? Binding);
+
 public interface ICredentialStore
 {
     bool IsAvailable { get; }
-    string? Get(string accountName);
-    void Set(string accountName, string password);
+    StoredCredential? Get(string accountName);
+    void Set(string accountName, string password, string? binding = null);
     bool Delete(string accountName);
 }
 
@@ -59,38 +62,136 @@ public sealed class PasswordResolver
     public static string StripSpaces(string password) =>
         password.Replace(" ", "", StringComparison.Ordinal);
 
-    public PasswordResolutionResult Resolve(string accountName)
+    private static bool IsGmailProvider(string? provider) =>
+        string.Equals(provider?.Trim(), "gmail", StringComparison.OrdinalIgnoreCase);
+
+    public static string ComputeBinding(string host, int port, string username)
+    {
+        var normalizedHost = host.Trim().ToLowerInvariant();
+        var normalizedUser = username.Trim().ToLowerInvariant();
+        if (normalizedHost.Length == 0)
+            throw new ArgumentException("Host cannot be empty.", nameof(host));
+        if (port is <= 0 or > 65535)
+            throw new ArgumentOutOfRangeException(nameof(port), "Port must be between 1 and 65535.");
+        if (normalizedUser.Length == 0)
+            throw new ArgumentException("Username cannot be empty.", nameof(username));
+
+        return $"{normalizedHost}|{port.ToString(CultureInfo.InvariantCulture)}|{normalizedUser}";
+    }
+
+    public static string ComputeBinding(AccountConfig account)
+    {
+        var endpoint = ConfigLoader.ResolveEndpoint(account);
+        return ComputeBinding(endpoint.Host, endpoint.Port, account.Username);
+    }
+
+    private static string DescribeBindingMismatch(string storedBinding, string expectedBinding)
+    {
+        var storedParts = storedBinding.Split('|');
+        var expectedParts = expectedBinding.Split('|');
+        if (storedParts.Length != 3 || expectedParts.Length != 3)
+            return "binding format";
+
+        var diffs = new List<string>(3);
+        if (!string.Equals(storedParts[0], expectedParts[0], StringComparison.Ordinal))
+            diffs.Add("host");
+        if (!string.Equals(storedParts[1], expectedParts[1], StringComparison.Ordinal))
+            diffs.Add("port");
+        if (!string.Equals(storedParts[2], expectedParts[2], StringComparison.Ordinal))
+            diffs.Add("username");
+        return diffs.Count > 0 ? string.Join(", ", diffs) : "endpoint";
+    }
+
+    public PasswordResolutionResult Resolve(AccountConfig account) =>
+        Resolve(account.Name, account.Provider, ComputeBinding(account));
+
+    public PasswordResolutionResult Resolve(string accountName, string? provider = null, string? expectedBinding = null)
     {
         var normalized = NormalizeAccountName(accountName);
+        var stripSpaces = IsGmailProvider(provider);
 
         if (_store.IsAvailable)
         {
             var stored = _store.Get(normalized);
-            if (!string.IsNullOrEmpty(stored))
-                return new PasswordResolutionResult(new ResolvedPassword(stored, PasswordSource.CredentialManager), null);
+            if (stored is not null && !string.IsNullOrEmpty(stored.Password))
+            {
+                if (string.IsNullOrWhiteSpace(stored.Binding))
+                {
+                    return new PasswordResolutionResult(
+                        null,
+                        $"Stored credential for '{normalized}' is not bound to an endpoint. Run 'dotnet run -- --rebind-credentials' (or '--set-password {normalized}') to bind it.");
+                }
+
+                if (string.IsNullOrWhiteSpace(expectedBinding))
+                {
+                    return new PasswordResolutionResult(
+                        null,
+                        $"Cannot verify endpoint binding for stored credential '{normalized}': expected endpoint binding was not supplied.");
+                }
+
+                var storedBinding = stored.Binding.Trim().ToLowerInvariant();
+                var normalizedExpected = expectedBinding.Trim().ToLowerInvariant();
+                if (!string.Equals(storedBinding, normalizedExpected, StringComparison.Ordinal))
+                {
+                    var mismatchFields = DescribeBindingMismatch(storedBinding, normalizedExpected);
+                    return new PasswordResolutionResult(
+                        null,
+                        $"Credential endpoint mismatch for '{normalized}' ({mismatchFields}): stored '{storedBinding}' does not match configured '{normalizedExpected}'. Run 'dotnet run -- --rebind-credentials' if you intentionally changed accounts.json.");
+                }
+
+                var value = stripSpaces ? StripSpaces(stored.Password) : stored.Password;
+                if (value.Length > 0)
+                    return new PasswordResolutionResult(new ResolvedPassword(value, PasswordSource.CredentialManager), null);
+            }
         }
 
         var envVar = ConfigLoader.PasswordEnvVarName(normalized);
         var fromEnv = _getEnvVar(envVar);
         if (!string.IsNullOrEmpty(fromEnv))
-            return new PasswordResolutionResult(new ResolvedPassword(fromEnv, PasswordSource.EnvironmentVariable), null);
+        {
+            var value = stripSpaces ? StripSpaces(fromEnv) : fromEnv;
+            if (value.Length > 0)
+                return new PasswordResolutionResult(new ResolvedPassword(value, PasswordSource.EnvironmentVariable), null);
+        }
 
         return new PasswordResolutionResult(
             null,
             $"No password found. Store one with 'dotnet run -- --set-password {normalized}' or set environment variable {envVar}.");
     }
 
-    public void StorePassword(string accountName, string rawPassword)
+    public void StorePassword(AccountConfig account, string rawPassword) =>
+        StorePassword(account.Name, rawPassword, account.Provider, ComputeBinding(account));
+
+    public void StorePassword(string accountName, string rawPassword, string? provider = null, string? binding = null)
     {
         if (!_store.IsAvailable)
             throw new PlatformNotSupportedException("Windows Credential Manager is only available on Windows.");
 
         var normalized = NormalizeAccountName(accountName);
-        var cleaned = StripSpaces(rawPassword);
+        if (string.IsNullOrWhiteSpace(rawPassword))
+            throw new ArgumentException("Password cannot be empty.", nameof(rawPassword));
+
+        var cleaned = IsGmailProvider(provider) ? StripSpaces(rawPassword) : rawPassword;
         if (cleaned.Length == 0)
             throw new ArgumentException("Password cannot be empty.", nameof(rawPassword));
 
-        _store.Set(normalized, cleaned);
+        var normalizedBinding = string.IsNullOrWhiteSpace(binding) ? null : binding.Trim().ToLowerInvariant();
+        _store.Set(normalized, cleaned, normalizedBinding);
+    }
+
+    public (bool Rebound, string Binding) RebindCredential(AccountConfig account)
+    {
+        if (!_store.IsAvailable)
+            throw new PlatformNotSupportedException("Windows Credential Manager is only available on Windows.");
+
+        var normalized = NormalizeAccountName(account.Name);
+        var binding = ComputeBinding(account);
+        var stored = _store.Get(normalized);
+        if (stored is null || string.IsNullOrEmpty(stored.Password))
+            return (false, binding);
+
+        _store.Set(normalized, stored.Password, binding);
+        return (true, binding);
     }
 
     public bool DeletePassword(string accountName)
@@ -106,7 +207,8 @@ public sealed class PasswordResolver
         if (!_store.IsAvailable)
             return false;
 
-        return !string.IsNullOrEmpty(_store.Get(NormalizeAccountName(accountName)));
+        var stored = _store.Get(NormalizeAccountName(accountName));
+        return stored is not null && !string.IsNullOrEmpty(stored.Password);
     }
 
     public static string ReadPasswordHidden(Func<ConsoleKeyInfo> readKey, TextWriter output)
@@ -151,7 +253,7 @@ public sealed class WindowsCredentialStore : ICredentialStore
 
     public bool IsAvailable => OperatingSystem.IsWindows();
 
-    public string? Get(string accountName)
+    public StoredCredential? Get(string accountName)
     {
         if (!OperatingSystem.IsWindows())
             return null;
@@ -175,7 +277,9 @@ public sealed class WindowsCredentialStore : ICredentialStore
             try
             {
                 Marshal.Copy(credential.CredentialBlob, bytes, 0, bytes.Length);
-                return Encoding.Unicode.GetString(bytes);
+                var password = Encoding.Unicode.GetString(bytes);
+                var binding = string.IsNullOrWhiteSpace(credential.Comment) ? null : credential.Comment.Trim();
+                return new StoredCredential(password, binding);
             }
             finally
             {
@@ -188,7 +292,7 @@ public sealed class WindowsCredentialStore : ICredentialStore
         }
     }
 
-    public void Set(string accountName, string password)
+    public void Set(string accountName, string password, string? binding = null)
     {
         if (!OperatingSystem.IsWindows())
             throw new PlatformNotSupportedException("Windows Credential Manager is only available on Windows.");
@@ -210,6 +314,7 @@ public sealed class WindowsCredentialStore : ICredentialStore
             {
                 Type = CredTypeGeneric,
                 TargetName = target,
+                Comment = string.IsNullOrWhiteSpace(binding) ? null : binding.Trim(),
                 CredentialBlobSize = (uint)bytes.Length,
                 CredentialBlob = blobPtr,
                 Persist = CredPersistLocalMachine,

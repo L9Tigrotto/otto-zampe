@@ -11,15 +11,19 @@ public sealed record SenderGroup(
 
 public static class Reporter
 {
+    public const int MaxReportSubjectLength = 120;
+
     public static IReadOnlyList<SenderGroup> GroupBySender(
         IEnumerable<ScannedMessage> messages,
         int maxSampleSubjects = 3)
     {
         return messages
             .GroupBy(
-                m => string.IsNullOrWhiteSpace(m.FromAddress)
-                    ? "(unknown)"
-                    : m.FromAddress.Trim().ToLowerInvariant(),
+                m =>
+                {
+                    var normalized = StateStore.NormalizeSenderAddress(m.FromAddress);
+                    return normalized.Length == 0 ? "(unknown)" : normalized;
+                },
                 StringComparer.Ordinal)
             .Select(group =>
             {
@@ -62,6 +66,8 @@ public static class Reporter
         int skippedConversations = 0)
     {
         var sb = new StringBuilder();
+        sb.AppendLine(DatabaseQuery.UntrustedCompactHeader);
+        sb.AppendLine();
         sb.AppendLine($"# OttoZampe Report ({generatedAt:yyyy-MM-dd HH:mm})");
         sb.AppendLine();
         sb.AppendLine($"Messages scanned in this run: {totalMessages} across {groups.Count} sender(s).");
@@ -75,7 +81,7 @@ public static class Reporter
             sb.AppendLine();
             foreach (var progress in folderProgress)
             {
-                sb.AppendLine($"- [{progress.Account}] scanned {progress.ScannedApprox} of {progress.TotalMessages} ({progress.Folder}) (approx.)");
+                sb.AppendLine($"- [{EscapeCell(progress.Account)}] scanned {progress.ScannedApprox} of {progress.TotalMessages} ({EscapeCell(progress.Folder)}) (approx.)");
             }
         }
 
@@ -97,10 +103,10 @@ public static class Reporter
                 ? string.Join("; ", group.ListIds.Select(EscapeCell))
                 : "";
             var subjects = group.SampleSubjects.Count > 0
-                ? string.Join("; ", group.SampleSubjects.Select(EscapeCell))
+                ? string.Join("; ", group.SampleSubjects.Select(s => EscapeCell(ConsoleUi.Truncate(ConsoleUi.SanitizeForTerminal(s), MaxReportSubjectLength))))
                 : "(no subject)";
 
-            sb.AppendLine($"| {EscapeCell(group.Sender)} | {group.Count} | {unsub} | {listId} | {subjects} |");
+            sb.AppendLine($"| {EscapeCell(ConsoleUi.FormatSenderForDisplay(group.Sender))} | {group.Count} | {unsub} | {listId} | {subjects} |");
         }
 
         return sb.ToString();
@@ -168,22 +174,12 @@ public static class Reporter
 
     public static string EscapeCell(string value)
     {
-        var sb = new StringBuilder(value.Length);
-        foreach (var ch in value)
+        var clean = ConsoleUi.SanitizeForTerminal(value);
+        var sb = new StringBuilder(clean.Length);
+        foreach (var ch in clean)
         {
             switch (ch)
             {
-                case '\r':
-                case '\n':
-                case '\t':
-                    sb.Append(' ');
-                    break;
-                case var c when char.IsControl(c)
-                    || (c >= '\u202A' && c <= '\u202E')
-                    || (c >= '\u2066' && c <= '\u2069')
-                    || c == '\u200E'
-                    || c == '\u200F':
-                    break;
                 case '\\':
                     sb.Append(@"\\");
                     break;
@@ -215,6 +211,6 @@ public static class Reporter
             }
         }
 
-        return sb.ToString().Trim();
+        return sb.ToString();
     }
 }
