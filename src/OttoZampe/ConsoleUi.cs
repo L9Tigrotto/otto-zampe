@@ -339,8 +339,12 @@ public sealed class ConsoleUi
             return;
         }
 
-        var content = new Markup($"[bold]otto-zampe[/] [dim]({mode})[/]\n[dim]accounts:[/] {EscapeMarkup(accountNames)}");
-        var panel = new Panel(content)
+        WriteHeaderPanel($"[bold]otto-zampe[/] [dim]({mode})[/]\n[dim]accounts:[/] {EscapeMarkup(accountNames)}");
+    }
+
+    private void WriteHeaderPanel(string markup)
+    {
+        var panel = new Panel(new Markup(markup))
         {
             Border = PanelBorder(_out),
             UseSafeBorder = true,
@@ -348,6 +352,54 @@ public sealed class ConsoleUi
             Padding = new Padding(1, 0, 1, 0)
         };
         _out.Write(panel);
+    }
+
+    // Header for --apply/--undo (rich mode only; plain mode keeps its key/value block in the preview).
+    public void WriteCleanupHeader(CleanupHeader header)
+    {
+        if (_plain)
+            return;
+
+        var title = header.DryRun ? $"{header.Command}, dry run" : header.Command;
+        var lines = new List<string>
+        {
+            $"[bold]otto-zampe[/] [dim]({EscapeMarkup(title)})[/]",
+            $"[dim]account:[/]  {EscapeMarkup(header.Account)}",
+            $"[dim]folder:[/]   {EscapeMarkup(header.Folder)}",
+            $"[dim]{Markup.Escape((header.IdName.ToLowerInvariant() + ":").PadRight(9))}[/] {EscapeMarkup(header.Id)}"
+        };
+        if (header.PlanAge is TimeSpan age)
+            lines.Add($"[dim]plan age:[/] {EscapeMarkup(FormatPlanAge(age, header.PlanCreatedAt))}");
+        lines.Add($"[dim]label:[/]    [cyan]{EscapeMarkup(header.Label)}[/]");
+        if (header.DryRun)
+            lines.Add("[yellow]Dry run: no label created, no store commands issued.[/]");
+        WriteHeaderPanel(string.Join("\n", lines));
+    }
+
+    private void WriteSummaryPanel(string title, Color border, IEnumerable<(string Name, string ValueMarkup)> rows)
+    {
+        var grid = new Grid();
+        grid.AddColumn();
+        grid.AddColumn();
+        foreach (var (name, value) in rows)
+            grid.AddRow(new Markup(name), new Markup(value));
+
+        _out.Write(new Panel(grid)
+        {
+            Header = new PanelHeader($" {title} "),
+            Border = PanelBorder(_out),
+            UseSafeBorder = true,
+            BorderStyle = new Style(border),
+            Padding = new Padding(1, 0, 1, 0)
+        });
+    }
+
+    private static IEnumerable<(string Name, string ValueMarkup)> SkippedRows(IReadOnlyDictionary<string, int> skippedByReason)
+    {
+        var total = skippedByReason.Values.Sum();
+        yield return ("Skipped", total == 0 ? "[dim]none[/]" : $"[yellow]{total}[/]");
+        foreach (var (reason, count) in skippedByReason)
+            yield return ($"  [dim]{EscapeMarkup(reason)}[/]", $"[yellow]{count}[/]");
     }
 
     public void WriteWarning(string message)
@@ -384,6 +436,20 @@ public sealed class ConsoleUi
         }
 
         _out.MarkupLine($"[dim]{Markup.Escape(clean)}[/]");
+    }
+
+    // A copyable command must stay on one line: Spectre would word-wrap it at the terminal width.
+    public void WriteCommandHint(string label, string command)
+    {
+        var clean = SanitizeForTerminal(command);
+        if (_plain)
+        {
+            _plainOut.WriteLine($"{SanitizeForTerminal(label)} {clean}");
+            return;
+        }
+
+        _out.Markup($"[dim]{EscapeMarkup(label)}[/] ");
+        _out.Profile.Out.Writer.WriteLine(clean);
     }
 
     public void WriteError(string message, Exception? exception = null)
@@ -757,16 +823,7 @@ public sealed class ConsoleUi
         var terminalWidth = _out.Profile.Width > 0 ? _out.Profile.Width : 120;
         var layout = ComputeProgressLayout(rowSpecs.Select(r => r.RawLabel).ToList(), terminalWidth);
 
-        await _out.Progress()
-            .AutoClear(false)
-            .HideCompleted(false)
-            .Columns(
-                new FixedDescriptionColumn(layout.LabelWidth),
-                new ProgressBarColumn { Width = layout.BarWidth },
-                new FixedPercentageColumn(layout.PercentageWidth),
-                new FixedCountColumn(layout.CounterWidth),
-                new FixedElapsedColumn(layout.ElapsedWidth),
-                new FixedStatusColumn(layout.StatusWidth))
+        await CreateFixedProgress(layout)
             .StartAsync(async ctx =>
             {
                 var tasks = new Dictionary<(string Account, string Folder), ProgressTask>(FolderKeyComparer.Instance);
@@ -779,17 +836,189 @@ public sealed class ConsoleUi
                 }
 
                 foreach (var (accountName, folder, rawLabel) in rowSpecs)
-                {
-                    var paddedEscaped = Markup.Escape(FormatProgressLabel(rawLabel, layout.LabelWidth));
-                    var task = ctx.AddTask(paddedEscaped, autoStart: false, maxValue: 1);
-                    task.IsIndeterminate = true;
-                    task.Tag = new ProgressTaskState();
-                    tasks.TryAdd((accountName, folder), task);
-                }
+                    tasks.TryAdd((accountName, folder), AddWaitingTask(ctx, rawLabel, layout));
 
                 var reporter = new SpectreScanReporter(tasks, accountFolders);
                 await workAsync(reporter);
             });
+    }
+
+    private Progress CreateFixedProgress(ProgressLayout layout) =>
+        _out.Progress()
+            .AutoClear(false)
+            .HideCompleted(false)
+            .Columns(
+                new FixedDescriptionColumn(layout.LabelWidth),
+                new ProgressBarColumn { Width = layout.BarWidth },
+                new FixedPercentageColumn(layout.PercentageWidth),
+                new FixedCountColumn(layout.CounterWidth),
+                new FixedElapsedColumn(layout.ElapsedWidth),
+                new FixedStatusColumn(layout.StatusWidth));
+
+    private static ProgressTask AddWaitingTask(ProgressContext ctx, string rawLabel, ProgressLayout layout)
+    {
+        var task = ctx.AddTask(Markup.Escape(FormatProgressLabel(rawLabel, layout.LabelWidth)), autoStart: false, maxValue: 1);
+        task.IsIndeterminate = true;
+        task.Tag = new ProgressTaskState();
+        return task;
+    }
+
+    private int _liveDisplays;
+
+    // True while a cleanup step display is drawing; prompts must never be written while this is set.
+    public bool IsLiveDisplayActive => Volatile.Read(ref _liveDisplays) > 0;
+
+    // Null in plain mode: callers then keep the plain line output.
+    public CleanupProgress? CreateCleanupProgress() => _plain ? null : new CleanupProgress(this);
+
+    public sealed class CleanupProgress(ConsoleUi ui) : ICleanupProgress, IDisposable
+    {
+        private readonly Lock _sync = new();
+        private Dictionary<string, ProgressTask>? _tasks;
+        private TaskCompletionSource? _gate;
+        private Task? _display;
+
+        public void Header(CleanupHeader header) => ui.WriteCleanupHeader(header);
+
+        public void Start(IReadOnlyList<string> steps)
+        {
+            Stop();
+            var width = ui._out.Profile.Width > 0 ? ui._out.Profile.Width : 120;
+            var layout = ComputeProgressLayout(steps, width);
+            var ready = new TaskCompletionSource<Dictionary<string, ProgressTask>>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            Interlocked.Increment(ref ui._liveDisplays);
+            // Task.Run: the display must not capture the caller's sync context, since Stop blocks on it.
+            var display = Task.Run(() => ui.CreateFixedProgress(layout).StartAsync(async ctx =>
+            {
+                var tasks = new Dictionary<string, ProgressTask>(StringComparer.Ordinal);
+                foreach (var step in steps)
+                    tasks.TryAdd(step, AddWaitingTask(ctx, step, layout));
+                ready.TrySetResult(tasks);
+                await gate.Task;
+            }));
+
+            try
+            {
+                if (Task.WhenAny(ready.Task, display).GetAwaiter().GetResult() != ready.Task)
+                {
+                    display.GetAwaiter().GetResult();
+                    throw new InvalidOperationException("Progress display ended before it started.");
+                }
+            }
+            catch
+            {
+                Interlocked.Decrement(ref ui._liveDisplays);
+                throw;
+            }
+
+            lock (_sync)
+            {
+                _tasks = ready.Task.Result;
+                _gate = gate;
+                _display = display;
+            }
+        }
+
+        public void Status(string step, string status) => Update(step, task =>
+        {
+            var prev = task.Tag as ProgressTaskState ?? new ProgressTaskState();
+            task.Tag = prev with { StatusKind = ProgressStatusKind.Working, StatusText = NormalizeWorkingStatus(status) };
+        });
+
+        public void Count(string step, int done, int total, string status) => Update(step, task =>
+        {
+            task.Tag = new ProgressTaskState(done, total, HasCount: true, Failed: false, ProgressStatusKind.Working, NormalizeWorkingStatus(status));
+            if (total > 0)
+            {
+                task.IsIndeterminate = false;
+                task.MaxValue = total;
+                task.Value = Math.Min(done, total);
+            }
+        });
+
+        public void Done(string step, string? status = null, bool skipped = false) => Update(step, task =>
+        {
+            var prev = task.Tag as ProgressTaskState ?? new ProgressTaskState();
+            var text = SanitizeForTerminal(status);
+            task.Tag = prev with
+            {
+                StatusKind = skipped ? ProgressStatusKind.Skipped : ProgressStatusKind.Done,
+                StatusText = text.Length == 0 ? "done" : Truncate(text, ProgressStatusWidth)
+            };
+            Complete(task);
+        });
+
+        private static void Complete(ProgressTask task)
+        {
+            task.IsIndeterminate = false;
+            task.MaxValue = Math.Max(1, task.MaxValue);
+            task.Value = task.MaxValue;
+            task.StopTask();
+        }
+
+        private void Update(string step, Action<ProgressTask> apply)
+        {
+            lock (_sync)
+            {
+                if (_tasks is null || !_tasks.TryGetValue(step, out var task) || task.StopTime is not null)
+                    return;
+                if (!task.IsStarted)
+                    task.StartTask();
+                apply(task);
+            }
+        }
+
+        public void Stop()
+        {
+            Task display;
+            TaskCompletionSource gate;
+            lock (_sync)
+            {
+                if (_display is null || _gate is null || _tasks is null)
+                    return;
+
+                // Rows still open here were interrupted (error or Ctrl+C): close them so nothing stays half-drawn.
+                foreach (var task in _tasks.Values.Where(t => t.StopTime is null))
+                {
+                    var prev = task.Tag as ProgressTaskState ?? new ProgressTaskState();
+                    task.Tag = task.IsStarted
+                        ? prev with { Failed = true, StatusKind = ProgressStatusKind.Failed, StatusText = "stopped" }
+                        : prev with { StatusKind = ProgressStatusKind.Skipped, StatusText = "not run" };
+                    task.IsIndeterminate = false;
+                    task.StopTask();
+                }
+
+                display = _display;
+                gate = _gate;
+                _display = null;
+                _gate = null;
+                _tasks = null;
+            }
+
+            gate.TrySetResult();
+            try
+            {
+                display.GetAwaiter().GetResult();
+            }
+            finally
+            {
+                Interlocked.Decrement(ref ui._liveDisplays);
+            }
+        }
+
+        public void Dispose()
+        {
+            try
+            {
+                Stop();
+            }
+            catch (Exception)
+            {
+                // Dispose runs while an apply/undo error unwinds; a render failure must not hide that error.
+            }
+        }
     }
 
     public void WriteSummary(
@@ -1227,14 +1456,12 @@ public sealed class ConsoleUi
         }
 
         _out.MarkupLine($"[dim]{Markup.Escape(DatabaseQuery.UntrustedCompactHeader)}[/]");
-        if (plan.PlanId is not null)
-        {
-            _out.MarkupLine($"[bold]Plan ID:[/] [green]{EscapeMarkup(plan.PlanId)}[/] [dim](created {EscapeMarkup(plan.CreatedAt)}, expires {EscapeMarkup(plan.ExpiresAt)})[/]");
-        }
-        else
-        {
-            _out.MarkupLine($"[yellow]No plan persisted ({EscapeMarkup(CleanupPlanner.DescribeNotPersistedReason(plan))})[/] [dim](created {EscapeMarkup(plan.CreatedAt)})[/]");
-        }
+        var planLine = plan.PlanId is not null
+            ? $"[dim]plan id:[/]  [green]{EscapeMarkup(plan.PlanId)}[/]\n[dim]created:[/]  {EscapeMarkup(plan.CreatedAt)} [dim](expires {EscapeMarkup(plan.ExpiresAt)})[/]"
+            : $"[yellow]No plan persisted ({EscapeMarkup(CleanupPlanner.DescribeNotPersistedReason(plan))})[/]\n[dim]created:[/]  {EscapeMarkup(plan.CreatedAt)}";
+        var accountNames = plan.Accounts.Count > 0 ? string.Join(", ", plan.Accounts.Select(a => a.Account)) : "(none)";
+        WriteHeaderPanel(
+            $"[bold]otto-zampe[/] [dim](plan)[/]\n{planLine}\n[dim]accounts:[/] {EscapeMarkup(accountNames)}\n[dim]min age:[/]  {plan.Policy.MinAgeDays} day(s)");
 
         if (plan.Accounts.Count == 0)
         {
@@ -1378,13 +1605,7 @@ public sealed class ConsoleUi
             return;
         }
 
-        if (preview.DryRun)
-            _out.MarkupLine("[yellow]Dry run (no label created, no store commands issued):[/]");
-        _out.MarkupLine($"[bold]Account:[/]  {EscapeMarkup(preview.Account)}");
-        _out.MarkupLine($"[bold]Folder:[/]   {EscapeMarkup(preview.Folder)}");
-        _out.MarkupLine($"[bold]Plan ID:[/]  {EscapeMarkup(preview.PlanId)}");
-        _out.MarkupLine($"[bold]Plan age:[/] [dim]{EscapeMarkup(planAgeText)}[/]");
-        _out.MarkupLine($"[bold]Label:[/]    [cyan]{EscapeMarkup(preview.Label)}[/]");
+        // Account, folder, plan ID and label are in the header panel written before the live progress.
         if (breakdown.Count > 0)
         {
             var table = new Table
@@ -1407,8 +1628,12 @@ public sealed class ConsoleUi
             }
             _out.Write(table);
         }
-        _out.MarkupLine($"[bold]To label:[/] [bold]{preview.ToLabelCount}[/]");
-        _out.MarkupLine($"[bold]Skipped:[/]  [dim]{EscapeMarkup(skippedText)}[/]");
+        WriteSummaryPanel(preview.DryRun ? "Dry run" : "Preview", Color.SteelBlue,
+        [
+            ("Plan age", $"[dim]{EscapeMarkup(planAgeText)}[/]"),
+            ("To label", $"[bold green]{preview.ToLabelCount}[/]"),
+            .. SkippedRows(preview.SkippedByReason)
+        ]);
     }
 
     public void WriteUndoPreview(UndoPreview preview)
@@ -1440,10 +1665,6 @@ public sealed class ConsoleUi
             return;
         }
 
-        _out.MarkupLine($"[bold]Account:[/] {EscapeMarkup(preview.Account)}");
-        _out.MarkupLine($"[bold]Folder:[/]  {EscapeMarkup(preview.Folder)}");
-        _out.MarkupLine($"[bold]Run ID:[/]  {EscapeMarkup(preview.RunId)}");
-        _out.MarkupLine($"[bold]Label:[/]   [cyan]{EscapeMarkup(preview.Label)}[/]");
         if (preview.UidValidityChanged)
             _out.MarkupLine("[yellow]Note:[/]    UIDVALIDITY changed; messages located via X-GM-MSGID.");
         if (breakdown.Count > 0)
@@ -1465,8 +1686,51 @@ public sealed class ConsoleUi
             }
             _out.Write(table);
         }
-        _out.MarkupLine($"[bold]To undo:[/] [bold]{preview.ToUndoCount}[/]");
-        _out.MarkupLine($"[bold]Skipped:[/] [dim]{EscapeMarkup(skippedText)}[/]");
+        WriteSummaryPanel("Preview", Color.SteelBlue,
+        [
+            ("To undo", $"[bold green]{preview.ToUndoCount}[/]"),
+            .. SkippedRows(preview.SkippedByReason)
+        ]);
+    }
+
+    public void WriteApplyResult(ApplyResult result, TimeSpan elapsed)
+    {
+        if (_plain)
+        {
+            _plainOut.WriteLine(SanitizeForTerminal($"Applied label '{result.Label}' to {result.LabelledCount} message(s). Run ID: {result.RunId}"));
+            return;
+        }
+
+        WriteSummaryPanel("Applied", Color.Green,
+        [
+            ("Account", EscapeMarkup(result.Account)),
+            ("Label", $"[cyan]{EscapeMarkup(result.Label)}[/]"),
+            ("Run ID", EscapeMarkup(result.RunId)),
+            ("Labelled", $"[bold green]{result.LabelledCount}[/]"),
+            .. SkippedRows(result.SkippedByReason),
+            ("Elapsed", FormatElapsedCell(elapsed).Trim())
+        ]);
+    }
+
+    public void WriteUndoResult(UndoResult result, TimeSpan elapsed)
+    {
+        if (_plain)
+        {
+            _plainOut.WriteLine(SanitizeForTerminal($"Undo complete for run '{result.RunId}': removed label from {result.TotalUndone} message(s)."));
+            return;
+        }
+
+        var rows = new List<(string, string)>();
+        foreach (var acc in result.Accounts)
+        {
+            rows.Add(("Account", EscapeMarkup(acc.Account)));
+            rows.Add(("Label", $"[cyan]{EscapeMarkup(acc.Label)}[/]"));
+            rows.Add(("Run ID", EscapeMarkup(result.RunId)));
+            rows.Add(("Removed", $"[bold green]{acc.UndoneCount}[/]"));
+            rows.AddRange(SkippedRows(acc.SkippedByReason));
+        }
+        rows.Add(("Elapsed", FormatElapsedCell(elapsed).Trim()));
+        WriteSummaryPanel("Undone", Color.Green, rows);
     }
 
     public const int MaxDisplayedJunkApprovals = 40;

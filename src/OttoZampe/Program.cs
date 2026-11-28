@@ -26,6 +26,10 @@ public static class CliDispatcher
         }
     }
 
+    // Command prefix for the running build, so hints work for both the published dist build and 'dotnet run'.
+    public static string SelfCommand() =>
+        $"dotnet \"{Path.Combine(AppContext.BaseDirectory, typeof(CliDispatcher).Assembly.GetName().Name + ".dll")}\"";
+
     public static bool IsAgentMode(CliOptions cli, Func<string, string?>? getEnvVar = null)
     {
         if (cli.Agent)
@@ -58,15 +62,16 @@ public static class CliDispatcher
         bool? isOutputRedirected = null,
         TextReader? stdin = null,
         Func<AccountConfig, string, IMessageLabeler>? labelerFactory = null,
-        TimeSpan? batchDelay = null)
+        TimeSpan? batchDelay = null,
+        ConsoleUi? consoleUi = null)
     {
         var cli = CliOptions.Parse(args);
         var outWriter = stdout ?? Console.Out;
         var errWriter = stderr ?? Console.Error;
         var inReader = stdin ?? Console.In;
-        var ui = stdout is null && stderr is null
+        var ui = consoleUi ?? (stdout is null && stderr is null
             ? ConsoleUi.CreateDefault(cli.Plain, cli.Verbose)
-            : CreatePlainUi(outWriter, errWriter, cli.Verbose);
+            : CreatePlainUi(outWriter, errWriter, cli.Verbose));
         var inputRedirected = isInputRedirected ?? Console.IsInputRedirected;
         var outputRedirected = isOutputRedirected ?? Console.IsOutputRedirected;
         var envLookup = getEnvVar ?? Environment.GetEnvironmentVariable;
@@ -464,19 +469,22 @@ public static class CliDispatcher
                     Top: cli.TopSpecified ? cli.Top : null,
                     AllowIncompleteBackfill: cli.AllowIncompleteBackfill);
 
+                var format = cli.Format ?? "table";
+                // Live steps only for the table view: compact/json share stdout and must stay machine-readable.
+                using var planSteps = format == "table" ? ui.CreateCleanupProgress() : null;
                 var planResult = CleanupPlanner.CreatePlan(
                     planStatePath,
                     policy,
                     planOptions,
                     nowUtc: nowUtc,
                     ownerAddressesByAccount: ownerMap,
-                    migrationLog: planSchemaLog);
+                    migrationLog: planSchemaLog,
+                    progress: planSteps);
 
                 var planSchemaMsg = planSchemaLog.ToString().Trim();
                 if (planSchemaMsg.Length > 0)
                     ui.WriteInfo(planSchemaMsg);
 
-                var format = cli.Format ?? "table";
                 switch (format)
                 {
                     case "compact":
@@ -562,9 +570,12 @@ public static class CliDispatcher
                 }
             };
             Console.CancelKeyPress += applyCancelHandler;
+            var applyClock = Stopwatch.StartNew();
 
             try
             {
+                // Declared inside try so it stops (disposes) before a catch block writes the error or cancel line.
+                using var applySteps = ui.CreateCleanupProgress();
                 var applyPolicy = CleanupPolicy.LoadOrDefault(CleanupPolicy.ResolvePolicyPath(cli.ConfigPath));
                 var applySchemaLog = new StringWriter();
                 using var applyStore = new StateStore(applyStatePath, applySchemaLog, allowMigrate: true);
@@ -589,6 +600,7 @@ public static class CliDispatcher
                     onPreview: preview => ui.WriteApplyPreview(preview),
                     readConfirmation: expectedToken =>
                     {
+                        applySteps?.Stop();
                         ui.WriteConfirmationPrompt(expectedToken);
                         return inReader.ReadLine();
                     },
@@ -596,8 +608,9 @@ public static class CliDispatcher
                     batchDelay: batchDelay,
                     cancellationToken: applyCts.Token,
                     currentPolicy: applyPolicy,
-                    onProgress: ui.WriteInfo,
-                    onNotice: ui.WriteWarning);
+                    onProgress: applySteps is null ? ui.WriteInfo : null,
+                    onNotice: ui.WriteWarning,
+                    reporter: applySteps);
 
                 if (result.DryRun)
                 {
@@ -617,9 +630,9 @@ public static class CliDispatcher
                     return 0;
                 }
 
-                ui.WriteSuccess($"Applied label '{result.Label}' to {result.LabelledCount} message(s). Run ID: {result.RunId}");
+                ui.WriteApplyResult(result, applyClock.Elapsed);
                 var quotedAccount = ConsoleUi.SanitizeForTerminal(matchedAccount.Name);
-                ui.WriteInfo($"To undo: dotnet run --project src/OttoZampe -- --undo {result.RunId} --account \"{quotedAccount}\"");
+                ui.WriteCommandHint("To undo:", $"{SelfCommand()} --undo {result.RunId} --account \"{quotedAccount}\"");
                 return 0;
             }
             catch (OperationCanceledException) when (applyCts.IsCancellationRequested)
@@ -672,9 +685,11 @@ public static class CliDispatcher
                 }
             };
             Console.CancelKeyPress += undoCancelHandler;
+            var undoClock = Stopwatch.StartNew();
 
             try
             {
+                using var undoSteps = ui.CreateCleanupProgress();
                 var undoSchemaLog = new StringWriter();
                 using var undoStore = new StateStore(undoStatePath, undoSchemaLog, allowMigrate: true);
                 var undoSchemaMsg = undoSchemaLog.ToString().Trim();
@@ -696,11 +711,13 @@ public static class CliDispatcher
                     onPreview: preview => ui.WriteUndoPreview(preview),
                     readConfirmation: expectedToken =>
                     {
+                        undoSteps?.Stop();
                         ui.WriteConfirmationPrompt(expectedToken);
                         return inReader.ReadLine();
                     },
                     batchDelay: batchDelay,
-                    cancellationToken: undoCts.Token);
+                    cancellationToken: undoCts.Token,
+                    reporter: undoSteps);
 
                 if (result.Accounts.Count == 0)
                 {
@@ -714,7 +731,7 @@ public static class CliDispatcher
                     return 1;
                 }
 
-                ui.WriteSuccess($"Undo complete for run '{result.RunId}': removed label from {result.TotalUndone} message(s).");
+                ui.WriteUndoResult(result, undoClock.Elapsed);
                 return 0;
             }
             catch (OperationCanceledException) when (undoCts.IsCancellationRequested)

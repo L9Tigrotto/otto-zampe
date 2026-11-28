@@ -2099,7 +2099,7 @@ public class CleanupTests
             Assert.Contains("Warning: --overwrite-human is ignored", planOut.ToString());
             Assert.Contains("Warning: --dry-run is ignored", planOut.ToString());
 
-            // Apply undo hint quotes account name with spaces and uses --project src/OttoZampe.
+            // Apply undo hint quotes account name with spaces and points at the running build's OttoZampe.dll.
             var plan = CleanupPlanner.CreatePlan(dbPath, CleanupPolicy.Default, new PlanOptions(), NowUtc);
             var creds = new FakeCredentialStore(isAvailable: true);
             creds.Set("my account", "app-pw", "imap.gmail.com|993|me@gmail.com");
@@ -2116,8 +2116,15 @@ public class CleanupTests
                 stdin: new StringReader("LABEL 5\n"),
                 labelerFactory: (_, _) => fake, batchDelay: TimeSpan.Zero);
             Assert.Equal(0, applyCode);
-            Assert.Contains("dotnet run --project src/OttoZampe -- --undo", applyOut.ToString());
+            var expectedDll = Path.Combine(AppContext.BaseDirectory, "OttoZampe.dll");
+            Assert.Contains($"To undo: dotnet \"{expectedDll}\" --undo run-", applyOut.ToString());
+            Assert.Equal($"dotnet \"{expectedDll}\"", CliDispatcher.SelfCommand());
+            Assert.DoesNotContain("dotnet run --project src/OttoZampe -- --undo", applyOut.ToString());
             Assert.Contains("--account \"my account\"", applyOut.ToString());
+            // Plain mode gains a throttled labelling line; no live widgets or ANSI codes.
+            Assert.Contains("Labelling: 5/5", applyOut.ToString());
+            Assert.Contains("Applied label 'OttoZampe/junk-", applyOut.ToString());
+            Assert.DoesNotContain('\u001b', applyOut.ToString());
 
             // Launcher exits with distinct code 3 when dist\OttoZampe.dll is missing (tested in isolated temp copy).
             if (OperatingSystem.IsWindows())
@@ -2634,6 +2641,300 @@ public class CleanupTests
         {
             TryDeleteDir(dir);
         }
+    }
+
+    // Records whether a live display was still drawing at the moment the typed prompt is read.
+    private sealed class PromptProbeReader(ConsoleUi ui, StringWriter output, string answer) : TextReader
+    {
+        public bool? LiveDisplayActiveAtPrompt { get; private set; }
+        public string OutputAtPrompt { get; private set; } = "";
+
+        public override string? ReadLine()
+        {
+            LiveDisplayActiveAtPrompt = ui.IsLiveDisplayActive;
+            OutputAtPrompt = StripAnsi(output.ToString());
+            return answer;
+        }
+    }
+
+    private static string StripAnsi(string text) => Regex.Replace(text, @"\x1b\[[0-9;?]*[A-Za-z]", "");
+
+    private static (ConsoleUi Ui, StringWriter Out, StringWriter Err) CreateRichUi(bool ansi = true, int width = 160)
+    {
+        var outW = new StringWriter();
+        var errW = new StringWriter();
+        IAnsiConsole Make(StringWriter w)
+        {
+            var c = AnsiConsole.Create(new AnsiConsoleSettings
+            {
+                Ansi = ansi ? AnsiSupport.Yes : AnsiSupport.No,
+                ColorSystem = ColorSystemSupport.NoColors,
+                Interactive = ansi ? InteractionSupport.Yes : InteractionSupport.No,
+                Out = new AnsiConsoleOutput(w)
+            });
+            c.Profile.Width = width;
+            c.Profile.Capabilities.Unicode = false;
+            return c;
+        }
+
+        return (new ConsoleUi(Make(outW), Make(errW), plain: false, plainOut: outW, plainErr: errW), outW, errW);
+    }
+
+    [Fact]
+    public async Task Cli_ApplyAndUndo_RichMode_HeaderLiveBarsPromptAfterProgress_ResultPanelAndUndoHint()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var (_, _, planId, fake) = SeedFiveMessageThreadPlan(dir);
+            var cfgPath = Path.Combine(dir, "accounts.json");
+            var credStore = new FakeCredentialStore(isAvailable: true);
+            credStore.Set("personal", "app-pw-1234", "imap.gmail.com|993|me@gmail.com");
+
+            // Narrower than the undo hint, which must still come out on one line.
+            var (ui, outW, errW) = CreateRichUi(width: 100);
+            var probe = new PromptProbeReader(ui, outW, "LABEL 5");
+            var code = await CliDispatcher.RunAsync(
+                ["--apply", planId, "--account", "personal", "--config", cfgPath],
+                outW, errW, _ => null,
+                isInputRedirected: false, isOutputRedirected: false,
+                credentialStore: credStore, clock: () => NowUtc,
+                stdin: probe, labelerFactory: (_, _) => fake, batchDelay: TimeSpan.Zero, consoleUi: ui);
+
+            Assert.Equal(0, code);
+            Assert.Equal(string.Empty, errW.ToString());
+            Assert.False(probe.LiveDisplayActiveAtPrompt);
+            Assert.False(ui.IsLiveDisplayActive);
+
+            // Before the prompt: header panel, then phase rows that all finished (bar reached 5/5).
+            var beforePrompt = probe.OutputAtPrompt;
+            var promptAt = beforePrompt.IndexOf("Type LABEL 5 to confirm", StringComparison.Ordinal);
+            Assert.True(promptAt > 0, beforePrompt);
+            int Before(string s) { var i = beforePrompt.IndexOf(s, StringComparison.Ordinal); Assert.True(i >= 0 && i < promptAt, $"Missing '{s}' before prompt in:\n{beforePrompt}"); return i; }
+            Assert.True(Before("otto-zampe (apply)") < Before(CleanupRunner.ConnectStep));
+            Before("account:  personal");
+            Before("folder:   [Gmail]/All Mail");
+            Before($"plan id:  {planId}");
+            Before("plan age:");
+            Before("label:    OttoZampe/junk-20261127-1200");
+            Before("uidvalidity ok");
+            Before(CleanupRunner.ThreadCheckStep);
+            Before("no new mail");
+            Before(CleanupRunner.MetadataStep);
+            Before("5/5");
+            Assert.Contains(" done ", beforePrompt[beforePrompt.LastIndexOf(CleanupRunner.MetadataStep, StringComparison.Ordinal)..]);
+            Before("Senders to label");
+            Before("To label");
+            Assert.DoesNotContain("Connecting to personal", beforePrompt);
+            Assert.DoesNotContain("Live metadata: 5/5", beforePrompt);
+
+            // After the prompt: the labelling bar, the result panel and an undo hint for the running build.
+            var afterPrompt = StripAnsi(outW.ToString())[promptAt..];
+            Assert.Contains("Label OttoZampe/junk-20261127-1200", afterPrompt);
+            Assert.Contains("5/5", afterPrompt);
+            Assert.Contains("Applied", afterPrompt);
+            Assert.Contains("Labelled", afterPrompt);
+            Assert.Contains("Elapsed", afterPrompt);
+            var runId = Regex.Match(afterPrompt, @"run-\d{8}-\d{6}-[0-9a-f]{8}").Value;
+            Assert.NotEmpty(runId);
+            var dll = Path.Combine(AppContext.BaseDirectory, "OttoZampe.dll");
+            var hint = $"To undo: dotnet \"{dll}\" --undo {runId} --account \"personal\"";
+            Assert.True(hint.Length > 100);
+            Assert.Contains(hint, afterPrompt);
+            Assert.Single(fake.AddedBatches);
+
+            // Undo: same layout, removal bar, result panel; prompt only after the display stopped.
+            var (undoUi, undoOut, undoErr) = CreateRichUi();
+            var undoProbe = new PromptProbeReader(undoUi, undoOut, "UNDO 5");
+            Assert.Equal(0, await CliDispatcher.RunAsync(
+                ["--undo", runId, "--account", "personal", "--config", cfgPath],
+                undoOut, undoErr, _ => null,
+                isInputRedirected: false, isOutputRedirected: false,
+                credentialStore: credStore, clock: () => NowUtc,
+                stdin: undoProbe, labelerFactory: (_, _) => fake, batchDelay: TimeSpan.Zero, consoleUi: undoUi));
+            Assert.False(undoProbe.LiveDisplayActiveAtPrompt);
+            var undoBefore = undoProbe.OutputAtPrompt;
+            Assert.Contains("otto-zampe (undo)", undoBefore);
+            Assert.Contains($"run id:   {runId}", undoBefore);
+            Assert.Contains("Type UNDO 5 to confirm", undoBefore);
+            Assert.Contains("To undo", undoBefore);
+            var undoAfter = StripAnsi(undoOut.ToString())[undoBefore.Length..];
+            Assert.Contains("Remove OttoZampe/junk-20261127-1200", undoAfter);
+            Assert.Contains("5/5", undoAfter);
+            Assert.Contains("Undone", undoAfter);
+            Assert.Contains("Removed", undoAfter);
+            Assert.Single(fake.RemovedBatches);        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task Cli_Apply_RichMode_SlowThreadPath_WarnsDuringLiveDisplay_AndCountsSearches()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var (dbPath, _, planId, fake) = SeedFiveMessageThreadPlan(dir);
+            ExecSql(dbPath, "UPDATE plan_messages SET snapshot_last_uid = NULL;");
+            var credStore = new FakeCredentialStore(isAvailable: true);
+            credStore.Set("personal", "app-pw-1234", "imap.gmail.com|993|me@gmail.com");
+
+            var (ui, outW, errW) = CreateRichUi();
+            Assert.Equal(0, await CliDispatcher.RunAsync(
+                ["--apply", planId, "--account", "personal", "--dry-run", "--config", Path.Combine(dir, "accounts.json")],
+                outW, errW, _ => null, isInputRedirected: false, isOutputRedirected: false,
+                credentialStore: credStore, clock: () => NowUtc,
+                labelerFactory: (_, _) => fake, batchDelay: TimeSpan.Zero, consoleUi: ui));
+            Assert.False(ui.IsLiveDisplayActive);
+            var text = StripAnsi(outW.ToString());
+            Assert.Contains("Warning:", text);
+            Assert.Contains("no scan snapshot", text);
+            Assert.Contains("3 searched", text);
+            Assert.Contains("otto-zampe (apply, dry run)", text);
+            Assert.Contains("Dry run complete", text);
+            Assert.Equal(3, fake.ThreadSearchCount);
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task Apply_RichMode_FailureOrCancelStopsDisplayCleanly_AndRowsShowStopped()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var (dbPath, account, planId, fake) = SeedFiveMessageThreadPlan(dir);
+            using var store = new StateStore(dbPath, TextWriter.Null, allowMigrate: false);
+
+            // Cancelled during the thread check: the 'using' stops the display before the exception reaches the caller.
+            var (ui, outW, _) = CreateRichUi();
+            using var cts = new CancellationTokenSource();
+            cts.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+            {
+                using var steps = ui.CreateCleanupProgress();
+                await CleanupRunner.ApplyAsync(store, account, fake, new ApplyOptions(planId, "personal"),
+                    _ => Assert.Fail("no preview after cancel"),
+                    _ =>
+                    {
+                        Assert.Fail("no prompt after cancel");
+                        return null;
+                    },
+                    nowUtc: NowUtc, batchDelay: TimeSpan.Zero, cancellationToken: cts.Token, reporter: steps);
+            });
+            Assert.False(ui.IsLiveDisplayActive);
+            var text = StripAnsi(outW.ToString());
+            Assert.Contains("uidvalidity ok", text);
+            Assert.Contains("stopped", text);
+            Assert.Contains("not run", text);
+
+            // UIDVALIDITY mismatch through the CLI: display stopped, error goes to the error panel.
+            fake.LiveUidValidity = 999;
+            var credStore = new FakeCredentialStore(isAvailable: true);
+            credStore.Set("personal", "app-pw-1234", "imap.gmail.com|993|me@gmail.com");
+            var (cliUi, cliOut, cliErr) = CreateRichUi();
+            Assert.Equal(1, await CliDispatcher.RunAsync(
+                ["--apply", planId, "--account", "personal", "--config", Path.Combine(dir, "accounts.json")],
+                cliOut, cliErr, _ => null, isInputRedirected: false, isOutputRedirected: false,
+                credentialStore: credStore, clock: () => NowUtc, stdin: new StringReader(""),
+                labelerFactory: (_, _) => fake, batchDelay: TimeSpan.Zero, consoleUi: cliUi));
+            Assert.False(cliUi.IsLiveDisplayActive);
+            Assert.Contains("stopped", cliOut.ToString());
+            Assert.Contains("Errors", cliErr.ToString());
+            Assert.Contains("UIDVALIDITY mismatch", cliErr.ToString());
+            Assert.DoesNotContain("app-pw-1234", cliOut.ToString() + cliErr.ToString());
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task Cli_Plan_RichTableShowsPhaseBarsAndHeader_JsonAndPlainStayClean()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            SeedFiveMessageThreadPlan(dir);
+            var cfgPath = Path.Combine(dir, "accounts.json");
+
+            var (ui, outW, _) = CreateRichUi();
+            Assert.Equal(0, await CliDispatcher.RunAsync(["--plan", "--config", cfgPath], outW, new StringWriter(), _ => null,
+                isInputRedirected: true, clock: () => NowUtc.AddMinutes(5), consoleUi: ui));
+            var text = StripAnsi(outW.ToString());
+            int Pos(string s) { var i = text.IndexOf(s, StringComparison.Ordinal); Assert.True(i >= 0, $"Missing '{s}' in:\n{text}"); return i; }
+            Assert.True(Pos(CleanupPlanner.ReadStep) < Pos(DatabaseQuery.UntrustedCompactHeader));
+            Pos(CleanupPlanner.EvaluateStep);
+            Pos(CleanupPlanner.SaveStep);
+            Pos("1/1");
+            Assert.True(Pos(DatabaseQuery.UntrustedCompactHeader) < Pos("otto-zampe (plan)"));
+            Pos("plan id:");
+            Pos("accounts: personal");
+            Assert.False(ui.IsLiveDisplayActive);
+
+            // JSON on stdout gets no live display mixed in.
+            var (jsonUi, jsonConsoleOut, _) = CreateRichUi();
+            var jsonOut = new StringWriter();
+            Assert.Equal(0, await CliDispatcher.RunAsync(["--plan", "--format", "json", "--config", cfgPath], jsonOut, new StringWriter(), _ => null,
+                isInputRedirected: true, clock: () => NowUtc.AddMinutes(6), consoleUi: jsonUi));
+            using (JsonDocument.Parse(jsonOut.ToString())) { }
+            Assert.DoesNotContain(CleanupPlanner.ReadStep, jsonConsoleOut.ToString());
+
+            // Plain table: unchanged compact text, no step rows.
+            var plainOut = new StringWriter();
+            Assert.Equal(0, await CliDispatcher.RunAsync(["--plan", "--config", cfgPath], plainOut, new StringWriter(), _ => null,
+                isInputRedirected: true, isOutputRedirected: true, clock: () => NowUtc.AddMinutes(7)));
+            Assert.StartsWith(DatabaseQuery.UntrustedCompactHeader, plainOut.ToString());
+            Assert.DoesNotContain(CleanupPlanner.ReadStep, plainOut.ToString());
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
+    public void RichCleanupPanels_EscapeHostileText_AndPlainResultLinesStayUnchanged()
+    {
+        const string hostile = "acc[red]x[/]\u001b[31m\u0007";
+        var (ui, outW, _) = CreateRichUi(ansi: false, width: 200);
+        ui.WriteCleanupHeader(new CleanupHeader("apply", hostile, "[Gmail]/All [b]Mail", "OttoZampe/junk-1", "Plan ID", "p[bold]1", "2026-11-27T10:00:00Z", TimeSpan.FromHours(2), DryRun: true));
+        var skipped = new Dictionary<string, int> { ["starred"] = 2, ["[red]evil[/]"] = 1 };
+        ui.WriteApplyPreview(new ApplyPreview("p1", hostile, "f", "OttoZampe/junk-1", 3, skipped, DryRun: true, "2026-11-27T10:00:00Z", TimeSpan.FromHours(2),
+            [new ActionSenderBreakdownRow("[link]x@y.example[/]", 3, HumanOverride: true)]));
+        ui.WriteApplyResult(new ApplyResult("run-1", "p1", hostile, "f", "OttoZampe/junk-1", 3, 3, skipped, DryRun: false, Aborted: false), TimeSpan.FromSeconds(65));
+        ui.WriteUndoResult(new UndoResult("run-1", [new UndoAccountResult(hostile, "f", "OttoZampe/junk-1", 3, 3, skipped, Aborted: false)], 3, false), TimeSpan.FromSeconds(5));
+        var text = outW.ToString();
+        Assert.Contains("otto-zampe (apply, dry run)", text);
+        Assert.Contains("acc[red]x[/][31m", text);
+        Assert.Contains("[Gmail]/All [b]Mail", text);
+        Assert.Contains("p[bold]1", text);
+        Assert.Contains("2h 0m ago", text);
+        Assert.Contains("[link]x@y.example[/] (human)", text);
+        Assert.Contains("[red]evil[/]", text);
+        Assert.Contains("00:01:05", text);
+        Assert.Contains("Removed", text);
+        Assert.DoesNotContain('\u001b', text);
+        Assert.DoesNotContain('\u0007', text);
+
+        // Plain mode keeps the exact result lines the CLI printed before (and no header block of its own).
+        var plainOut = new StringWriter();
+        var dummy = AnsiConsole.Create(new AnsiConsoleSettings { Ansi = AnsiSupport.No, Out = new AnsiConsoleOutput(plainOut) });
+        var plainUi = new ConsoleUi(dummy, dummy, plain: true, plainOut: plainOut, plainErr: new StringWriter());
+        Assert.Null(plainUi.CreateCleanupProgress());
+        plainUi.WriteCleanupHeader(new CleanupHeader("apply", "a", "f", "l", "Plan ID", "p"));
+        plainUi.WriteApplyResult(new ApplyResult("run-1", "p1", "a", "f", "OttoZampe/junk-1", 3, 3, skipped, false, false), TimeSpan.Zero);
+        plainUi.WriteUndoResult(new UndoResult("run-1", [], 3, false), TimeSpan.Zero);
+        Assert.Equal(
+            "Applied label 'OttoZampe/junk-1' to 3 message(s). Run ID: run-1" + Environment.NewLine +
+            "Undo complete for run 'run-1': removed label from 3 message(s)." + Environment.NewLine,
+            plainOut.ToString());
     }
 
     [Fact]

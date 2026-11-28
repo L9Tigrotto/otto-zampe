@@ -72,8 +72,37 @@ public sealed record UndoResult(
     int TotalUndone,
     bool AnyAborted);
 
+public sealed record CleanupHeader(
+    string Command,
+    string Account,
+    string Folder,
+    string Label,
+    string IdName,
+    string Id,
+    string PlanCreatedAt = "",
+    TimeSpan? PlanAge = null,
+    bool DryRun = false);
+
+// Live step progress for --plan/--apply/--undo. ConsoleUi implements it in rich mode only, so the core never references Spectre.
+public interface ICleanupProgress
+{
+    void Header(CleanupHeader header);
+    void Start(IReadOnlyList<string> steps);
+    void Status(string step, string status);
+    void Count(string step, int done, int total, string status);
+    void Done(string step, string? status = null, bool skipped = false);
+    // Ends the live display; must run before any preview or typed prompt is written.
+    void Stop();
+}
+
 public static class CleanupRunner
 {
+    public const string ConnectStep = "Connect and open folder";
+    public const string ThreadCheckStep = "Thread check";
+    public const string MetadataStep = "Live metadata";
+    public static string LabelStep(string label) => $"Label {label}";
+    public static string RemoveLabelStep(string label) => $"Remove {label}";
+
     public const int FetchChunkSize = 200;
     public const int LabelBatchSize = 500;
     public const int SearchDelayInterval = 50;
@@ -97,10 +126,16 @@ public static class CleanupRunner
         CancellationToken cancellationToken = default,
         CleanupPolicy? currentPolicy = null,
         Action<string>? onProgress = null,
-        Action<string>? onNotice = null)
+        Action<string>? onNotice = null,
+        ICleanupProgress? reporter = null)
     {
         var progress = onProgress ?? (_ => { });
         var notice = onNotice ?? progress;
+        void Preview(ApplyPreview p)
+        {
+            reporter?.Stop();
+            onPreview(p);
+        }
         if (options.Limit is int lim && lim < 1)
             throw new ArgumentOutOfRangeException(nameof(options), "--limit must be a positive integer.");
 
@@ -124,6 +159,8 @@ public static class CleanupRunner
             : Math.Max(planPolicy.MinAgeDays, currentPolicy.MinAgeDays);
         var cutoffUtc = utcNow - TimeSpan.FromDays(effectiveMinAgeDays);
         var humanOverrideSenders = LoadHumanOverrideSenders(storedPlan.AccountTotalsJson, account.Name);
+        CleanupHeader Head(string folder) => new(
+            "apply", account.Name, folder, runLabel, "Plan ID", options.PlanId, storedPlan.CreatedAt, planAge, options.DryRun);
 
         var accountPlanMessages = storedPlan.Messages
             .Where(m => string.Equals(m.Account, options.AccountName, StringComparison.OrdinalIgnoreCase))
@@ -132,7 +169,8 @@ public static class CleanupRunner
         if (accountPlanMessages.Count == 0)
         {
             var emptySkipped = new Dictionary<string, int>(StringComparer.Ordinal);
-            onPreview(new ApplyPreview(options.PlanId, account.Name, "(none)", runLabel, 0, emptySkipped, options.DryRun, storedPlan.CreatedAt, planAge, []));
+            reporter?.Header(Head("(none)"));
+            Preview(new ApplyPreview(options.PlanId, account.Name, "(none)", runLabel, 0, emptySkipped, options.DryRun, storedPlan.CreatedAt, planAge, []));
             return new ApplyResult(null, options.PlanId, account.Name, "(none)", runLabel, 0, 0, emptySkipped, options.DryRun, Aborted: false);
         }
 
@@ -176,7 +214,8 @@ public static class CleanupRunner
         {
             var emptySkipped = new Dictionary<string, int>(StringComparer.Ordinal);
             var folderName = accountPlanMessages[0].Folder;
-            onPreview(new ApplyPreview(options.PlanId, account.Name, folderName, runLabel, 0, emptySkipped, options.DryRun, storedPlan.CreatedAt, planAge, []));
+            reporter?.Header(Head(folderName));
+            Preview(new ApplyPreview(options.PlanId, account.Name, folderName, runLabel, 0, emptySkipped, options.DryRun, storedPlan.CreatedAt, planAge, []));
             return new ApplyResult(null, options.PlanId, account.Name, folderName, runLabel, 0, 0, emptySkipped, options.DryRun, Aborted: false);
         }
 
@@ -199,6 +238,9 @@ public static class CleanupRunner
                 pending.Add(pm);
         }
 
+        reporter?.Header(Head(targetFolder));
+        reporter?.Start([ConnectStep, ThreadCheckStep, MetadataStep]);
+        reporter?.Status(ConnectStep, "connecting");
         progress($"Connecting to {account.Name} and opening {targetFolder}...");
         var liveUidValidity = await labeler.OpenFolderReadWriteAsync(targetFolder, cancellationToken);
         if (liveUidValidity != expectedUidValidity)
@@ -208,6 +250,7 @@ public static class CleanupRunner
         }
 
         progress($"Opened {targetFolder} (UIDVALIDITY {liveUidValidity} matches the plan).");
+        reporter?.Done(ConnectStep, "uidvalidity ok");
 
         // Fast thread check: one search for UIDs above the plan snapshot replaces one search per thread.
         HashSet<ulong>? threadsWithNewMail = null;
@@ -225,10 +268,18 @@ public static class CleanupRunner
             }
             else
             {
-                threadsWithNewMail = await CollectThreadsWithNewMailAsync(labeler, targetFolder, snapshot, progress, cancellationToken);
+                threadsWithNewMail = await CollectThreadsWithNewMailAsync(labeler, targetFolder, snapshot, progress, reporter, cancellationToken);
                 if (threadsWithNewMail is null)
                     notice("A message that arrived after the plan has no Gmail thread id; falling back to the slower per-thread search.");
             }
+
+            if (threadsWithNewMail is null)
+                reporter?.Status(ThreadCheckStep, "per-thread");
+        }
+        else
+        {
+            reporter?.Done(ThreadCheckStep, "nothing pending", skipped: true);
+            reporter?.Done(MetadataStep, "nothing pending", skipped: true);
         }
 
         var liveByUid = new Dictionary<uint, LiveMessageMetadata>();
@@ -258,6 +309,7 @@ public static class CleanupRunner
                 liveByUid[meta.Uid] = meta;
 
             fetchedPlanned += chunk.Count;
+            reporter?.Count(MetadataStep, fetchedPlanned, pending.Count, "fetching");
             if (fetchedPlanned >= nextFetchReport || fetchedPlanned == pending.Count)
             {
                 progress($"Live metadata: {fetchedPlanned}/{pending.Count}");
@@ -297,6 +349,7 @@ public static class CleanupRunner
 
                     var liveThreadUids = await labeler.SearchThreadUidsAsync(liveTid, cancellationToken);
                     threadSearchesRun++;
+                    reporter?.Count(ThreadCheckStep, threadSearchesRun, expectedThreadSearches, "per-thread");
                     if (threadSearchesRun % threadReportStep == 0)
                         progress($"Per-thread check: {threadSearchesRun}/~{expectedThreadSearches} thread(s) searched");
 
@@ -318,6 +371,13 @@ public static class CleanupRunner
             }
         }
 
+        if (pending.Count > 0)
+        {
+            if (threadsWithNewMail is null)
+                reporter?.Done(ThreadCheckStep, $"{threadSearchesRun} searched");
+            reporter?.Done(MetadataStep, fetchedPlanned < pending.Count ? "limit reached" : null);
+        }
+
         var orderedSkipped = skippedByReason
             .OrderBy(kv => kv.Key, StringComparer.Ordinal)
             .ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.Ordinal);
@@ -332,7 +392,7 @@ public static class CleanupRunner
             .ThenBy(r => r.Sender, StringComparer.Ordinal)
             .ToList();
 
-        onPreview(new ApplyPreview(
+        Preview(new ApplyPreview(
             PlanId: options.PlanId,
             Account: account.Name,
             Folder: targetFolder,
@@ -377,9 +437,14 @@ public static class CleanupRunner
         }
 
         var runId = GenerateRunId(utcNow, options.PlanId, account.Name, runLabel, readyToLabel);
+        var labelStep = LabelStep(runLabel);
+        reporter?.Start([labelStep]);
+        reporter?.Status(labelStep, "creating label");
         await labeler.EnsureLabelExistsAsync(runLabel, cancellationToken);
 
         int labelledCount = 0;
+        int labelReportStep = Math.Max(LabelBatchSize, readyToLabel.Count / 10);
+        int nextLabelReport = labelReportStep;
         var appliedAtStr = utcNow.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
 
         for (int offset = 0; offset < readyToLabel.Count; offset += LabelBatchSize)
@@ -407,10 +472,19 @@ public static class CleanupRunner
 
             store.MarkActionsApplied(runId, account.Name, targetFolder, expectedUidValidity, batchUids);
             labelledCount += batch.Count;
+            reporter?.Count(labelStep, labelledCount, readyToLabel.Count, "labelling");
+            if (labelledCount >= nextLabelReport || labelledCount == readyToLabel.Count)
+            {
+                progress($"Labelling: {labelledCount}/{readyToLabel.Count}");
+                nextLabelReport = labelledCount + labelReportStep;
+            }
 
             if (offset + LabelBatchSize < readyToLabel.Count && delay > TimeSpan.Zero)
                 await Task.Delay(delay, cancellationToken);
         }
+
+        reporter?.Done(labelStep);
+        reporter?.Stop();
 
         return new ApplyResult(
             RunId: runId,
@@ -431,17 +505,25 @@ public static class CleanupRunner
         string folder,
         uint snapshotLastUid,
         Action<string> progress,
+        ICleanupProgress? reporter,
         CancellationToken cancellationToken)
     {
         var threads = new HashSet<ulong>();
         if (snapshotLastUid == uint.MaxValue)
+        {
+            reporter?.Done(ThreadCheckStep, "no new mail", skipped: true);
             return threads;
+        }
 
+        reporter?.Status(ThreadCheckStep, "searching");
         progress($"Checking threads: searching {folder} for messages newer than the plan (UID > {snapshotLastUid})...");
         var matched = await labeler.SearchUidsFromAsync(snapshotLastUid + 1, cancellationToken);
         // Filter client-side: IMAP 'N:*' returns the highest UID even when N is above it.
         var newUids = matched.Where(uid => uid > snapshotLastUid).Distinct().OrderBy(uid => uid).ToList();
         progress($"Checking threads: new messages since the plan: {newUids.Count}");
+        reporter?.Count(ThreadCheckStep, 0, newUids.Count, "new mail");
+        if (newUids.Count == 0)
+            reporter?.Done(ThreadCheckStep, "no new mail", skipped: true);
 
         for (int offset = 0; offset < newUids.Count; offset += NewMailFetchChunkSize)
         {
@@ -457,10 +539,13 @@ public static class CleanupRunner
                 threads.Add(tid);
             }
 
+            reporter?.Count(ThreadCheckStep, offset + chunk.Count, newUids.Count, "new mail");
             if (newUids.Count > NewMailFetchChunkSize)
                 progress($"Checking threads: fetched {offset + chunk.Count}/{newUids.Count} new message(s)");
         }
 
+        if (newUids.Count > 0)
+            reporter?.Done(ThreadCheckStep, $"{threads.Count} blocked");
         progress($"Checking threads: {threads.Count} thread(s) received new mail; planned messages in them will be skipped.");
         return threads;
     }
@@ -473,7 +558,8 @@ public static class CleanupRunner
         Action<UndoPreview> onPreview,
         Func<string, string?> readConfirmation,
         TimeSpan? batchDelay = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        ICleanupProgress? reporter = null)
     {
         var delay = batchDelay ?? DefaultBatchDelay;
         var allActions = store.GetRunActions(options.RunId, options.AccountFilter);
@@ -515,11 +601,15 @@ public static class CleanupRunner
         var label = first.Label;
 
         cancellationToken.ThrowIfCancellationRequested();
+        reporter?.Header(new CleanupHeader("undo", accountConfig.Name, folder, label, "Run ID", options.RunId));
+        reporter?.Start([ConnectStep, MetadataStep]);
+        reporter?.Status(ConnectStep, "connecting");
         await using var labeler = await openLabelerAsync(accountConfig, cancellationToken);
         var liveUidValidity = await labeler.OpenFolderReadWriteAsync(folder, cancellationToken);
 
         var distinctValidities = activeActions.Select(a => a.UidValidity).Distinct().ToList();
         var uidValidityChanged = distinctValidities.Count != 1 || liveUidValidity != distinctValidities[0];
+        reporter?.Done(ConnectStep, uidValidityChanged ? "uidvalidity new" : "uidvalidity ok");
 
         var skippedByReason = new Dictionary<string, int>(StringComparer.Ordinal);
         var readyToUndo = new List<(CleanupActionRecord Action, uint LiveUid, string LiveSender)>();
@@ -532,6 +622,7 @@ public static class CleanupRunner
                 var chunk = activeActions.GetRange(offset, Math.Min(FetchChunkSize, activeActions.Count - offset));
                 var fetched = await labeler.FetchMetadataAsync(chunk.Select(a => a.Uid).ToList(), cancellationToken);
                 var liveByUid = fetched.ToDictionary(m => m.Uid);
+                reporter?.Count(MetadataStep, offset + chunk.Count, activeActions.Count, "fetching");
 
                 foreach (var action in chunk)
                 {
@@ -577,6 +668,7 @@ public static class CleanupRunner
 
                 var matchedUids = await labeler.SearchMessageIdUidsAsync(gmMsgId, cancellationToken);
                 searchesRun++;
+                reporter?.Count(MetadataStep, searchesRun, activeActions.Count, "msgid search");
                 if (matchedUids.Count == 0)
                 {
                     IncrementReason(skippedByReason, CleanupReasons.MissingLive);
@@ -592,6 +684,7 @@ public static class CleanupRunner
                 var chunk = located.GetRange(offset, Math.Min(FetchChunkSize, located.Count - offset));
                 var fetched = await labeler.FetchMetadataAsync(chunk.Select(x => x.LiveUid).Distinct().ToList(), cancellationToken);
                 var liveByUid = fetched.ToDictionary(m => m.Uid);
+                reporter?.Count(MetadataStep, offset + chunk.Count, located.Count, "fetching");
 
                 foreach (var (action, liveUid) in chunk)
                 {
@@ -622,6 +715,7 @@ public static class CleanupRunner
         var orderedSkipped = skippedByReason
             .OrderBy(kv => kv.Key, StringComparer.Ordinal)
             .ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.Ordinal);
+        reporter?.Done(MetadataStep);
 
         var senderBreakdown = readyToUndo
             .GroupBy(x => x.LiveSender.Length == 0 ? "(unknown)" : x.LiveSender, StringComparer.Ordinal)
@@ -632,6 +726,7 @@ public static class CleanupRunner
             .ThenBy(r => r.Sender, StringComparer.Ordinal)
             .ToList();
 
+        reporter?.Stop();
         onPreview(new UndoPreview(
             RunId: options.RunId,
             Account: accountConfig.Name,
@@ -659,6 +754,8 @@ public static class CleanupRunner
         }
 
         int undoneCount = 0;
+        var removeStep = RemoveLabelStep(label);
+        reporter?.Start([removeStep]);
         for (int offset = 0; offset < readyToUndo.Count; offset += LabelBatchSize)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -678,10 +775,14 @@ public static class CleanupRunner
             }
 
             undoneCount += batch.Count;
+            reporter?.Count(removeStep, undoneCount, readyToUndo.Count, "removing");
 
             if (offset + LabelBatchSize < readyToUndo.Count && delay > TimeSpan.Zero)
                 await Task.Delay(delay, cancellationToken);
         }
+
+        reporter?.Done(removeStep);
+        reporter?.Stop();
 
         var accountResult = new UndoAccountResult(
             accountConfig.Name, folder, label, readyToUndo.Count, undoneCount, orderedSkipped, Aborted: false);
