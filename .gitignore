@@ -1,5 +1,6 @@
 # private data: never commit
 accounts.json
+cleanup-policy.json
 state.db
 state.db-shm
 state.db-wal

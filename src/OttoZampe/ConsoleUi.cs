@@ -542,6 +542,7 @@ public sealed class ConsoleUi
             _plainOut.WriteLine("  dotnet run -- --query \"SELECT ...\" [--config accounts.json] [--rows 200] [--format compact|json|table] [--plain]");
             _plainOut.WriteLine("  dotnet run -- --set-verdict <sender_address> <keep|junk|unsure|mixed> [--note \"text\"] [--force] [--config accounts.json] [--plain]");
             _plainOut.WriteLine("  dotnet run -- --import-verdicts <file.csv> [--dry-run] [--approve] [--overwrite-human] [--force] [--config accounts.json] [--plain]");
+            _plainOut.WriteLine("  dotnet run -- --plan [--account <name>] [--min-age-days 30] [--top N] [--format table|compact|json] [--config accounts.json] [--plain]");
             _plainOut.WriteLine("  dotnet run -- --agent <command> (or OTTOZAMPE_AGENT=1; allows --schema, --query, --summary, --evidence, --help)");
             _plainOut.WriteLine("  dotnet run -- --set-password <account> [--config accounts.json] [--plain]");
             _plainOut.WriteLine("  dotnet run -- --delete-password <account> [--plain]");
@@ -561,6 +562,7 @@ public sealed class ConsoleUi
             "  dotnet run -- --query \"SELECT ...\" [[--config accounts.json]] [[--rows 200]] [[--format compact|json|table]] [[--plain]]\n" +
             "  dotnet run -- --set-verdict <sender_address> <keep|junk|unsure|mixed> [[--note \"text\"]] [[--force]] [[--config accounts.json]] [[--plain]]\n" +
             "  dotnet run -- --import-verdicts <file.csv> [[--dry-run]] [[--approve]] [[--overwrite-human]] [[--force]] [[--config accounts.json]] [[--plain]]\n" +
+            "  dotnet run -- --plan [[--account <name>]] [[--min-age-days 30]] [[--top N]] [[--format table|compact|json]] [[--config accounts.json]] [[--plain]]\n" +
             "  dotnet run -- --agent <command> (or OTTOZAMPE_AGENT=1; allows --schema, --query, --summary, --evidence, --help)\n" +
             "  dotnet run -- --set-password <account> [[--config accounts.json]] [[--plain]]\n" +
             "  dotnet run -- --delete-password <account> [[--plain]]\n" +
@@ -1198,6 +1200,113 @@ public sealed class ConsoleUi
             if (result.Rejected.Count > shownRejections)
                 _out.MarkupLine($"  [dim]... and {result.Rejected.Count - shownRejections} more rejected row(s).[/]");
         }
+    }
+
+    public void WritePlanTable(CleanupPlanResult plan)
+    {
+        if (_plain)
+        {
+            _plainOut.Write(CleanupPlanner.FormatPlanCompact(plan));
+            return;
+        }
+
+        _out.MarkupLine($"[dim]{Markup.Escape(DatabaseQuery.UntrustedCompactHeader)}[/]");
+        if (plan.PlanId is not null)
+        {
+            _out.MarkupLine($"[bold]Plan ID:[/] [green]{EscapeMarkup(plan.PlanId)}[/] [dim](created {EscapeMarkup(plan.CreatedAt)}, expires {EscapeMarkup(plan.ExpiresAt)})[/]");
+        }
+        else
+        {
+            _out.MarkupLine($"[yellow]No plan persisted[/] [dim](created {EscapeMarkup(plan.CreatedAt)})[/]");
+        }
+
+        if (plan.Accounts.Count == 0)
+        {
+            _out.MarkupLine("[dim]No matching accounts in database.[/]");
+            return;
+        }
+
+        foreach (var acc in plan.Accounts)
+        {
+            if (acc.Refused)
+            {
+                _out.MarkupLine($"[red bold]Account {EscapeMarkup(acc.Account)} refused ({CleanupReasons.NoAllFolder}):[/] {EscapeMarkup(acc.RefusalReason)}");
+            }
+            else
+            {
+                var table = new Table
+                {
+                    Title = new TableTitle($"[bold]{EscapeMarkup(acc.Account)}[/] [dim]({EscapeMarkup(acc.AllFolder)})[/]"),
+                    Border = SummaryTableBorder(_out),
+                    UseSafeBorder = true,
+                    BorderStyle = new Style(Color.Grey)
+                };
+                table.AddColumn(new TableColumn("Sender"));
+                table.AddColumn(new TableColumn("Eligible").RightAligned());
+                table.AddColumn(new TableColumn("Total").RightAligned());
+                table.AddColumn(new TableColumn("Sample Subjects"));
+
+                if (acc.EligibleSenders.Count == 0)
+                {
+                    table.AddRow(
+                        new Markup("[dim](no eligible senders)[/]"),
+                        new Text("0"),
+                        new Text("0"),
+                        new Markup("[dim]-[/]"));
+                }
+                else
+                {
+                    foreach (var s in acc.EligibleSenders)
+                    {
+                        var samples = s.SampleSubjects.Count > 0
+                            ? EscapeMarkup(string.Join("; ", s.SampleSubjects))
+                            : "[dim]-[/]";
+                        table.AddRow(
+                            new Markup(EscapeMarkup(s.Sender)),
+                            new Markup(Markup.Escape(s.EligibleMessages.ToString(CultureInfo.InvariantCulture))),
+                            new Markup(Markup.Escape(s.TotalMessages.ToString(CultureInfo.InvariantCulture))),
+                            new Markup(samples));
+                    }
+                }
+
+                _out.Write(table);
+                _out.MarkupLine(
+                    $"[bold]{acc.TotalEligibleMessages}[/] eligible message(s) across [bold]{acc.TotalEligibleSenders}[/] eligible sender(s) in [bold]{EscapeMarkup(acc.Account)}[/]");
+            }
+
+            if (acc.SkippedSenders.Count > 0)
+            {
+                var skippedTable = new Table
+                {
+                    Title = new TableTitle($"[yellow]Skipped senders ({EscapeMarkup(acc.Account)})[/]"),
+                    Border = SummaryTableBorder(_out),
+                    UseSafeBorder = true,
+                    BorderStyle = new Style(Color.Grey)
+                };
+                skippedTable.AddColumn(new TableColumn("Sender"));
+                skippedTable.AddColumn(new TableColumn("Total").RightAligned());
+                skippedTable.AddColumn(new TableColumn("Reasons"));
+
+                foreach (var sk in acc.SkippedSenders)
+                {
+                    skippedTable.AddRow(
+                        new Markup(EscapeMarkup(sk.Sender)),
+                        new Markup(Markup.Escape(sk.TotalMessages.ToString(CultureInfo.InvariantCulture))),
+                        new Markup($"[yellow]{EscapeMarkup(string.Join(", ", sk.Reasons))}[/]"));
+                }
+
+                _out.Write(skippedTable);
+            }
+
+            if (acc.ExcludedMessagesByReason.Count > 0)
+            {
+                var parts = string.Join(", ", acc.ExcludedMessagesByReason.Select(kv => $"{kv.Key}={kv.Value}"));
+                _out.MarkupLine($"[dim]Excluded messages ({EscapeMarkup(acc.Account)}): {EscapeMarkup(parts)}[/]");
+            }
+        }
+
+        _out.MarkupLine(
+            $"[bold]Overall totals:[/] [bold]{plan.TotalEligibleMessages}[/] eligible message(s) across [bold]{plan.TotalEligibleSenders}[/] eligible sender(s)");
     }
 
     // Immutable snapshot swapped atomically on ProgressTask.Tag so the render thread never sees torn state.

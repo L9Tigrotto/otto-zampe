@@ -141,7 +141,10 @@ public sealed record CliOptions(
     string? ImportVerdictsPath = null,
     bool DryRun = false,
     bool Approve = false,
-    bool OverwriteHuman = false)
+    bool OverwriteHuman = false,
+    bool Plan = false,
+    int? MinAgeDays = null,
+    bool TopSpecified = false)
 {
     public const int MaxDefaultParallelism = 6;
     public const int DefaultQueryRows = 200;
@@ -208,6 +211,9 @@ public sealed record CliOptions(
         var dryRun = false;
         var approve = false;
         var overwriteHuman = false;
+        var plan = false;
+        int? minAgeDays = null;
+        var topSpecified = false;
         string? argError = null;
 
         for (int i = 0; i < args.Length; i++)
@@ -344,8 +350,19 @@ public sealed record CliOptions(
                     evidence = true;
                     break;
                 case "--top" when HasValueToken(args, i + 1):
+                    topSpecified = true;
                     if (!int.TryParse(args[++i], out top) || top <= 0)
                         argError ??= "--top must be a positive integer.";
+                    break;
+                case "--plan":
+                    hasDisallowedAgentCommand = true;
+                    plan = true;
+                    break;
+                case "--min-age-days" when HasValueToken(args, i + 1):
+                    if (!int.TryParse(args[++i], out var parsedMinAge) || parsedMinAge <= 0)
+                        argError ??= "--min-age-days must be a positive integer.";
+                    else
+                        minAgeDays = parsedMinAge;
                     break;
                 case "--offset" when HasValueToken(args, i + 1):
                     if (!int.TryParse(args[++i], out offset) || offset < 0)
@@ -442,6 +459,9 @@ public sealed record CliOptions(
                 argError = "Cannot combine --unverdicted with --verdict.";
         }
 
+        if (argError is null && plan && format is "md")
+            argError = "--plan supports --format table, compact, or json.";
+
         return new CliOptions(
             configPath,
             limit,
@@ -484,7 +504,10 @@ public sealed record CliOptions(
             importVerdictsPath,
             dryRun,
             approve,
-            overwriteHuman);
+            overwriteHuman,
+            plan,
+            minAgeDays,
+            topSpecified);
     }
 }
 

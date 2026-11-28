@@ -817,6 +817,38 @@ public static class DatabaseQuery
           last_uid             INTEGER NOT NULL  Newest scanned UID in this folder
           scanned_count        INTEGER NOT NULL  Approximate scanned message count
 
+        TABLE plans (PRIMARY KEY: plan_id)
+          plan_id              TEXT PRIMARY KEY  Immutable cleanup plan identifier
+          created_at           TEXT NOT NULL     ISO-8601 UTC timestamp when plan was created (expires after 7 days)
+          params               TEXT NOT NULL     JSON of plan CLI parameters (account, min_age_days, top)
+          policy               TEXT NOT NULL     JSON of effective cleanup policy snapshot
+          account_totals       TEXT NOT NULL     JSON of per-account plan summary totals
+
+        TABLE plan_messages (PRIMARY KEY: plan_id, account, folder, uidvalidity, uid)
+          plan_id              TEXT NOT NULL     Foreign key to plans.plan_id
+          account              TEXT NOT NULL     Account name
+          folder               TEXT NOT NULL     Resolved Gmail all-mail IMAP folder name
+          uidvalidity          INTEGER NOT NULL  IMAP folder UIDVALIDITY at plan time
+          uid                  INTEGER NOT NULL  IMAP message UID within the folder
+          message_key          TEXT NOT NULL     Gmail message key (gm:<X-GM-MSGID>)
+          sender_address       TEXT NOT NULL     Normalized sender address
+          subject_hash         TEXT NOT NULL     SHA-256 hex digest of stored subject
+          gm_thread_id         TEXT              X-GM-THRID (Gmail) as decimal string
+          INDEXES: idx_plan_messages_plan_account_sender (plan_id, account, sender_address)
+
+        TABLE actions (PRIMARY KEY: run_id, account, folder, uidvalidity, uid)
+          run_id               TEXT NOT NULL     Cleanup apply run identifier
+          plan_id              TEXT NOT NULL     Source plan_id
+          account              TEXT NOT NULL     Account name
+          folder               TEXT NOT NULL     Resolved Gmail all-mail IMAP folder name
+          uidvalidity          INTEGER NOT NULL  IMAP folder UIDVALIDITY verified live
+          uid                  INTEGER NOT NULL  IMAP message UID
+          message_key          TEXT NOT NULL     Verified live Gmail message key (gm:<X-GM-MSGID>)
+          label                TEXT NOT NULL     Gmail label added (OttoZampe/junk-YYYYMMDD-HHmm)
+          applied_at           TEXT NOT NULL     ISO-8601 UTC timestamp when labelled
+          status               TEXT NOT NULL     One of: applied, undone
+          INDEXES: idx_actions_plan_account (plan_id, account, status), idx_actions_run_account (run_id, account, status)
+
         Per-sender evidence report (--evidence):
           Read-only report over messages_unique ranked by message count descending (stable tie-break by address).
           Computes message count, account count, date range, distinct normalized subjects, unsubscribe %, conversation count,

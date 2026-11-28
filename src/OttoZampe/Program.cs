@@ -52,7 +52,8 @@ public static class CliDispatcher
         Func<string, string?>? getEnvVar = null,
         bool? isInputRedirected = null,
         string? defaultAgentDir = null,
-        ICredentialStore? credentialStore = null)
+        ICredentialStore? credentialStore = null,
+        Func<DateTimeOffset>? clock = null)
     {
         var cli = CliOptions.Parse(args);
         var outWriter = stdout ?? Console.Out;
@@ -63,6 +64,7 @@ public static class CliDispatcher
         var inputRedirected = isInputRedirected ?? Console.IsInputRedirected;
         var envLookup = getEnvVar ?? Environment.GetEnvironmentVariable;
         var agentMode = IsAgentMode(cli, envLookup);
+        var nowUtc = (clock ?? (() => DateTimeOffset.UtcNow))();
 
         var commandCount =
             (cli.SetPasswordAccount is not null ? 1 : 0) +
@@ -75,7 +77,8 @@ public static class CliDispatcher
             (cli.Schema ? 1 : 0) +
             (cli.Query is not null ? 1 : 0) +
             (cli.SetVerdictAddress is not null ? 1 : 0) +
-            (cli.ImportVerdictsPath is not null ? 1 : 0);
+            (cli.ImportVerdictsPath is not null ? 1 : 0) +
+            (cli.Plan ? 1 : 0);
 
         if (agentMode)
         {
@@ -92,7 +95,8 @@ public static class CliDispatcher
                 || cli.RebindCredentials
                 || cli.ListFolders
                 || cli.SetVerdictAddress is not null
-                || cli.ImportVerdictsPath is not null)
+                || cli.ImportVerdictsPath is not null
+                || cli.Plan)
             {
                 ui.WriteError("Command is not allowed in agent mode. Allowed: --schema, --query, --summary, --evidence, --help.");
                 return AgentBlockedExitCode;
@@ -145,7 +149,7 @@ public static class CliDispatcher
 
         if (commandCount > 1)
         {
-            ui.WriteError("Specify only one of --set-password, --delete-password, --list-passwords, --rebind-credentials, --list-folders, --summary, --evidence, --schema, --query, --set-verdict, or --import-verdicts.");
+            ui.WriteError("Specify only one of --set-password, --delete-password, --list-passwords, --rebind-credentials, --list-folders, --summary, --evidence, --schema, --query, --set-verdict, --import-verdicts, or --plan.");
             return 1;
         }
 
@@ -360,6 +364,61 @@ public static class CliDispatcher
                     dryRun: cli.DryRun);
                 ui.WriteVerdictImportSummary(result);
                 return 0;
+            }
+            catch (Exception ex)
+            {
+                ui.WriteError(ex.Message, ex);
+                return 1;
+            }
+        }
+
+        if (cli.Plan)
+        {
+            var planStatePath = ResolveDbPath();
+            if (!File.Exists(planStatePath))
+            {
+                ui.WriteError($"Database not found: {planStatePath}");
+                return 1;
+            }
+
+            try
+            {
+                var policyPath = CleanupPolicy.ResolvePolicyPath(cli.ConfigPath);
+                var policy = CleanupPolicy.LoadOrDefault(policyPath);
+                var ownerMap = CleanupPlanner.TryLoadOwnerAddressesFromConfig(cli.ConfigPath);
+                var planSchemaLog = new StringWriter();
+                var planOptions = new PlanOptions(
+                    AccountFilter: cli.AccountFilter,
+                    MinAgeDays: cli.MinAgeDays,
+                    Top: cli.TopSpecified ? cli.Top : null);
+
+                var planResult = CleanupPlanner.CreatePlan(
+                    planStatePath,
+                    policy,
+                    planOptions,
+                    nowUtc: nowUtc,
+                    ownerAddressesByAccount: ownerMap,
+                    migrationLog: planSchemaLog);
+
+                var planSchemaMsg = planSchemaLog.ToString().Trim();
+                if (planSchemaMsg.Length > 0)
+                    ui.WriteInfo(planSchemaMsg);
+
+                var format = cli.Format ?? "table";
+                switch (format)
+                {
+                    case "compact":
+                        outWriter.Write(CleanupPlanner.FormatPlanCompact(planResult));
+                        break;
+                    case "json":
+                        outWriter.WriteLine(CleanupPlanner.FormatPlanJson(planResult));
+                        break;
+                    default:
+                        ui.WritePlanTable(planResult);
+                        break;
+                }
+
+                return planResult.AllAccountsRefused ? 1 : 0;
             }
             catch (Exception ex)
             {
