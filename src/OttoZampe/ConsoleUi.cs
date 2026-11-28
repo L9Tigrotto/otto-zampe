@@ -1490,34 +1490,25 @@ public sealed class ConsoleUi
                 table.AddColumn(new TableColumn("Total").RightAligned());
                 table.AddColumn(new TableColumn("Sample Subject").NoWrap());
 
-                if (acc.EligibleSenders.Count == 0)
+                foreach (var s in acc.EligibleSenders)
                 {
+                    var senderMarkup = s.HumanOverride
+                        ? $"{EscapeMarkup(s.Sender)} [cyan](human)[/]"
+                        : EscapeMarkup(s.Sender);
+                    // One subject on one line keeps tall senders from stretching the table.
+                    var samples = s.SampleSubjects.Count > 0
+                        ? EscapeMarkup(Truncate(s.SampleSubjects[0], 60))
+                        : "[dim]-[/]";
                     table.AddRow(
-                        new Markup("[dim](no eligible senders)[/]"),
-                        new Text("0"),
-                        new Text("0"),
-                        new Markup("[dim]-[/]"));
-                }
-                else
-                {
-                    foreach (var s in acc.EligibleSenders)
-                    {
-                        var senderMarkup = s.HumanOverride
-                            ? $"{EscapeMarkup(s.Sender)} [cyan](human)[/]"
-                            : EscapeMarkup(s.Sender);
-                        // One subject on one line keeps tall senders from stretching the table.
-                        var samples = s.SampleSubjects.Count > 0
-                            ? EscapeMarkup(Truncate(s.SampleSubjects[0], 60))
-                            : "[dim]-[/]";
-                        table.AddRow(
-                            new Markup(senderMarkup),
-                            new Markup(Markup.Escape(s.EligibleMessages.ToString(CultureInfo.InvariantCulture))),
-                            new Markup(Markup.Escape(s.TotalMessages.ToString(CultureInfo.InvariantCulture))),
-                            new Markup(samples));
-                    }
+                        new Markup(senderMarkup),
+                        new Markup(Markup.Escape(s.EligibleMessages.ToString(CultureInfo.InvariantCulture))),
+                        new Markup(Markup.Escape(s.TotalMessages.ToString(CultureInfo.InvariantCulture))),
+                        new Markup(samples));
                 }
 
-                _out.Write(table);
+                // An empty table adds five lines and no information; the summary line below says it.
+                if (acc.EligibleSenders.Count > 0)
+                    _out.Write(table);
                 _out.MarkupLine(
                     $"[bold]{acc.TotalEligibleMessages}[/] eligible message(s) across [bold]{acc.TotalEligibleSenders}[/] eligible sender(s) [dim]({acc.HumanOverrideSenders} via human override)[/] in [bold]{EscapeMarkup(acc.Account)}[/]");
             }
