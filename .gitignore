@@ -1,0 +1,7 @@
+state.db
+state.db-shm
+state.db-wal
+reports/
+bin/
+obj/
+accounts.json

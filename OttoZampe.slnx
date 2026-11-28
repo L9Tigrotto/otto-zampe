@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="OttoZampe.csproj" />
+  <Project Path="OttoZampe.Tests/OttoZampe.Tests.csproj" />
+</Solution>
