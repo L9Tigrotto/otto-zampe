@@ -1,6 +1,7 @@
 using MailKit.Security;
 using Microsoft.Data.Sqlite;
 using OttoZampe;
+using Spectre.Console;
 
 namespace OttoZampe.Tests;
 
@@ -1023,5 +1024,315 @@ public class OttoZampeTests
         Assert.Equal("ab c", entered);
         Assert.Equal("abc", PasswordResolver.StripSpaces(entered));
         Assert.Equal(Environment.NewLine, output.ToString());
+    }
+
+    [Fact]
+    public void ConsoleUi_BuildTopSenderRows_SortsCapsTopNTruncatesAndSanitizes()
+    {
+        var groups = Enumerable.Range(1, 20)
+            .Select(i => new SenderGroup(
+                Sender: $"user{i:00}@example.com",
+                Count: i == 7 ? 50 : i,
+                HasListUnsubscribe: i % 2 == 0,
+                SampleSubjects: i == 7
+                    ? [new string('A', 80)]
+                    : i == 20
+                        ? []
+                        : [$"Subj\n\t\u202E {i} [red]x[/] ["],
+                ListIds: []))
+            .ToList();
+
+        // Include a tie on count=50 to verify secondary sort by Sender ascending.
+        groups.Add(new SenderGroup("aaa@example.com", 50, true, ["Tie subject"], []));
+
+        var rows = ConsoleUi.BuildTopSenderRows(groups, topN: 15, maxSubjectLength: 30);
+
+        Assert.Equal(15, rows.Count);
+        Assert.Equal("aaa@example.com", rows[0].Sender);
+        Assert.Equal(50, rows[0].Count);
+        Assert.Equal("user07@example.com", rows[1].Sender);
+        Assert.Equal(50, rows[1].Count);
+        Assert.Equal(30, rows[1].SampleSubject.Length);
+        Assert.EndsWith("...", rows[1].SampleSubject);
+
+        Assert.Equal("user20@example.com", rows[2].Sender);
+        Assert.Equal("(no subject)", rows[2].SampleSubject);
+
+        Assert.Equal("user19@example.com", rows[3].Sender);
+        Assert.Equal("Subj   19 [red]x[/] [", rows[3].SampleSubject);
+    }
+
+    [Fact]
+    public void ConsoleUi_EscapeMarkup_NeutralizesMarkupAndControlChars()
+    {
+        Assert.Equal("[[red]]x[[/]]", ConsoleUi.EscapeMarkup("[red]x[/]"));
+        Assert.Equal("[[", ConsoleUi.EscapeMarkup("["));
+        Assert.Equal("]]", ConsoleUi.EscapeMarkup("]"));
+        Assert.Equal("hello world", ConsoleUi.EscapeMarkup("hello\n\r\u001B\u202Eworld".Replace("\n\r", "\n")));
+        Assert.Equal("a b", ConsoleUi.EscapeMarkup("\u001B\u0007a\tb\u202E"));
+    }
+
+    [Theory]
+    [InlineData(true, false, null, null, true, true)]
+    [InlineData(false, true, null, null, true, true)]
+    [InlineData(false, false, "1", null, true, true)]
+    [InlineData(false, false, "true", null, true, true)]
+    [InlineData(false, false, null, "dumb", true, true)]
+    [InlineData(false, false, null, "DUMB", true, true)]
+    [InlineData(false, false, null, null, false, true)]
+    [InlineData(false, false, null, null, true, false)]
+    [InlineData(false, false, "", "xterm-256color", true, false)]
+    public void ConsoleUi_ShouldUsePlainOutput_DecidesCorrectly(
+        bool plainFlag,
+        bool redirected,
+        string? noColor,
+        string? term,
+        bool interactive,
+        bool expectedPlain)
+    {
+        Assert.Equal(expectedPlain, ConsoleUi.ShouldUsePlainOutput(plainFlag, redirected, noColor, term, interactive));
+    }
+
+    [Fact]
+    public void ConsoleUi_RenderSummaryAndErrors_ToStringWriterConsole_EscapesHostileMarkup()
+    {
+        static IAnsiConsole CreateBufferedConsole(StringWriter writer, bool unicode)
+        {
+            var console = AnsiConsole.Create(new AnsiConsoleSettings
+            {
+                Ansi = AnsiSupport.No,
+                ColorSystem = ColorSystemSupport.NoColors,
+                Interactive = InteractionSupport.No,
+                Out = new AnsiConsoleOutput(writer)
+            });
+            console.Profile.Width = 120;
+            console.Profile.Capabilities.Unicode = unicode;
+            return console;
+        }
+
+        var outWriter = new StringWriter();
+        var errWriter = new StringWriter();
+        var ui = new ConsoleUi(
+            CreateBufferedConsole(outWriter, unicode: false),
+            CreateBufferedConsole(errWriter, unicode: false),
+            plain: false,
+            verbose: false);
+
+        var accounts = new List<AccountConfig>
+        {
+            new() { Name = "acc[1]", Provider = "gmail", Username = "u@example.com" }
+        };
+        var groups = new List<SenderGroup>
+        {
+            new("[red]evil[/]@example.com", 42, true, ["Alert [ urgent [bold]now[/]"], []),
+            new("plain@example.com", 3, false, ["Hello"], [])
+        };
+        var progress = new List<FolderProgress>
+        {
+            new("acc[1]", "INBOX", 40000, 120000)
+        };
+
+        ui.WriteHeader(accounts, backfill: true);
+        ui.WriteSummary(groups, totalMessages: 45, backfill: true, progress);
+        ui.WritePasswordList([("acc[1]", true), ("other", false)]);
+        ui.WriteFooter(@"D:\reports\2026-11-27.md", TimeSpan.FromSeconds(12.34));
+
+        var renderedOut = outWriter.ToString();
+        Assert.Contains("otto-zampe", renderedOut);
+        Assert.Contains("acc[1]", renderedOut);
+        Assert.Contains("[red]evil[/]@example.com", renderedOut);
+        Assert.Contains("Alert [ urgent [bold]now[/]", renderedOut);
+        Assert.Contains("42", renderedOut);
+        Assert.Contains("yes", renderedOut);
+        Assert.Contains("no", renderedOut);
+        Assert.Contains("scanned 40000 of 120000", renderedOut);
+        Assert.Contains(@"D:\reports\2026-11-27.md", renderedOut);
+        Assert.Contains("done in 12.3s", renderedOut);
+        // ASCII fallback when Unicode=false should not emit box-drawing characters.
+        Assert.DoesNotContain("╭", renderedOut);
+        Assert.DoesNotContain("─", renderedOut);
+
+        // Non-verbose hides stack trace; verbose includes it.
+        Exception thrown;
+        try
+        {
+            throw new InvalidOperationException("bad [red]header[/] [");
+        }
+        catch (Exception ex)
+        {
+            thrown = ex;
+        }
+
+        ui.WriteErrors([new ScanError("acc[1]/INBOX", thrown.Message, thrown)]);
+        var nonVerboseErr = errWriter.ToString();
+        Assert.Contains("acc[1]/INBOX", nonVerboseErr);
+        Assert.Contains("bad [red]header[/] [", nonVerboseErr);
+        Assert.DoesNotContain(nameof(ConsoleUi_RenderSummaryAndErrors_ToStringWriterConsole_EscapesHostileMarkup), nonVerboseErr);
+
+        var verboseErrWriter = new StringWriter();
+        var verboseUi = new ConsoleUi(
+            CreateBufferedConsole(new StringWriter(), unicode: false),
+            CreateBufferedConsole(verboseErrWriter, unicode: false),
+            plain: false,
+            verbose: true);
+        verboseUi.WriteErrors([new ScanError("acc[1]/INBOX", thrown.Message, thrown)]);
+        var verboseErr = verboseErrWriter.ToString();
+        Assert.Contains("bad [red]header[/] [", verboseErr);
+        Assert.Contains(nameof(ConsoleUi_RenderSummaryAndErrors_ToStringWriterConsole_EscapesHostileMarkup), verboseErr);
+    }
+
+    private sealed class RecordingScanReporter : IScanReporter
+    {
+        public List<(string Account, string? Folder, string Message)> Statuses { get; } = [];
+        public List<(string Account, string Folder, int Done, int Total)> Progress { get; } = [];
+        public List<(string Account, string Folder, string? Note)> Finished { get; } = [];
+        public List<(string Account, string Folder, Exception Exception)> Failed { get; } = [];
+
+        public void ReportStatus(string account, string? folder, string message) =>
+            Statuses.Add((account, folder, message));
+
+        public void ReportProgress(string account, string folder, int done, int total) =>
+            Progress.Add((account, folder, done, total));
+
+        public void ReportFolderFinished(string account, string folder, string? note = null) =>
+            Finished.Add((account, folder, note));
+
+        public void ReportFolderFailed(string account, string folder, Exception exception) =>
+            Failed.Add((account, folder, exception));
+    }
+
+    [Fact]
+    public async Task ImapScanner_WiresProgressAndFailureCallbacks()
+    {
+        using var store = new StateStore(":memory:", TextWriter.Null);
+        var uids = Enumerable.Range(1, 450).Select(i => (uint)i).ToList();
+        var reporter = new RecordingScanReporter();
+
+        await ImapScanner.ScanFolderAsync(
+            "personal",
+            "INBOX",
+            uidValidity: 100,
+            folderCount: uids.Count,
+            (min, max, _) => FakeSearch(uids, min, max),
+            (batch, _) => FakeFetch("personal", "INBOX", batch),
+            store,
+            new ScanOptions(Limit: 500),
+            TextWriter.Null,
+            CancellationToken.None,
+            reporter);
+
+        Assert.Equal(
+            [
+                ("personal", "INBOX", 0, 450),
+                ("personal", "INBOX", 200, 450),
+                ("personal", "INBOX", 400, 450),
+                ("personal", "INBOX", 450, 450)
+            ],
+            reporter.Progress);
+        Assert.Single(reporter.Finished);
+        Assert.Equal(("personal", "INBOX", null), reporter.Finished[0]);
+
+        var accountResult = await ImapScanner.ScanFoldersAsync(
+            "personal",
+            ["Broken"],
+            (_, _) => throw new IOException("connection reset"),
+            TextWriter.Null,
+            CancellationToken.None,
+            reporter);
+
+        Assert.Equal(["Broken"], accountResult.FailedFolders);
+        Assert.Single(reporter.Failed);
+        Assert.Equal("personal", reporter.Failed[0].Account);
+        Assert.Equal("Broken", reporter.Failed[0].Folder);
+        Assert.IsType<IOException>(reporter.Failed[0].Exception);
+    }
+
+    [Fact]
+    public async Task ConsoleUi_PlainMode_RendersProgressAndSummaryWithoutLiveWidgets()
+    {
+        var outWriter = new StringWriter();
+        var errWriter = new StringWriter();
+        var dummy = AnsiConsole.Create(new AnsiConsoleSettings
+        {
+            Ansi = AnsiSupport.No,
+            ColorSystem = ColorSystemSupport.NoColors,
+            Interactive = InteractionSupport.No,
+            Out = new AnsiConsoleOutput(outWriter)
+        });
+        var ui = new ConsoleUi(dummy, dummy, plain: true, verbose: false, plainOut: outWriter, plainErr: errWriter);
+
+        var accounts = new List<AccountConfig>
+        {
+            new() { Name = "personal", Provider = "gmail", Username = "u@example.com", Folders = ["INBOX"] }
+        };
+        ui.WriteHeader(accounts, backfill: false);
+
+        await ui.RunWithProgressAsync(accounts, reporter =>
+        {
+            reporter.ReportStatus("personal", null, "connecting");
+            reporter.ReportProgress("personal", "INBOX", 0, 450);
+            reporter.ReportProgress("personal", "INBOX", 200, 450);
+            reporter.ReportProgress("personal", "INBOX", 450, 450);
+            reporter.ReportFolderFinished("personal", "INBOX", "done");
+            return Task.CompletedTask;
+        });
+
+        ui.WriteSummary(
+            [new SenderGroup("news@example.com", 5, true, ["Weekly"], [])],
+            totalMessages: 5,
+            backfill: false,
+            [new FolderProgress("personal", "INBOX", 40000, 120000)]);
+        ui.WriteFooter("report.md", TimeSpan.FromSeconds(2.5));
+
+        var text = outWriter.ToString();
+        Assert.Contains("otto-zampe (scan) | accounts: personal", text);
+        Assert.Contains("[personal/INBOX] Progress: 200/450", text);
+        Assert.Contains("[personal/INBOX] Progress: 450/450", text);
+        Assert.Contains("news@example.com", text);
+        Assert.Contains("[personal/INBOX] scanned 40000 of 120000", text);
+        Assert.Contains("Report: report.md", text);
+        Assert.Contains("done in 2.5s", text);
+    }
+
+    [Fact]
+    public async Task ConsoleUi_RichProgress_RunsTasksAndHandlesZeroAndFailedFolders()
+    {
+        var outWriter = new StringWriter();
+        var console = AnsiConsole.Create(new AnsiConsoleSettings
+        {
+            Ansi = AnsiSupport.Yes,
+            ColorSystem = ColorSystemSupport.NoColors,
+            Interactive = InteractionSupport.Yes,
+            Out = new AnsiConsoleOutput(outWriter)
+        });
+        console.Profile.Width = 120;
+        console.Profile.Capabilities.Unicode = false;
+
+        var ui = new ConsoleUi(console, console, plain: false, verbose: false);
+        var accounts = new List<AccountConfig>
+        {
+            new() { Name = "acc[1]", Provider = "gmail", Username = "u@example.com", Folders = ["INBOX", "Empty", "Broken"] }
+        };
+
+        var captured = new List<(string Account, string Folder, Exception Ex)>();
+        await ui.RunWithProgressAsync(accounts, reporter =>
+        {
+            var forwarding = new ForwardingScanReporter(reporter, (a, f, ex) => captured.Add((a, f, ex)));
+            forwarding.ReportStatus("acc[1]", null, "connecting");
+            forwarding.ReportProgress("acc[1]", "INBOX", 0, 100);
+            forwarding.ReportProgress("acc[1]", "INBOX", 100, 100);
+            forwarding.ReportFolderFinished("acc[1]", "INBOX");
+            forwarding.ReportFolderFinished("acc[1]", "Empty", "empty");
+            forwarding.ReportFolderFailed("acc[1]", "Broken", new IOException("drop"));
+            return Task.CompletedTask;
+        });
+
+        Assert.Single(captured);
+        Assert.Equal("Broken", captured[0].Folder);
+        var rendered = outWriter.ToString();
+        Assert.Contains("acc[1]/INBOX", rendered);
+        Assert.Contains("100/100", rendered);
+        Assert.Contains("0/0", rendered);
+        Assert.Contains("failed", rendered);
     }
 }

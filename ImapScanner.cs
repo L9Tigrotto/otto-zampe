@@ -21,17 +21,20 @@ public static class ImapScanner
         string password,
         StateStore state,
         ScanOptions options,
-        TextWriter log,
+        IScanReporter? reporter = null,
+        TextWriter? log = null,
         TextWriter? errorLog = null,
         CancellationToken cancellationToken = default)
     {
         var endpoint = ConfigLoader.ResolveEndpoint(account);
-        var err = errorLog ?? Console.Error;
+        var outLog = log ?? (reporter is null ? Console.Out : TextWriter.Null);
+        var errLog = errorLog ?? (reporter is null ? Console.Error : TextWriter.Null);
 
         using var client = new ImapClient();
         var socketOptions = ResolveSocketOptions(endpoint.UseSsl);
 
-        log.WriteLine($"[{account.Name}] Connecting to {endpoint.Host}:{endpoint.Port}...");
+        outLog.WriteLine($"[{account.Name}] Connecting to {endpoint.Host}:{endpoint.Port}...");
+        reporter?.ReportStatus(account.Name, null, $"connecting to {endpoint.Host}:{endpoint.Port}");
         await client.ConnectAsync(endpoint.Host, endpoint.Port, socketOptions, cancellationToken);
         await client.AuthenticateAsync(account.Username, password, cancellationToken);
 
@@ -40,6 +43,7 @@ public static class ImapScanner
             account.Folders ?? ["INBOX"],
             async (folderName, ct) =>
             {
+                reporter?.ReportStatus(account.Name, folderName, "opening");
                 var folder = string.Equals(folderName, "INBOX", StringComparison.OrdinalIgnoreCase)
                     ? client.Inbox
                     : await client.GetFolderAsync(folderName, ct);
@@ -84,11 +88,13 @@ public static class ImapScanner
                     },
                     state,
                     options,
-                    log,
-                    ct);
+                    outLog,
+                    ct,
+                    reporter);
             },
-            err,
-            cancellationToken);
+            errLog,
+            cancellationToken,
+            reporter);
 
         if (client.IsConnected)
         {
@@ -110,7 +116,8 @@ public static class ImapScanner
         IReadOnlyList<string> folderNames,
         Func<string, CancellationToken, Task<FolderScanResult>> scanSingleFolderAsync,
         TextWriter errorLog,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        IScanReporter? reporter = null)
     {
         var messages = new List<ScannedMessage>();
         var progressList = new List<FolderProgress>();
@@ -130,6 +137,7 @@ public static class ImapScanner
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 errorLog.WriteLine($"[{accountName}/{folderName}] Folder scan failed: {ex.Message}");
+                reporter?.ReportFolderFailed(accountName, folderName, ex);
                 failedFolders.Add(folderName);
             }
         }
@@ -147,7 +155,8 @@ public static class ImapScanner
         StateStore state,
         ScanOptions options,
         TextWriter log,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        IScanReporter? reporter = null)
     {
         var results = new List<ScannedMessage>();
         var stored = state.Get(accountName, folderName);
@@ -158,6 +167,7 @@ public static class ImapScanner
             pendingUpdate = new PendingStateUpdate(accountName, folderName, uidValidity, 0, 0, 0, IsReset: true);
             stored = new FolderState(uidValidity, 0, 0, 0);
             log.WriteLine($"[{accountName}/{folderName}] UIDVALIDITY changed (now {uidValidity}); reset first_uid and last_uid.");
+            reporter?.ReportStatus(accountName, folderName, $"UIDVALIDITY changed (now {uidValidity}); reset");
         }
 
         if (folderCount == 0)
@@ -168,6 +178,7 @@ public static class ImapScanner
             log.WriteLine(options.Backfill
                 ? $"[{accountName}/{folderName}] Folder is empty (fully covered)."
                 : $"[{accountName}/{folderName}] Folder is empty.");
+            reporter?.ReportFolderFinished(accountName, folderName, options.Backfill ? "empty, fully covered" : "empty");
             return new FolderScanResult(results, new FolderProgress(accountName, folderName, 0, 0), pendingUpdate);
         }
 
@@ -178,15 +189,18 @@ public static class ImapScanner
             if (!hasScannedRange)
             {
                 log.WriteLine($"[{accountName}/{folderName}] No prior scan state; run without --backfill first.");
+                reporter?.ReportFolderFinished(accountName, folderName, "no prior state");
                 return new FolderScanResult(results, new FolderProgress(accountName, folderName, 0, folderCount), pendingUpdate);
             }
 
             if (stored!.FirstUid <= 1)
             {
                 log.WriteLine($"[{accountName}/{folderName}] Folder is fully covered (no older messages below UID {stored.FirstUid}).");
+                reporter?.ReportFolderFinished(accountName, folderName, "fully covered");
                 return new FolderScanResult(results, BuildProgress(accountName, folderName, stored, folderCount), pendingUpdate);
             }
 
+            reporter?.ReportStatus(accountName, folderName, "searching");
             var matched = await searchUidsAsync(1, stored.FirstUid - 1, cancellationToken);
             // Filter client-side because IMAP UID range responses can include out-of-range edge UIDs.
             var olderUids = matched
@@ -198,6 +212,7 @@ public static class ImapScanner
             if (olderUids.Count == 0)
             {
                 log.WriteLine($"[{accountName}/{folderName}] Folder is fully covered (no older messages below UID {stored.FirstUid}).");
+                reporter?.ReportFolderFinished(accountName, folderName, "fully covered");
                 return new FolderScanResult(results, BuildProgress(accountName, folderName, stored, folderCount), pendingUpdate);
             }
 
@@ -211,11 +226,12 @@ public static class ImapScanner
                 : $"[{accountName}/{folderName}] Backfill: found {olderUids.Count} older message(s); scanning newest {toScan.Count}...");
 
             var (minUid, maxUid, fetchedCount) = await FetchInBatchesAsync(
-                accountName, folderName, toScan, fetchBatchAsync, results, log, "Backfill progress", cancellationToken);
+                accountName, folderName, toScan, fetchBatchAsync, results, log, "Backfill progress", reporter, cancellationToken);
 
             if (reachesStart)
                 log.WriteLine($"[{accountName}/{folderName}] Folder is fully covered.");
 
+            reporter?.ReportFolderFinished(accountName, folderName, reachesStart ? "fully covered" : null);
             pendingUpdate = new PendingStateUpdate(accountName, folderName, uidValidity, minUid, maxUid, fetchedCount);
             var nextBackfillState = StateStore.ComputeNextState(stored, uidValidity, minUid, maxUid, fetchedCount);
             return new FolderScanResult(results, BuildProgress(accountName, folderName, nextBackfillState, folderCount), pendingUpdate);
@@ -224,6 +240,7 @@ public static class ImapScanner
         // Normal mode (no --backfill)
         if (!hasScannedRange)
         {
+            reporter?.ReportStatus(accountName, folderName, "searching");
             var matched = await searchUidsAsync(1, uint.MaxValue, cancellationToken);
             var allUids = matched
                 .Where(uid => uid > 0)
@@ -236,6 +253,7 @@ public static class ImapScanner
                 if (stored is null)
                     pendingUpdate = new PendingStateUpdate(accountName, folderName, uidValidity, 0, 0, 0, IsReset: true);
                 log.WriteLine($"[{accountName}/{folderName}] No messages found.");
+                reporter?.ReportFolderFinished(accountName, folderName, "no messages");
                 return new FolderScanResult(results, new FolderProgress(accountName, folderName, 0, folderCount), pendingUpdate);
             }
 
@@ -253,8 +271,9 @@ public static class ImapScanner
 
             // Descending order on first run keeps [first_uid, last_uid] contiguous at the newest end if interrupted.
             var (minUid, maxUid, fetchedCount) = await FetchInBatchesAsync(
-                accountName, folderName, toScan, fetchBatchAsync, results, log, "Progress", cancellationToken);
+                accountName, folderName, toScan, fetchBatchAsync, results, log, "Progress", reporter, cancellationToken);
 
+            reporter?.ReportFolderFinished(accountName, folderName);
             pendingUpdate = new PendingStateUpdate(accountName, folderName, uidValidity, minUid, maxUid, fetchedCount);
             var nextFirstState = StateStore.ComputeNextState(stored, uidValidity, minUid, maxUid, fetchedCount);
             return new FolderScanResult(results, BuildProgress(accountName, folderName, nextFirstState, folderCount), pendingUpdate);
@@ -263,6 +282,7 @@ public static class ImapScanner
         List<uint> newUids = [];
         if (stored!.LastUid < uint.MaxValue)
         {
+            reporter?.ReportStatus(accountName, folderName, "searching");
             var matched = await searchUidsAsync(stored.LastUid + 1, uint.MaxValue, cancellationToken);
             // Filter client-side because IMAP UID ranges like N:* still return the highest UID when N > max.
             newUids = matched
@@ -275,6 +295,7 @@ public static class ImapScanner
         if (newUids.Count == 0)
         {
             log.WriteLine($"[{accountName}/{folderName}] No new messages.");
+            reporter?.ReportFolderFinished(accountName, folderName, "no new messages");
             return new FolderScanResult(results, BuildProgress(accountName, folderName, stored, folderCount), pendingUpdate);
         }
 
@@ -282,8 +303,9 @@ public static class ImapScanner
 
         // Ascending order after first run ensures last_uid advances without gaps even if interrupted.
         var (newMinUid, newMaxUid, newFetchedCount) = await FetchInBatchesAsync(
-            accountName, folderName, newUids, fetchBatchAsync, results, log, "Progress", cancellationToken);
+            accountName, folderName, newUids, fetchBatchAsync, results, log, "Progress", reporter, cancellationToken);
 
+        reporter?.ReportFolderFinished(accountName, folderName);
         pendingUpdate = new PendingStateUpdate(accountName, folderName, uidValidity, newMinUid, newMaxUid, newFetchedCount);
         var nextNormalState = StateStore.ComputeNextState(stored, uidValidity, newMinUid, newMaxUid, newFetchedCount);
         return new FolderScanResult(results, BuildProgress(accountName, folderName, nextNormalState, folderCount), pendingUpdate);
@@ -297,12 +319,15 @@ public static class ImapScanner
         List<ScannedMessage> results,
         TextWriter log,
         string progressLabel,
+        IScanReporter? reporter,
         CancellationToken cancellationToken)
     {
         int processed = 0;
         int fetchedCount = 0;
         uint minUid = uint.MaxValue;
         uint maxUid = 0;
+
+        reporter?.ReportProgress(accountName, folderName, 0, uidsToScan.Count);
 
         for (int offset = 0; offset < uidsToScan.Count; offset += BatchSize)
         {
@@ -319,6 +344,7 @@ public static class ImapScanner
 
             processed += batch.Count;
             log.WriteLine($"[{accountName}/{folderName}] {progressLabel}: {processed}/{uidsToScan.Count}");
+            reporter?.ReportProgress(accountName, folderName, processed, uidsToScan.Count);
         }
 
         return (minUid, maxUid, fetchedCount);

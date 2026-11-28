@@ -113,9 +113,17 @@ Options:
 - `--limit <N>`: max most recent messages to scan per folder on the first run only (default `2000`); subsequent normal runs scan all new messages without truncation
 - `--backfill`: scan older messages below `first_uid` (newest first) and do not scan new mail
 - `--backfill-size <N>`: max older messages to scan per folder per `--backfill` run (default `5000`)
+- `--plain`: disable live progress widgets, borders, and ANSI color
+- `--verbose`: include full exception stack traces on errors
 - `--set-password <account>`: prompt without echo and store the account password in Windows Credential Manager
 - `--delete-password <account>`: delete the account password from Windows Credential Manager
 - `--list-passwords`: list configured accounts and whether a credential is stored (`yes`/`no`)
+
+## Output
+
+In an interactive terminal, OttoZampe renders a header panel, live per-folder progress bars, a top-15 sender summary table, per-folder backfill progress lines, and a red error panel if any account or folder fails. Borders fall back to ASCII automatically when the console is not UTF-8 capable.
+
+Output automatically degrades to plain text (no ANSI codes or live widgets) when stdout is redirected, the terminal is non-interactive (`TERM=dumb`), `--plain` is passed, or the `NO_COLOR` environment variable is set.
 
 ## Test
 

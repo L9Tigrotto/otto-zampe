@@ -56,6 +56,19 @@ public sealed record AccountScanResult(
     List<PendingStateUpdate> PendingStateUpdates,
     List<string> FailedFolders);
 
+public sealed record ScanError(
+    string Scope,
+    string Message,
+    Exception? Exception = null);
+
+public interface IScanReporter
+{
+    void ReportStatus(string account, string? folder, string message);
+    void ReportProgress(string account, string folder, int done, int total);
+    void ReportFolderFinished(string account, string folder, string? note = null);
+    void ReportFolderFailed(string account, string folder, Exception exception);
+}
+
 public static class ConfigLoader
 {
     private static readonly JsonSerializerOptions JsonOptions = new()
