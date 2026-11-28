@@ -7,6 +7,8 @@ public sealed record FolderState(uint UidValidity, uint FirstUid, uint LastUid, 
 public sealed class StateStore : IDisposable
 {
     private readonly SqliteConnection _connection;
+    // Serializes access to the single SQLite connection across parallel account tasks.
+    private readonly Lock _sync = new();
 
     public StateStore(string dbPath = "state.db", TextWriter? log = null)
     {
@@ -70,8 +72,11 @@ public sealed class StateStore : IDisposable
             stored.ScannedCount + scannedInBatch);
     }
 
-    public FolderState? Get(string account, string folder) =>
-        Get(account, folder, transaction: null);
+    public FolderState? Get(string account, string folder)
+    {
+        lock (_sync)
+            return Get(account, folder, transaction: null);
+    }
 
     private FolderState? Get(string account, string folder, SqliteTransaction? transaction)
     {
@@ -97,8 +102,11 @@ public sealed class StateStore : IDisposable
             reader.GetInt32(3));
     }
 
-    public void Reset(string account, string folder, uint uidValidity) =>
-        Reset(account, folder, uidValidity, transaction: null);
+    public void Reset(string account, string folder, uint uidValidity)
+    {
+        lock (_sync)
+            Reset(account, folder, uidValidity, transaction: null);
+    }
 
     private void Reset(string account, string folder, uint uidValidity, SqliteTransaction? transaction)
     {
@@ -111,8 +119,11 @@ public sealed class StateStore : IDisposable
         uint uidValidity,
         uint batchMinUid,
         uint batchMaxUid,
-        int scannedInBatch) =>
-        RecordScanned(account, folder, uidValidity, batchMinUid, batchMaxUid, scannedInBatch, transaction: null);
+        int scannedInBatch)
+    {
+        lock (_sync)
+            RecordScanned(account, folder, uidValidity, batchMinUid, batchMaxUid, scannedInBatch, transaction: null);
+    }
 
     private void RecordScanned(
         string account,
@@ -134,23 +145,26 @@ public sealed class StateStore : IDisposable
         if (updates.Count == 0)
             return;
 
-        using var tx = _connection.BeginTransaction();
-        try
+        lock (_sync)
         {
-            foreach (var update in updates)
+            using var tx = _connection.BeginTransaction();
+            try
             {
-                if (update.IsReset)
-                    Reset(update.Account, update.Folder, update.UidValidity, tx);
-                else
-                    RecordScanned(update.Account, update.Folder, update.UidValidity, update.MinUid, update.MaxUid, update.ScannedCount, tx);
-            }
+                foreach (var update in updates)
+                {
+                    if (update.IsReset)
+                        Reset(update.Account, update.Folder, update.UidValidity, tx);
+                    else
+                        RecordScanned(update.Account, update.Folder, update.UidValidity, update.MinUid, update.MaxUid, update.ScannedCount, tx);
+                }
 
-            tx.Commit();
-        }
-        catch
-        {
-            tx.Rollback();
-            throw;
+                tx.Commit();
+            }
+            catch
+            {
+                tx.Rollback();
+                throw;
+            }
         }
     }
 
@@ -183,5 +197,9 @@ public sealed class StateStore : IDisposable
         cmd.ExecuteNonQuery();
     }
 
-    public void Dispose() => _connection.Dispose();
+    public void Dispose()
+    {
+        lock (_sync)
+            _connection.Dispose();
+    }
 }

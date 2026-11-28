@@ -58,12 +58,15 @@ public static class Reporter
         IReadOnlyList<SenderGroup> groups,
         DateTimeOffset generatedAt,
         int totalMessages,
-        IReadOnlyList<FolderProgress>? folderProgress = null)
+        IReadOnlyList<FolderProgress>? folderProgress = null,
+        int skippedConversations = 0)
     {
         var sb = new StringBuilder();
         sb.AppendLine($"# OttoZampe Report ({generatedAt:yyyy-MM-dd HH:mm})");
         sb.AppendLine();
         sb.AppendLine($"Messages scanned in this run: {totalMessages} across {groups.Count} sender(s).");
+        if (skippedConversations > 0)
+            sb.AppendLine($"{skippedConversations} conversation message(s) skipped");
 
         if (folderProgress is { Count: > 0 })
         {
@@ -107,11 +110,12 @@ public static class Reporter
         string reportsDir,
         DateTimeOffset generatedAt,
         IReadOnlyList<ScannedMessage> messages,
-        IReadOnlyList<FolderProgress>? folderProgress = null)
+        IReadOnlyList<FolderProgress>? folderProgress = null,
+        int skippedConversations = 0)
     {
         Directory.CreateDirectory(reportsDir);
         var groups = GroupBySender(messages);
-        var markdown = RenderMarkdown(groups, generatedAt, messages.Count, folderProgress);
+        var markdown = RenderMarkdown(groups, generatedAt, messages.Count, folderProgress, skippedConversations);
         var baseName = generatedAt.ToString("yyyy-MM-dd-HHmmss");
 
         FileStream stream;
@@ -130,10 +134,18 @@ public static class Reporter
             }
         }
 
-        using (stream)
-        using (var writer = new StreamWriter(stream, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false)))
+        try
         {
-            writer.Write(markdown);
+            using (stream)
+            using (var writer = new StreamWriter(stream, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false)))
+            {
+                writer.Write(markdown);
+            }
+        }
+        catch
+        {
+            try { File.Delete(path); } catch { }
+            throw;
         }
 
         return path;
@@ -145,9 +157,10 @@ public static class Reporter
         IReadOnlyList<ScannedMessage> messages,
         IReadOnlyList<FolderProgress>? folderProgress,
         StateStore state,
-        IReadOnlyList<PendingStateUpdate> pendingUpdates)
+        IReadOnlyList<PendingStateUpdate> pendingUpdates,
+        int skippedConversations = 0)
     {
-        var path = WriteReport(reportsDir, generatedAt, messages, folderProgress);
+        var path = WriteReport(reportsDir, generatedAt, messages, folderProgress, skippedConversations);
         state.ApplyUpdates(pendingUpdates);
         return path;
     }

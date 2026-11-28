@@ -1,3 +1,4 @@
+using MailKit;
 using MailKit.Security;
 using Microsoft.Data.Sqlite;
 using OttoZampe;
@@ -1334,5 +1335,1091 @@ public class OttoZampeTests
         Assert.Contains("100/100", rendered);
         Assert.Contains("0/0", rendered);
         Assert.Contains("failed", rendered);
+    }
+
+    [Fact]
+    public void CliOptions_ParallelParsing_HandlesDefaultCapOneExplicitAndInvalid()
+    {
+        // Default: null -> resolves to account count capped at 6, minimum 1.
+        var defaultCli = CliOptions.Parse([]);
+        Assert.Null(defaultCli.Error);
+        Assert.Null(defaultCli.Parallel);
+        Assert.Equal(1, CliOptions.ResolveParallelism(defaultCli.Parallel, accountCount: 0));
+        Assert.Equal(1, CliOptions.ResolveParallelism(defaultCli.Parallel, accountCount: 1));
+        Assert.Equal(3, CliOptions.ResolveParallelism(defaultCli.Parallel, accountCount: 3));
+        Assert.Equal(6, CliOptions.ResolveParallelism(defaultCli.Parallel, accountCount: 6));
+        Assert.Equal(6, CliOptions.ResolveParallelism(defaultCli.Parallel, accountCount: 10));
+
+        // Explicit 1 (sequential) and explicit N.
+        var seqCli = CliOptions.Parse(["--parallel", "1"]);
+        Assert.Null(seqCli.Error);
+        Assert.Equal(1, seqCli.Parallel);
+        Assert.Equal(1, CliOptions.ResolveParallelism(seqCli.Parallel, accountCount: 5));
+
+        var explicitCli = CliOptions.Parse(["--parallel", "8"]);
+        Assert.Null(explicitCli.Error);
+        Assert.Equal(8, explicitCli.Parallel);
+        Assert.Equal(8, CliOptions.ResolveParallelism(explicitCli.Parallel, accountCount: 10));
+
+        // Invalid values.
+        Assert.NotNull(CliOptions.Parse(["--parallel", "0"]).Error);
+        Assert.NotNull(CliOptions.Parse(["--parallel", "-2"]).Error);
+        Assert.NotNull(CliOptions.Parse(["--parallel", "abc"]).Error);
+        Assert.NotNull(CliOptions.Parse(["--parallel"]).Error);
+        Assert.Throws<ArgumentOutOfRangeException>(() => CliOptions.ResolveParallelism(0, accountCount: 3));
+    }
+
+    [Fact]
+    public async Task ParallelScan_MatchesSequentialResult_InConfigOrder_AndRespectsParallelism()
+    {
+        var fixedTime = new DateTimeOffset(2026, 11, 27, 12, 0, 0, TimeSpan.Zero);
+        var accounts = new List<AccountConfig>
+        {
+            new() { Name = "zulu", Provider = "gmail", Username = "z@example.com", Folders = ["INBOX", "Archive"] },
+            new() { Name = "alpha", Provider = "gmail", Username = "a@example.com", Folders = ["INBOX", "Sent"] },
+            new() { Name = "mike", Provider = "gmail", Username = "m@example.com", Folders = ["INBOX"] },
+            new() { Name = "bravo", Provider = "gmail", Username = "b@example.com", Folders = ["INBOX", "Archive"] }
+        };
+
+        Task<IReadOnlyList<ScannedMessage>> DeterministicFetch(string account, string folder, IReadOnlyList<uint> batch)
+        {
+            IReadOnlyList<ScannedMessage> list = batch
+                .Select(uid => new ScannedMessage(
+                    account,
+                    folder,
+                    uid,
+                    $"sender{uid % 2}@example.com",
+                    $"{account}/{folder} Subject {uid}",
+                    fixedTime,
+                    uid % 2 == 0 ? "<mailto:unsub@example.com>" : null,
+                    null))
+                .ToList();
+            return Task.FromResult(list);
+        }
+
+        async Task<(MultiAccountScanResult Result, int PeakConcurrency, List<string> StartOrder)> RunAsync(
+            StateStore store,
+            int maxParallel,
+            bool forceReversedCompletion)
+        {
+            var active = 0;
+            var peak = 0;
+            var startOrder = new List<string>();
+            var startLock = new Lock();
+            var bravoFinished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var secondEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            var result = await ImapScanner.ScanAccountsAsync(
+                accounts,
+                async (account, reporter, ct) =>
+                {
+                    var current = Interlocked.Increment(ref active);
+                    while (true)
+                    {
+                        var observed = Volatile.Read(ref peak);
+                        if (current <= observed || Interlocked.CompareExchange(ref peak, current, observed) == observed)
+                            break;
+                    }
+                    if (current >= 2)
+                        secondEntered.TrySetResult();
+
+                    lock (startLock)
+                        startOrder.Add(account.Name);
+
+                    try
+                    {
+                        if (forceReversedCompletion && account.Name == "zulu")
+                        {
+                            // Wait for another account to enter and for the last account to finish first.
+                            await Task.WhenAll(secondEntered.Task, bravoFinished.Task).WaitAsync(TimeSpan.FromSeconds(5), ct);
+                        }
+
+                        var folderUids = Enumerable.Range(1, 5).Select(i => (uint)i).ToList();
+                        var res = await ImapScanner.ScanFoldersAsync(
+                            account.Name,
+                            account.Folders!,
+                            (folderName, fct) => ImapScanner.ScanFolderAsync(
+                                account.Name,
+                                folderName,
+                                uidValidity: 100,
+                                folderCount: folderUids.Count,
+                                (min, max, _) => FakeSearch(folderUids, min, max),
+                                (batch, _) => DeterministicFetch(account.Name, folderName, batch),
+                                store,
+                                new ScanOptions(Limit: 10),
+                                TextWriter.Null,
+                                fct,
+                                reporter),
+                            TextWriter.Null,
+                            ct,
+                            reporter);
+
+                        if (forceReversedCompletion && account.Name == "bravo")
+                            bravoFinished.TrySetResult();
+
+                        return res;
+                    }
+                    finally
+                    {
+                        Interlocked.Decrement(ref active);
+                    }
+                },
+                maxParallel);
+
+            return (result, peak, startOrder);
+        }
+
+        using var seqStore = new StateStore(":memory:", TextWriter.Null);
+        using var parStore = new StateStore(":memory:", TextWriter.Null);
+
+        var (seqResult, seqPeak, seqOrder) = await RunAsync(seqStore, maxParallel: 1, forceReversedCompletion: false);
+        var (parResult, parPeak, _) = await RunAsync(parStore, maxParallel: 4, forceReversedCompletion: true);
+
+        Assert.Equal(1, seqPeak);
+        Assert.Equal(["zulu", "alpha", "mike", "bravo"], seqOrder);
+        Assert.InRange(parPeak, 2, 4);
+
+        Assert.False(seqResult.HadError);
+        Assert.False(parResult.HadError);
+        Assert.Equal(seqResult.Messages, parResult.Messages);
+        Assert.Equal(seqResult.FolderProgress, parResult.FolderProgress);
+        Assert.Equal(seqResult.PendingStateUpdates, parResult.PendingStateUpdates);
+
+        var expectedProgressOrder = new[]
+        {
+            ("zulu", "INBOX"), ("zulu", "Archive"),
+            ("alpha", "INBOX"), ("alpha", "Sent"),
+            ("mike", "INBOX"),
+            ("bravo", "INBOX"), ("bravo", "Archive")
+        };
+        Assert.Equal(expectedProgressOrder, parResult.FolderProgress.Select(p => (p.Account, p.Folder)));
+        Assert.Equal(expectedProgressOrder, parResult.PendingStateUpdates.Select(u => (u.Account, u.Folder)));
+
+        var seqMd = Reporter.RenderMarkdown(Reporter.GroupBySender(seqResult.Messages), fixedTime, seqResult.Messages.Count, seqResult.FolderProgress);
+        var parMd = Reporter.RenderMarkdown(Reporter.GroupBySender(parResult.Messages), fixedTime, parResult.Messages.Count, parResult.FolderProgress);
+        Assert.Equal(seqMd, parMd);
+
+        // Also verify MaxDegreeOfParallelism cap (2 across 6 accounts).
+        var sixAccounts = Enumerable.Range(1, 6)
+            .Select(i => new AccountConfig { Name = $"acc{i}", Provider = "gmail", Username = $"u{i}@example.com", Folders = ["INBOX"] })
+            .ToList();
+        var activeCap = 0;
+        var peakCap = 0;
+        var twoActive = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await ImapScanner.ScanAccountsAsync(
+            sixAccounts,
+            async (acc, _, ct) =>
+            {
+                var cur = Interlocked.Increment(ref activeCap);
+                while (true)
+                {
+                    var obs = Volatile.Read(ref peakCap);
+                    if (cur <= obs || Interlocked.CompareExchange(ref peakCap, cur, obs) == obs)
+                        break;
+                }
+                if (cur >= 2)
+                    twoActive.TrySetResult();
+                await twoActive.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+                await Task.Yield();
+                Interlocked.Decrement(ref activeCap);
+                return new AccountScanResult([], [], [], []);
+            },
+            maxDegreeOfParallelism: 2);
+        Assert.Equal(2, peakCap);
+    }
+
+    [Fact]
+    public async Task ParallelScan_OneFailingAccount_DoesNotStopOthers_AndDoesNotAdvanceFailedState()
+    {
+        using var store = new StateStore(":memory:", TextWriter.Null);
+        // Seed prior state for the failing account to prove it does not advance.
+        store.RecordScanned("broken", "INBOX", uidValidity: 100, batchMinUid: 1, batchMaxUid: 10, scannedInBatch: 10);
+
+        var accounts = new List<AccountConfig>
+        {
+            new() { Name = "first", Provider = "gmail", Username = "1@example.com", Folders = ["INBOX"] },
+            new() { Name = "broken", Provider = "gmail", Username = "2@example.com", Folders = ["INBOX", "Archive"] },
+            new() { Name = "third", Provider = "gmail", Username = "3@example.com", Folders = ["INBOX", "BadFolder"] }
+        };
+
+        var plainOut = new StringWriter();
+        var reporter = new PlainScanReporter(plainOut);
+        var uids = Enumerable.Range(1, 20).Select(i => (uint)i).ToList();
+
+        var result = await ImapScanner.ScanAccountsAsync(
+            accounts,
+            (account, accReporter, ct) =>
+            {
+                if (account.Name == "broken")
+                    throw new IOException("Auth failed");
+
+                return ImapScanner.ScanFoldersAsync(
+                    account.Name,
+                    account.Folders!,
+                    (folderName, fct) =>
+                    {
+                        if (folderName == "BadFolder")
+                            throw new IOException("Folder vanished");
+
+                        return ImapScanner.ScanFolderAsync(
+                            account.Name,
+                            folderName,
+                            uidValidity: 100,
+                            folderCount: uids.Count,
+                            (min, max, _) => FakeSearch(uids, min, max),
+                            (batch, _) => FakeFetch(account.Name, folderName, batch),
+                            store,
+                            new ScanOptions(Limit: 5),
+                            TextWriter.Null,
+                            fct,
+                            accReporter);
+                    },
+                    TextWriter.Null,
+                    ct,
+                    accReporter);
+            },
+            maxDegreeOfParallelism: 3,
+            reporter);
+
+        Assert.True(result.HadError);
+        Assert.Equal(2, result.Errors.Count);
+        Assert.Equal("broken", result.Errors[0].Scope);
+        Assert.Equal("third/BadFolder", result.Errors[1].Scope);
+
+        // Both healthy accounts/folders produced results in config order; no state written yet.
+        Assert.Equal([("first", "INBOX"), ("third", "INBOX")], result.FolderProgress.Select(p => (p.Account, p.Folder)));
+        Assert.Equal([("first", "INBOX"), ("third", "INBOX")], result.PendingStateUpdates.Select(u => (u.Account, u.Folder)));
+        Assert.Null(store.Get("first", "INBOX"));
+        Assert.Null(store.Get("third", "INBOX"));
+
+        var reportsDir = Path.Combine(Path.GetTempPath(), $"OttoZampe-parfail-{Guid.NewGuid():N}");
+        try
+        {
+            Reporter.WriteReportAndCommit(
+                reportsDir,
+                new DateTimeOffset(2026, 11, 27, 12, 0, 0, TimeSpan.Zero),
+                result.Messages,
+                result.FolderProgress,
+                store,
+                result.PendingStateUpdates);
+
+            Assert.Equal(20u, store.Get("first", "INBOX")!.LastUid);
+            Assert.Equal(20u, store.Get("third", "INBOX")!.LastUid);
+            Assert.Null(store.Get("third", "BadFolder"));
+
+            // Failed account kept its exact prior state and did not advance Archive.
+            var brokenInbox = store.Get("broken", "INBOX")!;
+            Assert.Equal(1u, brokenInbox.FirstUid);
+            Assert.Equal(10u, brokenInbox.LastUid);
+            Assert.Equal(10, brokenInbox.ScannedCount);
+            Assert.Null(store.Get("broken", "Archive"));
+        }
+        finally
+        {
+            if (Directory.Exists(reportsDir))
+                Directory.Delete(reportsDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ParallelScan_StateUpdatesAppliedOnceAndInConfigOrder()
+    {
+        using var store = new StateStore(":memory:", TextWriter.Null);
+        var accounts = Enumerable.Range(0, 6)
+            .Select(i => new AccountConfig
+            {
+                Name = $"acct-{5 - i}",
+                Provider = "gmail",
+                Username = $"u{i}@example.com",
+                Folders = ["INBOX", "Sent"]
+            })
+            .ToList();
+
+        // Pre-seed every account so concurrent ScanFolderAsync calls all read the shared StateStore simultaneously.
+        foreach (var account in accounts)
+            store.RecordScanned(account.Name, "INBOX", uidValidity: 100, batchMinUid: 1, batchMaxUid: 5, scannedInBatch: 5);
+
+        var uids = Enumerable.Range(1, 10).Select(i => (uint)i).ToList();
+
+        var result = await ImapScanner.ScanAccountsAsync(
+            accounts,
+            (account, accReporter, ct) => ImapScanner.ScanFoldersAsync(
+                account.Name,
+                account.Folders!,
+                async (folderName, fct) =>
+                {
+                    await Task.Yield();
+                    return await ImapScanner.ScanFolderAsync(
+                        account.Name,
+                        folderName,
+                        uidValidity: 100,
+                        folderCount: uids.Count,
+                        (min, max, _) => FakeSearch(uids, min, max),
+                        (batch, _) => FakeFetch(account.Name, folderName, batch),
+                        store,
+                        new ScanOptions(Limit: 10),
+                        TextWriter.Null,
+                        fct,
+                        accReporter);
+                },
+                TextWriter.Null,
+                ct,
+                accReporter),
+            maxDegreeOfParallelism: 6);
+
+        Assert.False(result.HadError);
+        // Zero writes occurred during scan (INBOX still at LastUid 5, Sent still null).
+        foreach (var account in accounts)
+        {
+            Assert.Equal(5u, store.Get(account.Name, "INBOX")!.LastUid);
+            Assert.Null(store.Get(account.Name, "Sent"));
+        }
+
+        // Pending updates are in exact config account + folder order, one per folder.
+        var expectedKeys = accounts.SelectMany(a => a.Folders!.Select(f => (a.Name, f))).ToList();
+        Assert.Equal(expectedKeys, result.PendingStateUpdates.Select(u => (u.Account, u.Folder)));
+
+        // Applying once advances every folder in one transaction.
+        store.ApplyUpdates(result.PendingStateUpdates);
+        foreach (var account in accounts)
+        {
+            var inbox = store.Get(account.Name, "INBOX")!;
+            Assert.Equal(1u, inbox.FirstUid);
+            Assert.Equal(10u, inbox.LastUid);
+            Assert.Equal(10, inbox.ScannedCount);
+
+            var sent = store.Get(account.Name, "Sent")!;
+            Assert.Equal(1u, sent.FirstUid);
+            Assert.Equal(10u, sent.LastUid);
+            Assert.Equal(10, sent.ScannedCount);
+        }
+    }
+
+    [Fact]
+    public async Task ParallelScan_Cancellation_CancelsTasksAndWritesNoState()
+    {
+        using var store = new StateStore(":memory:", TextWriter.Null);
+        var accounts = new List<AccountConfig>
+        {
+            new() { Name = "fast", Provider = "gmail", Username = "f@example.com", Folders = ["INBOX"] },
+            new() { Name = "slow1", Provider = "gmail", Username = "s1@example.com", Folders = ["INBOX"] },
+            new() { Name = "slow2", Provider = "gmail", Username = "s2@example.com", Folders = ["INBOX"] }
+        };
+
+        using var cts = new CancellationTokenSource();
+        var fastDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var slowStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var observedCancels = 0;
+        var uids = Enumerable.Range(1, 5).Select(i => (uint)i).ToList();
+
+        var scanTask = ImapScanner.ScanAccountsAsync(
+            accounts,
+            async (account, accReporter, ct) =>
+            {
+                if (account.Name == "fast")
+                {
+                    var res = await ImapScanner.ScanFoldersAsync(
+                        account.Name,
+                        account.Folders!,
+                        (folderName, fct) => ImapScanner.ScanFolderAsync(
+                            account.Name, folderName, 100, uids.Count,
+                            (min, max, _) => FakeSearch(uids, min, max),
+                            (batch, _) => FakeFetch(account.Name, folderName, batch),
+                            store, new ScanOptions(Limit: 5), TextWriter.Null, fct, accReporter),
+                        TextWriter.Null, ct, accReporter);
+                    fastDone.TrySetResult();
+                    return res;
+                }
+
+                slowStarted.TrySetResult();
+                try
+                {
+                    await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    Interlocked.Increment(ref observedCancels);
+                    throw;
+                }
+
+                return new AccountScanResult([], [], [], []);
+            },
+            maxDegreeOfParallelism: 3,
+            cancellationToken: cts.Token);
+
+        await Task.WhenAll(fastDone.Task, slowStarted.Task).WaitAsync(TimeSpan.FromSeconds(5));
+        cts.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => scanTask);
+        Assert.True(observedCancels >= 1);
+
+        // No state written for any account, including the one that finished before cancellation.
+        Assert.Null(store.Get("fast", "INBOX"));
+        Assert.Null(store.Get("slow1", "INBOX"));
+        Assert.Null(store.Get("slow2", "INBOX"));
+    }
+
+    [Fact]
+    public async Task ConsoleUi_ConcurrentReporters_PlainAndRichStaySynchronized()
+    {
+        var accounts = Enumerable.Range(1, 4)
+            .Select(i => new AccountConfig { Name = $"acc{i}", Provider = "gmail", Username = $"u{i}@example.com", Folders = ["INBOX"] })
+            .ToList();
+
+        // Plain reporter: concurrent writes must produce intact, properly prefixed lines.
+        var plainOut = new StringWriter();
+        var plainReporter = new PlainScanReporter(plainOut);
+        await Task.WhenAll(accounts.Select(a => Task.Run(() =>
+        {
+            for (int step = 1; step <= 25; step++)
+            {
+                plainReporter.ReportStatus(a.Name, "INBOX", $"step {step}");
+                plainReporter.ReportProgress(a.Name, "INBOX", step, 25);
+            }
+            plainReporter.ReportFolderFinished(a.Name, "INBOX", "done");
+        })));
+
+        var lines = plainOut.ToString().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal(accounts.Count * (25 * 2 + 1), lines.Length);
+        Assert.All(lines, line => Assert.Matches(@"^\[acc[1-4]/INBOX\] ", line));
+
+        // Rich Spectre reporter: concurrent progress updates across accounts complete cleanly.
+        var richOut = new StringWriter();
+        var console = AnsiConsole.Create(new AnsiConsoleSettings
+        {
+            Ansi = AnsiSupport.Yes,
+            ColorSystem = ColorSystemSupport.NoColors,
+            Interactive = InteractionSupport.Yes,
+            Out = new AnsiConsoleOutput(richOut)
+        });
+        console.Profile.Width = 120;
+        console.Profile.Capabilities.Unicode = false;
+
+        var ui = new ConsoleUi(console, console, plain: false, verbose: false);
+        await ui.RunWithProgressAsync(accounts, async reporter =>
+        {
+            await Task.WhenAll(accounts.Select(a => Task.Run(() =>
+            {
+                reporter.ReportStatus(a.Name, null, "connecting");
+                for (int step = 0; step <= 10; step++)
+                    reporter.ReportProgress(a.Name, "INBOX", step, 10);
+                reporter.ReportFolderFinished(a.Name, "INBOX");
+            })));
+        });
+
+        var rendered = richOut.ToString();
+        foreach (var account in accounts)
+            Assert.Contains($"{account.Name}/INBOX", rendered);
+    }
+
+    private sealed class FakeFolderClient(
+        bool supportsSpecialUse,
+        IReadOnlyList<FolderEntry> folders,
+        Dictionary<SpecialFolder, string>? specialMap = null,
+        string inboxFullName = "INBOX") : IImapFolderClient
+    {
+        public bool SupportsSpecialUse { get; } = supportsSpecialUse;
+        public string InboxFullName { get; } = inboxFullName;
+        public int ListCalls { get; private set; }
+
+        public string? TryGetSpecialFolderFullName(SpecialFolder specialFolder) =>
+            SupportsSpecialUse && specialMap is not null && specialMap.TryGetValue(specialFolder, out var name)
+                ? name
+                : null;
+
+        public Task<IReadOnlyList<FolderEntry>> ListFoldersAsync(CancellationToken cancellationToken = default)
+        {
+            ListCalls++;
+            return Task.FromResult(folders);
+        }
+    }
+
+    [Fact]
+    public async Task FolderKeyword_Resolution_SupportsAllKeywordsCaseInsensitiveSpecialUseFallbackAndLiterals()
+    {
+        var italianGmailFolders = new List<FolderEntry>
+        {
+            new("INBOX", FolderAttributes.None, 50),
+            new("[Gmail]", FolderAttributes.NoSelect | FolderAttributes.All, 0),
+            new("[Gmail]/Tutti i messaggi", FolderAttributes.All, 1200),
+            new("[Gmail]/Posta indesiderata", FolderAttributes.Junk, 14),
+            new("[Gmail]/Cestino", FolderAttributes.Trash, 5),
+            new("[Gmail]/Posta inviata", FolderAttributes.Sent, 300),
+            new("[Gmail]/Bozze", FolderAttributes.Drafts, 3),
+            new("[Gmail]/Archivio", FolderAttributes.Archive, 80),
+            new("[Gmail]/Importanti", FolderAttributes.Important, 200),
+            new("[Gmail]/Speciali", FolderAttributes.Flagged, 12),
+            new("Receipts", FolderAttributes.None, 40)
+        };
+
+        var specialMap = new Dictionary<SpecialFolder, string>
+        {
+            [SpecialFolder.All] = "[Gmail]/Tutti i messaggi",
+            [SpecialFolder.Junk] = "[Gmail]/Posta indesiderata",
+            [SpecialFolder.Trash] = "[Gmail]/Cestino",
+            [SpecialFolder.Sent] = "[Gmail]/Posta inviata",
+            [SpecialFolder.Drafts] = "[Gmail]/Bozze",
+            [SpecialFolder.Archive] = "[Gmail]/Archivio",
+            [SpecialFolder.Important] = "[Gmail]/Importanti",
+            [SpecialFolder.Flagged] = "[Gmail]/Speciali"
+        };
+
+        // Server advertising SPECIAL-USE resolves directly without listing folders.
+        var specialUseClient = new FakeFolderClient(supportsSpecialUse: true, italianGmailFolders, specialMap);
+        Assert.Equal("INBOX", await ImapScanner.ResolveFolderNameAsync("INBOX", specialUseClient));
+        Assert.Equal("INBOX", await ImapScanner.ResolveFolderNameAsync("InBoX", specialUseClient));
+        Assert.Equal("[Gmail]/Tutti i messaggi", await ImapScanner.ResolveFolderNameAsync("ALL", specialUseClient));
+        Assert.Equal("[Gmail]/Posta indesiderata", await ImapScanner.ResolveFolderNameAsync("Spam", specialUseClient));
+        Assert.Equal("[Gmail]/Cestino", await ImapScanner.ResolveFolderNameAsync("trash", specialUseClient));
+        Assert.Equal("[Gmail]/Posta inviata", await ImapScanner.ResolveFolderNameAsync("SENT", specialUseClient));
+        Assert.Equal("[Gmail]/Bozze", await ImapScanner.ResolveFolderNameAsync("Drafts", specialUseClient));
+        Assert.Equal("[Gmail]/Archivio", await ImapScanner.ResolveFolderNameAsync("archive", specialUseClient));
+        Assert.Equal("[Gmail]/Importanti", await ImapScanner.ResolveFolderNameAsync("ImPoRtAnT", specialUseClient));
+        Assert.Equal("[Gmail]/Speciali", await ImapScanner.ResolveFolderNameAsync("FLAGGED", specialUseClient));
+        Assert.Equal("Receipts", await ImapScanner.ResolveFolderNameAsync("Receipts", specialUseClient));
+        Assert.Equal("[Gmail]/Tutti i messaggi", await ImapScanner.ResolveFolderNameAsync("[Gmail]/Tutti i messaggi", specialUseClient));
+        Assert.Equal(0, specialUseClient.ListCalls);
+
+        // Server lacking SPECIAL-USE capability falls back to folder Attributes and skips NoSelect entries.
+        var attrFallbackClient = new FakeFolderClient(supportsSpecialUse: false, italianGmailFolders);
+        Assert.Equal("[Gmail]/Tutti i messaggi", await ImapScanner.ResolveFolderNameAsync("all", attrFallbackClient));
+        Assert.Equal("[Gmail]/Posta indesiderata", await ImapScanner.ResolveFolderNameAsync("SPAM", attrFallbackClient));
+        Assert.Equal("Receipts", await ImapScanner.ResolveFolderNameAsync("Receipts", attrFallbackClient));
+        Assert.True(attrFallbackClient.ListCalls > 0);
+    }
+
+    [Fact]
+    public async Task FolderKeyword_UnresolvedKeyword_ReportsClearErrorAndContinuesOtherFolders()
+    {
+        using var store = new StateStore(":memory:", TextWriter.Null);
+        var fakeClient = new FakeFolderClient(
+            supportsSpecialUse: true,
+            [new FolderEntry("INBOX", FolderAttributes.None, 5)],
+            specialMap: new Dictionary<SpecialFolder, string>());
+        var uids = new uint[] { 1, 2, 3, 4, 5 };
+        var errorLog = new StringWriter();
+        var reporter = new RecordingScanReporter();
+
+        var result = await ImapScanner.ScanFoldersAsync(
+            "work",
+            ["important", "INBOX"],
+            async (configuredFolder, ct) =>
+            {
+                var resolved = await ImapScanner.ResolveFolderNameAsync(configuredFolder, fakeClient, ct);
+                return await ImapScanner.ScanFolderAsync(
+                    "work",
+                    resolved,
+                    uidValidity: 100,
+                    folderCount: uids.Length,
+                    (min, max, _) => FakeSearch(uids, min, max),
+                    (batch, _) => FakeFetch("work", resolved, batch),
+                    store,
+                    new ScanOptions(Limit: 10),
+                    TextWriter.Null,
+                    ct,
+                    reporter,
+                    reporterFolderName: configuredFolder);
+            },
+            errorLog,
+            CancellationToken.None,
+            reporter);
+
+        Assert.Equal(["important"], result.FailedFolders);
+        Assert.Single(reporter.Failed);
+        Assert.Equal("important", reporter.Failed[0].Folder);
+        Assert.Contains("important", reporter.Failed[0].Exception.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("important", errorLog.ToString(), StringComparison.OrdinalIgnoreCase);
+
+        // Other folders still scanned and produced pending state updates.
+        Assert.Equal(5, result.Messages.Count);
+        Assert.Single(result.PendingStateUpdates);
+        Assert.Equal("INBOX", result.PendingStateUpdates[0].Folder);
+    }
+
+    [Fact]
+    public async Task FolderKeyword_StateKeyedByResolvedName_SharesRowWithLiteralAndSupportsBackfill()
+    {
+        using var store = new StateStore(":memory:", TextWriter.Null);
+        const string realAllMail = "[Gmail]/Tutti i messaggi";
+        var fakeClient = new FakeFolderClient(
+            supportsSpecialUse: true,
+            [new FolderEntry(realAllMail, FolderAttributes.All, 20)],
+            specialMap: new Dictionary<SpecialFolder, string> { [SpecialFolder.All] = realAllMail });
+
+        var uids = Enumerable.Range(1, 20).Select(i => (uint)i).ToList();
+
+        // First run using keyword "all" (limit 5 -> covers 16..20).
+        var resolved1 = await ImapScanner.ResolveFolderNameAsync("all", fakeClient);
+        var first = await ImapScanner.ScanFolderAsync(
+            "personal",
+            resolved1,
+            uidValidity: 500,
+            folderCount: uids.Count,
+            (min, max, _) => FakeSearch(uids, min, max),
+            (batch, _) => FakeFetch("personal", resolved1, batch),
+            store,
+            new ScanOptions(Limit: 5),
+            TextWriter.Null);
+        CommitIfAny(store, first.PendingUpdate);
+
+        Assert.Null(store.Get("personal", "all"));
+        var saved = store.Get("personal", realAllMail);
+        Assert.NotNull(saved);
+        Assert.Equal(16u, saved.FirstUid);
+        Assert.Equal(20u, saved.LastUid);
+
+        // Backfill using literal folder name shares the same row -> covers 11..15.
+        var resolved2 = await ImapScanner.ResolveFolderNameAsync(realAllMail, fakeClient);
+        var bfLiteral = await ImapScanner.ScanFolderAsync(
+            "personal",
+            resolved2,
+            uidValidity: 500,
+            folderCount: uids.Count,
+            (min, max, _) => FakeSearch(uids, min, max),
+            (batch, _) => FakeFetch("personal", resolved2, batch),
+            store,
+            new ScanOptions(Backfill: true, BackfillSize: 5),
+            TextWriter.Null);
+        CommitIfAny(store, bfLiteral.PendingUpdate);
+
+        var afterLiteral = store.Get("personal", realAllMail)!;
+        Assert.Equal(11u, afterLiteral.FirstUid);
+        Assert.Equal(20u, afterLiteral.LastUid);
+
+        // Backfill using keyword "ALL" continues seamlessly -> covers 1..10.
+        var resolved3 = await ImapScanner.ResolveFolderNameAsync("ALL", fakeClient);
+        var bfKeyword = await ImapScanner.ScanFolderAsync(
+            "personal",
+            resolved3,
+            uidValidity: 500,
+            folderCount: uids.Count,
+            (min, max, _) => FakeSearch(uids, min, max),
+            (batch, _) => FakeFetch("personal", resolved3, batch),
+            store,
+            new ScanOptions(Backfill: true, BackfillSize: 20),
+            TextWriter.Null);
+        CommitIfAny(store, bfKeyword.PendingUpdate);
+
+        var afterKeyword = store.Get("personal", realAllMail)!;
+        Assert.Equal(1u, afterKeyword.FirstUid);
+        Assert.Equal(20u, afterKeyword.LastUid);
+        Assert.Equal(20, afterKeyword.ScannedCount);
+    }
+
+    [Fact]
+    public async Task Dedupe_ByGmailMsgId_MessageIdFallback_AndUidFallback_NeverMergesAcrossAccounts_AndAdvancesBothStates()
+    {
+        using var store = new StateStore(":memory:", TextWriter.Null);
+        var t0 = new DateTimeOffset(2026, 11, 27, 12, 0, 0, TimeSpan.Zero);
+
+        // Simulate scanning INBOX and [Gmail]/Tutti i messaggi on the same account with overlapping messages.
+        var inboxMessages = new List<ScannedMessage>
+        {
+            new("personal", "INBOX", 10, "news@example.com", "Gmail overlap", t0, null, null, GmailMessageId: 9001, MessageId: "<m1@ex>"),
+            new("personal", "INBOX", 11, "shop@example.com", "Mid overlap", t0, null, null, GmailMessageId: null, MessageId: "<M2@EX>"),
+            new("personal", "INBOX", 12, "bare@example.com", "No ids", t0, null, null, GmailMessageId: null, MessageId: null)
+        };
+        var allMailMessages = new List<ScannedMessage>
+        {
+            new("personal", "[Gmail]/Tutti i messaggi", 100, "news@example.com", "Gmail overlap", t0, null, null, GmailMessageId: 9001, MessageId: "<different@ex>"),
+            new("personal", "[Gmail]/Tutti i messaggi", 101, "shop@example.com", "Mid overlap", t0, null, null, GmailMessageId: null, MessageId: "  <m2@ex>  "),
+            new("personal", "[Gmail]/Tutti i messaggi", 102, "bare@example.com", "No ids", t0, null, null, GmailMessageId: null, MessageId: null),
+            new("personal", "[Gmail]/Tutti i messaggi", 103, "onlyall@example.com", "Archived only", t0, null, null, GmailMessageId: 9002, MessageId: "<m4@ex>")
+        };
+
+        var folderScan = await ImapScanner.ScanFoldersAsync(
+            "personal",
+            ["INBOX", "[Gmail]/Tutti i messaggi"],
+            (folder, ct) =>
+            {
+                var msgs = folder == "INBOX" ? inboxMessages : allMailMessages;
+                var uids = msgs.Select(m => m.Uid).ToList();
+                return ImapScanner.ScanFolderAsync(
+                    "personal",
+                    folder,
+                    uidValidity: 100,
+                    folderCount: uids.Count,
+                    (min, max, _) => FakeSearch(uids, min, max),
+                    (batch, _) => Task.FromResult<IReadOnlyList<ScannedMessage>>(msgs.Where(m => batch.Contains(m.Uid)).ToList()),
+                    store,
+                    new ScanOptions(Limit: 10),
+                    TextWriter.Null,
+                    ct);
+            },
+            TextWriter.Null);
+
+        // Both folders' state updates include every scanned message before dedupe.
+        store.ApplyUpdates(folderScan.PendingStateUpdates);
+        var inboxState = store.Get("personal", "INBOX")!;
+        Assert.Equal(10u, inboxState.FirstUid);
+        Assert.Equal(12u, inboxState.LastUid);
+        Assert.Equal(3, inboxState.ScannedCount);
+
+        var allState = store.Get("personal", "[Gmail]/Tutti i messaggi")!;
+        Assert.Equal(100u, allState.FirstUid);
+        Assert.Equal(103u, allState.LastUid);
+        Assert.Equal(4, allState.ScannedCount);
+
+        // Dedupe collapses gm:9001 and mid:<m2@ex>, keeps distinct (folder, uid) for bare messages and gm:9002.
+        var deduped = ImapScanner.DeduplicateMessages(folderScan.Messages);
+        Assert.Equal(5, deduped.Count);
+        Assert.Single(deduped, m => m.FromAddress == "news@example.com");
+        Assert.Single(deduped, m => m.FromAddress == "shop@example.com");
+        Assert.Equal(2, deduped.Count(m => m.FromAddress == "bare@example.com"));
+        Assert.Single(deduped, m => m.FromAddress == "onlyall@example.com");
+
+        // Different account with identical GmailMessageId and Message-Id MUST NOT merge.
+        var crossAccount = new List<ScannedMessage>
+        {
+            new("acctA", "INBOX", 1, "news@example.com", "Same", t0, null, null, GmailMessageId: 7777, MessageId: "<same@ex>"),
+            new("acctB", "INBOX", 1, "news@example.com", "Same", t0, null, null, GmailMessageId: 7777, MessageId: "<same@ex>"),
+            new("acctA", "INBOX", 2, "mid@example.com", "SameMid", t0, null, null, GmailMessageId: null, MessageId: "<mid@ex>"),
+            new("acctB", "INBOX", 2, "mid@example.com", "SameMid", t0, null, null, GmailMessageId: null, MessageId: "<mid@ex>")
+        };
+        var dedupedCross = ImapScanner.DeduplicateMessages(crossAccount);
+        Assert.Equal(4, dedupedCross.Count);
+    }
+
+    [Fact]
+    public async Task ListFolders_WithFakeClient_FormatsSpectreAndPlain_EscapesHostileNames_AndReportsErrors()
+    {
+        var accounts = new List<AccountConfig>
+        {
+            new() { Name = "acc[1]", Provider = "gmail", Username = "a@gmail.com" },
+            new() { Name = "broken", Provider = "gmail", Username = "b@gmail.com" },
+            new() { Name = "work", Provider = "custom", Username = "w@ex.com", Host = "imap.ex.com", Port = 993 }
+        };
+
+        var fakeGmailFolders = new List<FolderEntry>
+        {
+            new("INBOX", FolderAttributes.None, 42),
+            new("[Gmail]/Tutti i messaggi", FolderAttributes.All, 1500),
+            new("[red]evil[/] [bold]folder\u202E\n[", FolderAttributes.Junk, 7)
+        };
+        var fakeWorkFolders = new List<FolderEntry>
+        {
+            new("INBOX", FolderAttributes.None, 10),
+            new("Sent", FolderAttributes.Sent, 5),
+            new("Trash", FolderAttributes.Trash, 2),
+            new("Drafts", FolderAttributes.Drafts, 1),
+            new("Archive", FolderAttributes.Archive, 99),
+            new("Starred", FolderAttributes.Flagged, 3),
+            new("Priority", FolderAttributes.Important, 4)
+        };
+
+        var listResult = await ImapScanner.ListFoldersForAccountsAsync(
+            accounts,
+            (account, _) => account.Name switch
+            {
+                "acc[1]" => Task.FromResult<IReadOnlyList<FolderEntry>>(fakeGmailFolders),
+                "broken" => throw new IOException("Auth failed"),
+                "work" => Task.FromResult<IReadOnlyList<FolderEntry>>(fakeWorkFolders),
+                _ => throw new InvalidOperationException()
+            },
+            maxDegreeOfParallelism: 3);
+
+        Assert.True(listResult.HadError);
+        Assert.Single(listResult.Errors);
+        Assert.Equal("broken", listResult.Errors[0].Scope);
+        Assert.Equal(["acc[1]", "work"], listResult.Accounts.Select(a => a.Account));
+
+        // Rich Spectre output escapes hostile folder/account names without throwing.
+        var richWriter = new StringWriter();
+        var richConsole = AnsiConsole.Create(new AnsiConsoleSettings
+        {
+            Ansi = AnsiSupport.No,
+            ColorSystem = ColorSystemSupport.NoColors,
+            Interactive = InteractionSupport.No,
+            Out = new AnsiConsoleOutput(richWriter)
+        });
+        richConsole.Profile.Width = 120;
+        richConsole.Profile.Capabilities.Unicode = false;
+
+        var richUi = new ConsoleUi(richConsole, richConsole, plain: false);
+        richUi.WriteAccountFolders(listResult.Accounts);
+        var richOutput = richWriter.ToString();
+
+        Assert.Contains("acc[1]", richOutput);
+        Assert.Contains("[Gmail]/Tutti i messaggi", richOutput);
+        Assert.Contains("[red]evil[/] [bold]folder [", richOutput);
+        Assert.Contains("1500", richOutput);
+        Assert.Contains("All", richOutput);
+        Assert.Contains("Junk", richOutput);
+        Assert.Contains("Sent", richOutput);
+        Assert.Contains("Trash", richOutput);
+        Assert.Contains("Drafts", richOutput);
+        Assert.Contains("Archive", richOutput);
+        Assert.Contains("Flagged", richOutput);
+        Assert.Contains("Important", richOutput);
+        Assert.Contains("none", richOutput);
+
+        // Plain mode output.
+        var plainWriter = new StringWriter();
+        var plainUi = new ConsoleUi(richConsole, richConsole, plain: true, plainOut: plainWriter);
+        plainUi.WriteAccountFolders(listResult.Accounts);
+        var plainOutput = plainWriter.ToString();
+        Assert.Contains("Account: acc[1]", plainOutput);
+        Assert.Contains("[Gmail]/Tutti i messaggi | All | 1500", plainOutput);
+        Assert.Contains("INBOX | none | 42", plainOutput);
+    }
+
+    [Fact]
+    public void GmailHint_AndFetchRequest_OnlyEnableGmailExtensionsOnGmailHosts()
+    {
+        Assert.True(ImapScanner.IsGmailHost("imap.gmail.com"));
+        Assert.True(ImapScanner.IsGmailHost("IMAP.GMAIL.COM"));
+        Assert.False(ImapScanner.IsGmailHost("imap.example.com"));
+        Assert.False(ImapScanner.IsGmailHost("evilgmail.com"));
+
+        Assert.True(ImapScanner.HasRedundantGmailInboxAndAll(new AccountConfig
+        {
+            Name = "p", Provider = "gmail", Username = "u@gmail.com", Folders = ["INBOX", "all"]
+        }));
+        Assert.True(ImapScanner.HasRedundantGmailInboxAndAll(new AccountConfig
+        {
+            Name = "p", Provider = "gmail", Username = "u@gmail.com", Folders = ["inbox", "ALL"]
+        }));
+        Assert.False(ImapScanner.HasRedundantGmailInboxAndAll(new AccountConfig
+        {
+            Name = "p", Provider = "gmail", Username = "u@gmail.com", Folders = ["all", "spam"]
+        }));
+        Assert.False(ImapScanner.HasRedundantGmailInboxAndAll(new AccountConfig
+        {
+            Name = "w", Provider = "custom", Username = "w@ex.com", Host = "imap.ex.com", Port = 993, Folders = ["INBOX", "all"]
+        }));
+
+        var gmailReq = ImapScanner.BuildFetchRequest(includeGmailExtensions: true);
+        Assert.True(gmailReq.Items.HasFlag(MessageSummaryItems.GMailMessageId));
+        Assert.True(gmailReq.Items.HasFlag(MessageSummaryItems.GMailThreadId));
+        Assert.NotNull(gmailReq.Headers);
+        Assert.Contains("In-Reply-To", gmailReq.Headers, StringComparer.OrdinalIgnoreCase);
+        Assert.Contains("References", gmailReq.Headers, StringComparer.OrdinalIgnoreCase);
+        Assert.Contains("List-Unsubscribe", gmailReq.Headers, StringComparer.OrdinalIgnoreCase);
+        Assert.Contains("List-Id", gmailReq.Headers, StringComparer.OrdinalIgnoreCase);
+
+        var genericReq = ImapScanner.BuildFetchRequest(includeGmailExtensions: false);
+        Assert.False(genericReq.Items.HasFlag(MessageSummaryItems.GMailMessageId));
+        Assert.False(genericReq.Items.HasFlag(MessageSummaryItems.GMailThreadId));
+        Assert.NotNull(genericReq.Headers);
+        Assert.Contains("In-Reply-To", genericReq.Headers, StringComparer.OrdinalIgnoreCase);
+        Assert.Contains("References", genericReq.Headers, StringComparer.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void ConversationExclusion_FiltersRepliesOwnSentAndGmailThreads_KeepsRecurringNewsletters_AndHonorsFlag()
+    {
+        var t0 = new DateTimeOffset(2026, 11, 27, 12, 0, 0, TimeSpan.Zero);
+        var owners = new[] { "owner@gmail.com", "alias@custom.org" };
+
+        var messages = new List<ScannedMessage>
+        {
+            // (a) In-Reply-To -> skipped
+            new("p", "All", 1, "alice@example.com", "Re: Coffee", t0, null, null, GmailThreadId: 100, InReplyTo: "<orig@ex>"),
+            // (c) Same Gmail thread (100) as reply above, even with no In-Reply-To -> skipped
+            new("p", "All", 2, "alice@example.com", "Coffee", t0.AddMinutes(-5), null, null, GmailThreadId: 100),
+            // (a) References only -> skipped
+            new("p", "All", 3, "bob@example.com", "Project update", t0, null, null, References: "<r1@ex> <r2@ex>"),
+            // (b) Own-sent matching username (case-insensitive) -> skipped
+            new("p", "All", 4, "OWNER@GMAIL.COM", "Hello", t0, null, null, GmailThreadId: 200),
+            // (c) Same Gmail thread (200) as own-sent above -> skipped
+            new("p", "All", 5, "carol@example.com", "Hello", t0.AddMinutes(-2), null, null, GmailThreadId: 200),
+            // (b) Own-sent matching alias -> skipped
+            new("p", "All", 6, "Me <Alias@Custom.Org>", "Note", t0, null, null),
+            // Recurring same-subject newsletter in same Gmail thread (300), NO replies or own-sent -> NOT skipped!
+            new("p", "All", 7, "digest@news.example", "Daily Digest", t0, "<mailto:unsub@news.example>", "<news.example>", GmailThreadId: 300),
+            new("p", "All", 8, "digest@news.example", "Daily Digest", t0.AddDays(1), "<mailto:unsub@news.example>", "<news.example>", GmailThreadId: 300),
+            new("p", "All", 9, "digest@news.example", "Daily Digest", t0.AddDays(2), "<mailto:unsub@news.example>", "<news.example>", GmailThreadId: 300),
+            // Standalone marketing mail -> NOT skipped
+            new("p", "All", 10, "promo@store.example", "Sale", t0, null, null)
+        };
+
+        var (kept, skipped) = ImapScanner.FilterConversations(messages, owners, includeConversations: false);
+        Assert.Equal(6, skipped);
+        Assert.Equal(4, kept.Count);
+        Assert.Equal([7u, 8u, 9u, 10u], kept.Select(m => m.Uid));
+
+        // --include-conversations keeps every message.
+        var (allKept, noneSkipped) = ImapScanner.FilterConversations(messages, owners, includeConversations: true);
+        Assert.Equal(0, noneSkipped);
+        Assert.Equal(messages.Count, allKept.Count);
+
+        // Summary and markdown report show "N conversation message(s) skipped".
+        var groups = Reporter.GroupBySender(kept);
+        var md = Reporter.RenderMarkdown(groups, t0, kept.Count, skippedConversations: skipped);
+        Assert.Contains("6 conversation message(s) skipped", md);
+
+        var plainOut = new StringWriter();
+        var dummyConsole = AnsiConsole.Create(new AnsiConsoleSettings
+        {
+            Ansi = AnsiSupport.No,
+            ColorSystem = ColorSystemSupport.NoColors,
+            Interactive = InteractionSupport.No,
+            Out = new AnsiConsoleOutput(plainOut)
+        });
+        var plainUi = new ConsoleUi(dummyConsole, dummyConsole, plain: true, plainOut: plainOut);
+        plainUi.WriteSummary(groups, kept.Count, backfill: false, [], skippedConversations: skipped);
+        Assert.Contains("6 conversation message(s) skipped", plainOut.ToString());
+
+        var richOut = new StringWriter();
+        var richConsole = AnsiConsole.Create(new AnsiConsoleSettings
+        {
+            Ansi = AnsiSupport.No,
+            ColorSystem = ColorSystemSupport.NoColors,
+            Interactive = InteractionSupport.No,
+            Out = new AnsiConsoleOutput(richOut)
+        });
+        richConsole.Profile.Width = 120;
+        var richUi = new ConsoleUi(richConsole, richConsole, plain: false);
+        richUi.WriteSummary(groups, kept.Count, backfill: false, [], skippedConversations: skipped);
+        Assert.Contains("6 conversation message(s) skipped", richOut.ToString());
+    }
+
+    [Fact]
+    public void ConversationExclusion_HostileHeaderValues_DoNotBreakParsing()
+    {
+        var t0 = new DateTimeOffset(2026, 11, 27, 12, 0, 0, TimeSpan.Zero);
+        var owners = new[] { "owner@example.com" };
+
+        var messages = new List<ScannedMessage>
+        {
+            // Control/whitespace-only In-Reply-To and References should NOT trigger conversation skip.
+            new("p", "INBOX", 1, "\"Broken <<<<\" \0\u202E", "Subj", t0, null, null, InReplyTo: " \r\n\t\0 ", References: "\u0007\u001B "),
+            // Hostile non-empty In-Reply-To should skip safely without throwing.
+            new("p", "INBOX", 2, "sender@example.com", "Subj", t0, null, null, InReplyTo: "<bad\0>[red]evil[/]\u202E<<<"),
+            // Hostile non-empty References should skip safely without throwing.
+            new("p", "INBOX", 3, "sender@example.com", "Subj", t0, null, null, References: ">>><<<\0\nnot-valid-msgid"),
+            // Malformed From with owner inside angle brackets still matches safely.
+            new("p", "INBOX", 4, "\"Evil <fake>\" <owner@example.com>\0", "Subj", t0, null, null)
+        };
+
+        var (kept, skipped) = ImapScanner.FilterConversations(messages, owners, includeConversations: false);
+        Assert.Equal(3, skipped);
+        Assert.Single(kept);
+        Assert.Equal(1u, kept[0].Uid);
+    }
+
+    [Fact]
+    public void ProgressLayout_ComputesFixedWidths_PadsLabels_ShrinksBarThenTruncatesLabels()
+    {
+        var labels = new[]
+        {
+            "personal/INBOX",
+            "work/[Gmail]/Tutti i messaggi",
+            "a/b"
+        };
+        var widest = labels.Max(l => l.Length); // 29
+
+        // Wide terminal: full label width + default bar width, every padded label has identical width.
+        var wide = ConsoleUi.ComputeProgressLayout(labels, terminalWidth: 140);
+        Assert.Equal(widest, wide.LabelWidth);
+        Assert.Equal(ConsoleUi.DefaultProgressBarWidth, wide.BarWidth);
+        Assert.Equal(ConsoleUi.ProgressCounterWidth, wide.CounterWidth);
+        Assert.Equal(ConsoleUi.ProgressElapsedWidth, wide.ElapsedWidth);
+        Assert.Equal(ConsoleUi.ProgressStatusWidth, wide.StatusWidth);
+
+        var padded = labels.Select(l => ConsoleUi.FormatProgressLabel(l, wide.LabelWidth)).ToList();
+        Assert.All(padded, p => Assert.Equal(wide.LabelWidth, p.Length));
+        Assert.Equal("personal/INBOX".PadRight(widest), padded[0]);
+        Assert.Equal("work/[Gmail]/Tutti i messaggi", padded[1]);
+
+        // Moderately narrow terminal: shrinks bar width FIRST while preserving full LabelWidth.
+        // Fixed overhead = 4 + 13 + 8 + 15 + 6 = 46; widest(29) + defaultBar(24) + 46 = 99.
+        // At terminalWidth = 89 (overflow 10), bar shrinks from 24 to 14, label stays 29.
+        var medium = ConsoleUi.ComputeProgressLayout(labels, terminalWidth: 89);
+        Assert.Equal(widest, medium.LabelWidth);
+        Assert.Equal(ConsoleUi.DefaultProgressBarWidth - 10, medium.BarWidth);
+
+        // Narrow terminal: bar shrinks to MinProgressBarWidth (8) first, then label shrinks and truncates with ellipsis.
+        // widest(29) + minBar(8) + 46 = 83; at terminalWidth = 73, bar=8 and label=19.
+        var narrow = ConsoleUi.ComputeProgressLayout(labels, terminalWidth: 73);
+        Assert.Equal(ConsoleUi.MinProgressBarWidth, narrow.BarWidth);
+        Assert.Equal(19, narrow.LabelWidth);
+
+        var truncatedLong = ConsoleUi.FormatProgressLabel("work/[Gmail]/Tutti i messaggi", narrow.LabelWidth);
+        Assert.Equal(19, truncatedLong.Length);
+        Assert.EndsWith("...", truncatedLong);
+
+        var paddedShort = ConsoleUi.FormatProgressLabel("a/b", narrow.LabelWidth);
+        Assert.Equal(19, paddedShort.Length);
+        Assert.StartsWith("a/b", paddedShort);
+
+        // Fixed-width counter and elapsed cells are right-aligned.
+        var counter = ConsoleUi.FormatCounterCell(2000, 2000, hasCount: true, failed: false);
+        Assert.Equal(ConsoleUi.ProgressCounterWidth, counter.Length);
+        Assert.EndsWith("2000/2000", counter);
+
+        var counterFailed = ConsoleUi.FormatCounterCell(10, 100, hasCount: true, failed: true);
+        Assert.Equal(ConsoleUi.ProgressCounterWidth, counterFailed.Length);
+        Assert.EndsWith("-", counterFailed);
+
+        var elapsedNone = ConsoleUi.FormatElapsedCell(null);
+        Assert.Equal(ConsoleUi.ProgressElapsedWidth, elapsedNone.Length);
+        Assert.EndsWith("-", elapsedNone);
+
+        var elapsedVal = ConsoleUi.FormatElapsedCell(new TimeSpan(0, 2, 5));
+        Assert.Equal("00:02:05", elapsedVal);
+        Assert.Equal(ConsoleUi.ProgressElapsedWidth, elapsedVal.Length);
+    }
+
+    [Fact]
+    public void ProgressStatus_FormatsFixedWidthTextAndColorForEveryState()
+    {
+        var waiting = ConsoleUi.FormatStatusCell(ProgressStatusKind.Waiting);
+        Assert.Equal(ConsoleUi.ProgressStatusWidth, waiting.Length);
+        Assert.StartsWith("waiting", waiting);
+        Assert.Equal(Color.Grey, ConsoleUi.GetStatusColor(ProgressStatusKind.Waiting));
+
+        var working = ConsoleUi.FormatStatusCell(ProgressStatusKind.Working, ConsoleUi.NormalizeWorkingStatus("connecting to imap.gmail.com:993"));
+        Assert.Equal(ConsoleUi.ProgressStatusWidth, working.Length);
+        Assert.StartsWith("connecting", working);
+        Assert.Equal(Color.Grey, ConsoleUi.GetStatusColor(ProgressStatusKind.Working));
+        Assert.Equal("authenticating", ConsoleUi.NormalizeWorkingStatus("password from credential manager"));
+        Assert.Equal("resetting", ConsoleUi.NormalizeWorkingStatus("UIDVALIDITY changed (now 99); reset"));
+
+        var (doneKind, doneText) = ConsoleUi.NormalizeFinishedStatus(null, fetchedMessages: true);
+        Assert.Equal(ProgressStatusKind.Done, doneKind);
+        Assert.Equal(Color.Green, ConsoleUi.GetStatusColor(doneKind));
+        var doneCell = ConsoleUi.FormatStatusCell(doneKind, doneText);
+        Assert.Equal(ConsoleUi.ProgressStatusWidth, doneCell.Length);
+        Assert.StartsWith("done", doneCell);
+
+        var (coveredFetchedKind, coveredFetchedText) = ConsoleUi.NormalizeFinishedStatus("fully covered", fetchedMessages: true);
+        Assert.Equal(ProgressStatusKind.Done, coveredFetchedKind);
+        Assert.Equal("fully covered", coveredFetchedText);
+
+        var (noNewKind, noNewText) = ConsoleUi.NormalizeFinishedStatus("no new messages", fetchedMessages: false);
+        Assert.Equal(ProgressStatusKind.Skipped, noNewKind);
+        Assert.Equal(Color.Yellow, ConsoleUi.GetStatusColor(noNewKind));
+        var noNewCell = ConsoleUi.FormatStatusCell(noNewKind, noNewText);
+        Assert.Equal(ConsoleUi.ProgressStatusWidth, noNewCell.Length);
+        Assert.Equal("no new messages", noNewCell);
+
+        var (emptyCoveredKind, emptyCoveredText) = ConsoleUi.NormalizeFinishedStatus("empty, fully covered", fetchedMessages: false);
+        Assert.Equal(ProgressStatusKind.Skipped, emptyCoveredKind);
+        Assert.Equal(ConsoleUi.ProgressStatusWidth, ConsoleUi.FormatStatusCell(emptyCoveredKind, emptyCoveredText).Length);
+
+        var failed = ConsoleUi.FormatStatusCell(ProgressStatusKind.Failed);
+        Assert.Equal(ConsoleUi.ProgressStatusWidth, failed.Length);
+        Assert.StartsWith("failed", failed);
+        Assert.Equal(Color.Red, ConsoleUi.GetStatusColor(ProgressStatusKind.Failed));
+    }
+
+    [Fact]
+    public void CliOptions_ParsesListFoldersAccountAndIncludeConversations()
+    {
+        var list = CliOptions.Parse(["--list-folders", "--config", "my.json", "--account", "personal", "--parallel", "2", "--plain"]);
+        Assert.Null(list.Error);
+        Assert.True(list.ListFolders);
+        Assert.Equal("my.json", list.ConfigPath);
+        Assert.Equal("personal", list.AccountFilter);
+        Assert.Equal(2, list.Parallel);
+        Assert.True(list.Plain);
+
+        var inc = CliOptions.Parse(["--include-conversations"]);
+        Assert.Null(inc.Error);
+        Assert.True(inc.IncludeConversations);
+
+        Assert.NotNull(CliOptions.Parse(["--account"]).Error);
+        Assert.NotNull(CliOptions.Parse(["--account", "--plain"]).Error);
     }
 }

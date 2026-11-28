@@ -5,16 +5,459 @@ using MailKit.Security;
 
 namespace OttoZampe;
 
+public interface IImapFolderClient
+{
+    bool SupportsSpecialUse { get; }
+    string InboxFullName { get; }
+    string? TryGetSpecialFolderFullName(SpecialFolder specialFolder);
+    Task<IReadOnlyList<FolderEntry>> ListFoldersAsync(CancellationToken cancellationToken = default);
+}
+
+public sealed class MailKitFolderClient(ImapClient client, bool includeMessageCounts = true) : IImapFolderClient
+{
+    private IReadOnlyList<FolderEntry>? _cachedFolders;
+
+    public bool SupportsSpecialUse =>
+        client.Capabilities.Contains(ImapCapability.SpecialUse)
+        || client.Capabilities.Contains(ImapCapability.XList);
+
+    public string InboxFullName => client.Inbox?.FullName ?? "INBOX";
+
+    public string? TryGetSpecialFolderFullName(SpecialFolder specialFolder)
+    {
+        if (!SupportsSpecialUse)
+            return null;
+
+        try
+        {
+            var folder = client.GetFolder(specialFolder);
+            if (folder is null
+                || folder.Attributes.HasFlag(FolderAttributes.NonExistent)
+                || folder.Attributes.HasFlag(FolderAttributes.NoSelect))
+                return null;
+
+            return folder.FullName;
+        }
+        catch (NotSupportedException)
+        {
+            return null;
+        }
+    }
+
+    public async Task<IReadOnlyList<FolderEntry>> ListFoldersAsync(CancellationToken cancellationToken = default)
+    {
+        if (_cachedFolders is not null)
+            return _cachedFolders;
+
+        var statusItems = includeMessageCounts ? StatusItems.Count : StatusItems.None;
+        var result = new List<FolderEntry>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var ns in client.PersonalNamespaces)
+        {
+            var folders = await client.GetFoldersAsync(ns, statusItems, subscribedOnly: false, cancellationToken);
+            foreach (var folder in folders)
+            {
+                if (folder.Attributes.HasFlag(FolderAttributes.NonExistent)
+                    || folder.Attributes.HasFlag(FolderAttributes.NoSelect))
+                    continue;
+                if (!seen.Add(folder.FullName))
+                    continue;
+                result.Add(new FolderEntry(folder.FullName, folder.Attributes, folder.Count));
+            }
+        }
+
+        if (client.Inbox is not null && !seen.Contains(client.Inbox.FullName))
+        {
+            if (includeMessageCounts)
+                await client.Inbox.StatusAsync(StatusItems.Count, cancellationToken);
+            result.Insert(0, new FolderEntry(client.Inbox.FullName, client.Inbox.Attributes, client.Inbox.Count));
+        }
+
+        _cachedFolders = result;
+        return result;
+    }
+}
+
 public static class ImapScanner
 {
     public const int BatchSize = 200;
 
-    private static readonly FetchRequest HeaderFetchRequest = new(
-        MessageSummaryItems.UniqueId | MessageSummaryItems.Envelope,
-        new[] { "List-Unsubscribe", "List-Id" });
+    private static readonly string[] HeaderNames =
+    [
+        "List-Unsubscribe",
+        "List-Id",
+        "In-Reply-To",
+        "References"
+    ];
+
+    private static readonly (FolderAttributes Attribute, string Label)[] SpecialUseRoles =
+    [
+        (FolderAttributes.All, "All"),
+        (FolderAttributes.Sent, "Sent"),
+        (FolderAttributes.Trash, "Trash"),
+        (FolderAttributes.Junk, "Junk"),
+        (FolderAttributes.Drafts, "Drafts"),
+        (FolderAttributes.Archive, "Archive"),
+        (FolderAttributes.Flagged, "Flagged"),
+        (FolderAttributes.Important, "Important")
+    ];
+
+    public static FetchRequest BuildFetchRequest(bool includeGmailExtensions)
+    {
+        var items = MessageSummaryItems.UniqueId | MessageSummaryItems.Envelope;
+        if (includeGmailExtensions)
+            items |= MessageSummaryItems.GMailMessageId | MessageSummaryItems.GMailThreadId;
+        return new FetchRequest(items, HeaderNames);
+    }
+
+    public static bool IsGmailHost(string? host)
+    {
+        if (string.IsNullOrWhiteSpace(host))
+            return false;
+
+        var trimmed = host.Trim();
+        return string.Equals(trimmed, "imap.gmail.com", StringComparison.OrdinalIgnoreCase)
+            || trimmed.EndsWith(".gmail.com", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static bool IsGmailAccount(AccountConfig account)
+    {
+        if (string.Equals(account.Provider.Trim(), "gmail", StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        try
+        {
+            return IsGmailHost(ConfigLoader.ResolveEndpoint(account).Host);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static bool HasRedundantGmailInboxAndAll(AccountConfig account)
+    {
+        if (!IsGmailAccount(account))
+            return false;
+
+        var folders = account.Folders ?? ["INBOX"];
+        var hasInbox = folders.Any(f => string.Equals(f.Trim(), "inbox", StringComparison.OrdinalIgnoreCase));
+        var hasAll = folders.Any(f => string.Equals(f.Trim(), "all", StringComparison.OrdinalIgnoreCase));
+        return hasInbox && hasAll;
+    }
+
+    public static bool TryMapSpecialUseKeyword(
+        string folderName,
+        out SpecialFolder specialFolder,
+        out FolderAttributes attribute)
+    {
+        switch (folderName.Trim().ToLowerInvariant())
+        {
+            case "all":
+                specialFolder = SpecialFolder.All;
+                attribute = FolderAttributes.All;
+                return true;
+            case "spam":
+                specialFolder = SpecialFolder.Junk;
+                attribute = FolderAttributes.Junk;
+                return true;
+            case "trash":
+                specialFolder = SpecialFolder.Trash;
+                attribute = FolderAttributes.Trash;
+                return true;
+            case "sent":
+                specialFolder = SpecialFolder.Sent;
+                attribute = FolderAttributes.Sent;
+                return true;
+            case "drafts":
+                specialFolder = SpecialFolder.Drafts;
+                attribute = FolderAttributes.Drafts;
+                return true;
+            case "archive":
+                specialFolder = SpecialFolder.Archive;
+                attribute = FolderAttributes.Archive;
+                return true;
+            case "important":
+                specialFolder = SpecialFolder.Important;
+                attribute = FolderAttributes.Important;
+                return true;
+            case "flagged":
+                specialFolder = SpecialFolder.Flagged;
+                attribute = FolderAttributes.Flagged;
+                return true;
+            default:
+                specialFolder = default;
+                attribute = FolderAttributes.None;
+                return false;
+        }
+    }
+
+    public static string FormatSpecialUseRole(FolderAttributes attributes)
+    {
+        List<string>? roles = null;
+        foreach (var (attr, label) in SpecialUseRoles)
+        {
+            if (attributes.HasFlag(attr))
+            {
+                roles ??= [];
+                roles.Add(label);
+            }
+        }
+
+        return roles is { Count: > 0 } ? string.Join(", ", roles) : "none";
+    }
+
+    public static async Task<string> ResolveFolderNameAsync(
+        string configuredFolder,
+        IImapFolderClient folderClient,
+        CancellationToken cancellationToken = default)
+    {
+        var trimmed = configuredFolder.Trim();
+        if (string.Equals(trimmed, "inbox", StringComparison.OrdinalIgnoreCase))
+            return string.IsNullOrWhiteSpace(folderClient.InboxFullName) ? "INBOX" : folderClient.InboxFullName;
+
+        if (!TryMapSpecialUseKeyword(trimmed, out var specialFolder, out var attribute))
+            return trimmed;
+
+        if (folderClient.SupportsSpecialUse)
+        {
+            var direct = folderClient.TryGetSpecialFolderFullName(specialFolder);
+            if (!string.IsNullOrWhiteSpace(direct))
+                return direct;
+        }
+
+        var folders = await folderClient.ListFoldersAsync(cancellationToken);
+        var match = folders.FirstOrDefault(f =>
+            f.Attributes.HasFlag(attribute)
+            && !f.Attributes.HasFlag(FolderAttributes.NonExistent)
+            && !f.Attributes.HasFlag(FolderAttributes.NoSelect));
+
+        if (match is not null)
+            return match.FullName;
+
+        throw new InvalidOperationException(
+            $"Could not resolve folder keyword '{trimmed}' (special-use {specialFolder}) on this server.");
+    }
+
+    public static string ComputeDedupeKey(ScannedMessage message)
+    {
+        if (message.GmailMessageId is ulong gmId && gmId != 0)
+            return $"gm:{gmId}";
+
+        var normalizedMid = NormalizeHeaderToken(message.MessageId);
+        if (normalizedMid.Length > 0)
+            return $"mid:{normalizedMid.ToLowerInvariant()}";
+
+        return $"uid:{StateStore.NormalizeFolder(message.Folder)}:{message.Uid}";
+    }
+
+    public static List<ScannedMessage> DeduplicateMessages(IEnumerable<ScannedMessage> messages)
+    {
+        var seen = new HashSet<(string Account, string Key)>();
+        var result = new List<ScannedMessage>();
+
+        foreach (var message in messages)
+        {
+            var accountKey = message.Account.Trim().ToLowerInvariant();
+            var dedupeKey = ComputeDedupeKey(message);
+            if (seen.Add((accountKey, dedupeKey)))
+                result.Add(message);
+        }
+
+        return result;
+    }
+
+    public static bool HasHeaderValue(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+            return false;
+
+        foreach (var ch in value)
+        {
+            if (!char.IsWhiteSpace(ch) && !char.IsControl(ch))
+                return true;
+        }
+
+        return false;
+    }
+
+    public static string ExtractEmailAddress(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return "";
+
+        var cleaned = NormalizeHeaderToken(raw);
+        if (cleaned.Length == 0)
+            return "";
+
+        var lt = cleaned.LastIndexOf('<');
+        if (lt >= 0)
+        {
+            var gt = cleaned.IndexOf('>', lt + 1);
+            if (gt > lt + 1)
+            {
+                var inside = cleaned.Substring(lt + 1, gt - lt - 1).Trim();
+                if (inside.Contains('@'))
+                    return inside;
+            }
+        }
+
+        return cleaned.Trim('<', '>', '"', '\'', ' ');
+    }
+
+    public static (List<ScannedMessage> Kept, int SkippedCount) FilterConversations(
+        IReadOnlyList<ScannedMessage> messages,
+        IReadOnlyCollection<string> ownerAddresses,
+        bool includeConversations)
+    {
+        if (includeConversations || messages.Count == 0)
+            return (messages.ToList(), 0);
+
+        var owners = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var addr in ownerAddresses)
+        {
+            var extracted = ExtractEmailAddress(addr);
+            if (extracted.Length > 0)
+                owners.Add(extracted);
+        }
+
+        var directFlags = new bool[messages.Count];
+        var conversationThreads = new HashSet<ulong>();
+
+        for (int i = 0; i < messages.Count; i++)
+        {
+            var m = messages[i];
+            var isDirect = HasHeaderValue(m.InReplyTo)
+                || HasHeaderValue(m.References)
+                || IsOwnSent(m, owners);
+
+            directFlags[i] = isDirect;
+            if (isDirect && m.GmailThreadId is ulong threadId && threadId != 0)
+                conversationThreads.Add(threadId);
+        }
+
+        var kept = new List<ScannedMessage>(messages.Count);
+        var skipped = 0;
+
+        for (int i = 0; i < messages.Count; i++)
+        {
+            var m = messages[i];
+            var inConversationThread = m.GmailThreadId is ulong tid && tid != 0 && conversationThreads.Contains(tid);
+            if (directFlags[i] || inConversationThread)
+                skipped++;
+            else
+                kept.Add(m);
+        }
+
+        return (kept, skipped);
+    }
+
+    private static bool IsOwnSent(ScannedMessage message, HashSet<string> ownerAddresses)
+    {
+        if (ownerAddresses.Count == 0)
+            return false;
+
+        var from = ExtractEmailAddress(message.FromAddress);
+        return from.Length > 0 && ownerAddresses.Contains(from);
+    }
+
+    private static string NormalizeHeaderToken(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+            return "";
+
+        var chars = new char[value.Length];
+        int len = 0;
+        foreach (var ch in value)
+        {
+            if (!char.IsControl(ch))
+                chars[len++] = ch;
+        }
+
+        return new string(chars, 0, len).Trim();
+    }
 
     public static SecureSocketOptions ResolveSocketOptions(bool useSsl) =>
         useSsl ? SecureSocketOptions.SslOnConnect : SecureSocketOptions.StartTls;
+
+    public static async Task<IReadOnlyList<FolderEntry>> ListAccountFoldersAsync(
+        AccountConfig account,
+        string password,
+        CancellationToken cancellationToken = default)
+    {
+        var endpoint = ConfigLoader.ResolveEndpoint(account);
+        using var client = new ImapClient();
+        var socketOptions = ResolveSocketOptions(endpoint.UseSsl);
+
+        await client.ConnectAsync(endpoint.Host, endpoint.Port, socketOptions, cancellationToken);
+        await client.AuthenticateAsync(account.Username, password, cancellationToken);
+
+        try
+        {
+            var folderClient = new MailKitFolderClient(client, includeMessageCounts: true);
+            return await folderClient.ListFoldersAsync(cancellationToken);
+        }
+        finally
+        {
+            if (client.IsConnected)
+            {
+                try
+                {
+                    await client.DisconnectAsync(true, cancellationToken);
+                }
+                catch
+                {
+                }
+            }
+        }
+    }
+
+    public static async Task<MultiAccountFoldersResult> ListFoldersForAccountsAsync(
+        IReadOnlyList<AccountConfig> accounts,
+        Func<AccountConfig, CancellationToken, Task<IReadOnlyList<FolderEntry>>> listSingleAccountAsync,
+        int maxDegreeOfParallelism,
+        CancellationToken cancellationToken = default)
+    {
+        if (maxDegreeOfParallelism < 1)
+            throw new ArgumentOutOfRangeException(nameof(maxDegreeOfParallelism), "Parallelism must be at least 1.");
+
+        var slots = new (AccountFoldersResult? Result, ScanError? Error)[accounts.Count];
+        var parallelOptions = new ParallelOptions
+        {
+            MaxDegreeOfParallelism = maxDegreeOfParallelism,
+            CancellationToken = cancellationToken
+        };
+
+        await Parallel.ForEachAsync(Enumerable.Range(0, accounts.Count), parallelOptions, async (index, ct) =>
+        {
+            ct.ThrowIfCancellationRequested();
+            var account = accounts[index];
+            try
+            {
+                var folders = await listSingleAccountAsync(account, ct);
+                slots[index] = (new AccountFoldersResult(account.Name, folders), null);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
+                slots[index] = (null, new ScanError(account.Name, ex.Message, ex));
+            }
+        });
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var results = new List<AccountFoldersResult>();
+        var errors = new List<ScanError>();
+        foreach (var (result, error) in slots)
+        {
+            if (result is not null)
+                results.Add(result);
+            if (error is not null)
+                errors.Add(error);
+        }
+
+        return new MultiAccountFoldersResult(results, errors, errors.Count > 0);
+    }
 
     public static async Task<AccountScanResult> ScanAccountAsync(
         AccountConfig account,
@@ -38,22 +481,28 @@ public static class ImapScanner
         await client.ConnectAsync(endpoint.Host, endpoint.Port, socketOptions, cancellationToken);
         await client.AuthenticateAsync(account.Username, password, cancellationToken);
 
-        var result = await ScanFoldersAsync(
+        var folderClient = new MailKitFolderClient(client, includeMessageCounts: false);
+        var useGmailExtensions = IsGmailHost(endpoint.Host) && client.Capabilities.Contains(ImapCapability.GMailExt1);
+        var fetchRequest = BuildFetchRequest(useGmailExtensions);
+
+        var rawResult = await ScanFoldersAsync(
             account.Name,
             account.Folders ?? ["INBOX"],
-            async (folderName, ct) =>
+            async (configuredFolder, ct) =>
             {
-                reporter?.ReportStatus(account.Name, folderName, "opening");
-                var folder = string.Equals(folderName, "INBOX", StringComparison.OrdinalIgnoreCase)
+                reporter?.ReportStatus(account.Name, configuredFolder, "opening");
+                var resolvedName = await ResolveFolderNameAsync(configuredFolder, folderClient, ct);
+                var folder = string.Equals(resolvedName, "INBOX", StringComparison.OrdinalIgnoreCase)
                     ? client.Inbox
-                    : await client.GetFolderAsync(folderName, ct);
+                    : await client.GetFolderAsync(resolvedName, ct);
 
                 // Strictly read-only: OttoZampe never mutates mailbox state.
                 await folder.OpenAsync(FolderAccess.ReadOnly, ct);
+                var realFolderName = StateStore.NormalizeFolder(folder.FullName);
 
                 return await ScanFolderAsync(
                     account.Name,
-                    folderName,
+                    realFolderName,
                     folder.UidValidity,
                     folder.Count,
                     async (minUid, maxUid, sct) =>
@@ -65,7 +514,7 @@ public static class ImapScanner
                     async (batchUids, fct) =>
                     {
                         var uids = batchUids.Select(id => new UniqueId(id)).ToList();
-                        var summaries = await folder.FetchAsync(uids, HeaderFetchRequest, fct);
+                        var summaries = await folder.FetchAsync(uids, fetchRequest, fct);
                         return summaries.Select(summary =>
                         {
                             var mailbox = summary.Envelope?.From?.Mailboxes.FirstOrDefault();
@@ -74,23 +523,34 @@ public static class ImapScanner
                             var date = summary.Envelope?.Date;
                             var listUnsubscribe = summary.Headers?["List-Unsubscribe"];
                             var listId = summary.Headers?["List-Id"];
+                            var inReplyTo = summary.Headers?["In-Reply-To"];
+                            if (string.IsNullOrWhiteSpace(inReplyTo))
+                                inReplyTo = summary.Envelope?.InReplyTo;
+                            var references = summary.Headers?["References"];
+                            var messageId = summary.Envelope?.MessageId;
 
                             return new ScannedMessage(
                                 account.Name,
-                                folderName,
+                                realFolderName,
                                 summary.UniqueId.Id,
                                 fromAddress,
                                 subject,
                                 date,
                                 string.IsNullOrWhiteSpace(listUnsubscribe) ? null : listUnsubscribe.Trim(),
-                                string.IsNullOrWhiteSpace(listId) ? null : listId.Trim());
+                                string.IsNullOrWhiteSpace(listId) ? null : listId.Trim(),
+                                GmailMessageId: useGmailExtensions ? summary.GMailMessageId : null,
+                                GmailThreadId: useGmailExtensions ? summary.GMailThreadId : null,
+                                MessageId: string.IsNullOrWhiteSpace(messageId) ? null : messageId.Trim(),
+                                InReplyTo: string.IsNullOrWhiteSpace(inReplyTo) ? null : inReplyTo.Trim(),
+                                References: string.IsNullOrWhiteSpace(references) ? null : references.Trim());
                         }).ToList();
                     },
                     state,
                     options,
                     outLog,
                     ct,
-                    reporter);
+                    reporter,
+                    reporterFolderName: configuredFolder);
             },
             errLog,
             cancellationToken,
@@ -108,7 +568,127 @@ public static class ImapScanner
             }
         }
 
-        return result;
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var deduped = DeduplicateMessages(rawResult.Messages);
+        var ownerAddresses = GetOwnerAddresses(account);
+        var (kept, skippedConversations) = FilterConversations(deduped, ownerAddresses, options.IncludeConversations);
+
+        return rawResult with
+        {
+            Messages = kept,
+            SkippedConversations = skippedConversations
+        };
+    }
+
+    public static IReadOnlyList<string> GetOwnerAddresses(AccountConfig account)
+    {
+        var list = new List<string>();
+        if (!string.IsNullOrWhiteSpace(account.Username))
+            list.Add(account.Username.Trim());
+        if (account.Aliases is { Length: > 0 })
+        {
+            foreach (var alias in account.Aliases)
+            {
+                if (!string.IsNullOrWhiteSpace(alias))
+                    list.Add(alias.Trim());
+            }
+        }
+        return list;
+    }
+
+    public static async Task<MultiAccountScanResult> ScanAccountsAsync(
+        IReadOnlyList<AccountConfig> accounts,
+        Func<AccountConfig, IScanReporter, CancellationToken, Task<AccountScanResult>> scanSingleAccountAsync,
+        int maxDegreeOfParallelism,
+        IScanReporter? reporter = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (maxDegreeOfParallelism < 1)
+            throw new ArgumentOutOfRangeException(nameof(maxDegreeOfParallelism), "Parallelism must be at least 1.");
+
+        var slots = new AccountSlot?[accounts.Count];
+        var innerReporter = reporter ?? NullScanReporter.Instance;
+        var parallelOptions = new ParallelOptions
+        {
+            MaxDegreeOfParallelism = maxDegreeOfParallelism,
+            CancellationToken = cancellationToken
+        };
+
+        await Parallel.ForEachAsync(Enumerable.Range(0, accounts.Count), parallelOptions, async (index, ct) =>
+        {
+            ct.ThrowIfCancellationRequested();
+
+            var account = accounts[index];
+            var folders = account.Folders ?? ["INBOX"];
+            var accountErrors = new List<ScanError>();
+            var trackingReporter = new ForwardingScanReporter(innerReporter, (accountName, folderName, ex) =>
+            {
+                accountErrors.Add(new ScanError($"{accountName}/{folderName}", ex.Message, ex));
+            });
+
+            try
+            {
+                var result = await scanSingleAccountAsync(account, trackingReporter, ct);
+                slots[index] = new AccountSlot(
+                    result.Messages,
+                    result.FolderProgress,
+                    result.PendingStateUpdates,
+                    accountErrors,
+                    HadError: result.FailedFolders.Count > 0 || accountErrors.Count > 0,
+                    SkippedConversations: result.SkippedConversations);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
+                accountErrors.Add(new ScanError(account.Name, ex.Message, ex));
+                foreach (var folder in folders)
+                    innerReporter.ReportFolderFailed(account.Name, folder, ex);
+
+                slots[index] = new AccountSlot([], [], [], accountErrors, HadError: true, SkippedConversations: 0);
+            }
+        });
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        // Merge slots in config order so reports, summary, errors, and state updates are deterministic.
+        var allMessages = new List<ScannedMessage>();
+        var allProgress = new List<FolderProgress>();
+        var allPendingUpdates = new List<PendingStateUpdate>();
+        var allErrors = new List<ScanError>();
+        var hadError = false;
+        var skippedConversations = 0;
+
+        foreach (var slot in slots)
+        {
+            if (slot is null)
+                continue;
+            allMessages.AddRange(slot.Messages);
+            allProgress.AddRange(slot.FolderProgress);
+            allPendingUpdates.AddRange(slot.PendingStateUpdates);
+            allErrors.AddRange(slot.Errors);
+            skippedConversations += slot.SkippedConversations;
+            if (slot.HadError)
+                hadError = true;
+        }
+
+        return new MultiAccountScanResult(allMessages, allProgress, allPendingUpdates, allErrors, hadError, skippedConversations);
+    }
+
+    private sealed record AccountSlot(
+        List<ScannedMessage> Messages,
+        List<FolderProgress> FolderProgress,
+        List<PendingStateUpdate> PendingStateUpdates,
+        List<ScanError> Errors,
+        bool HadError,
+        int SkippedConversations);
+
+    private sealed class NullScanReporter : IScanReporter
+    {
+        public static readonly NullScanReporter Instance = new();
+        public void ReportStatus(string account, string? folder, string message) { }
+        public void ReportProgress(string account, string folder, int done, int total) { }
+        public void ReportFolderFinished(string account, string folder, string? note = null) { }
+        public void ReportFolderFailed(string account, string folder, Exception exception) { }
     }
 
     public static async Task<AccountScanResult> ScanFoldersAsync(
@@ -126,6 +706,7 @@ public static class ImapScanner
 
         foreach (var folderName in folderNames)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             try
             {
                 var folderResult = await scanSingleFolderAsync(folderName, cancellationToken);
@@ -134,7 +715,7 @@ public static class ImapScanner
                 if (folderResult.PendingUpdate is not null)
                     pendingUpdates.Add(folderResult.PendingUpdate);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
             {
                 errorLog.WriteLine($"[{accountName}/{folderName}] Folder scan failed: {ex.Message}");
                 reporter?.ReportFolderFailed(accountName, folderName, ex);
@@ -156,8 +737,10 @@ public static class ImapScanner
         ScanOptions options,
         TextWriter log,
         CancellationToken cancellationToken = default,
-        IScanReporter? reporter = null)
+        IScanReporter? reporter = null,
+        string? reporterFolderName = null)
     {
+        var reportFolder = reporterFolderName ?? folderName;
         var results = new List<ScannedMessage>();
         var stored = state.Get(accountName, folderName);
         PendingStateUpdate? pendingUpdate = null;
@@ -167,7 +750,7 @@ public static class ImapScanner
             pendingUpdate = new PendingStateUpdate(accountName, folderName, uidValidity, 0, 0, 0, IsReset: true);
             stored = new FolderState(uidValidity, 0, 0, 0);
             log.WriteLine($"[{accountName}/{folderName}] UIDVALIDITY changed (now {uidValidity}); reset first_uid and last_uid.");
-            reporter?.ReportStatus(accountName, folderName, $"UIDVALIDITY changed (now {uidValidity}); reset");
+            reporter?.ReportStatus(accountName, reportFolder, $"UIDVALIDITY changed (now {uidValidity}); reset");
         }
 
         if (folderCount == 0)
@@ -178,7 +761,7 @@ public static class ImapScanner
             log.WriteLine(options.Backfill
                 ? $"[{accountName}/{folderName}] Folder is empty (fully covered)."
                 : $"[{accountName}/{folderName}] Folder is empty.");
-            reporter?.ReportFolderFinished(accountName, folderName, options.Backfill ? "empty, fully covered" : "empty");
+            reporter?.ReportFolderFinished(accountName, reportFolder, options.Backfill ? "empty, fully covered" : "empty");
             return new FolderScanResult(results, new FolderProgress(accountName, folderName, 0, 0), pendingUpdate);
         }
 
@@ -189,18 +772,18 @@ public static class ImapScanner
             if (!hasScannedRange)
             {
                 log.WriteLine($"[{accountName}/{folderName}] No prior scan state; run without --backfill first.");
-                reporter?.ReportFolderFinished(accountName, folderName, "no prior state");
+                reporter?.ReportFolderFinished(accountName, reportFolder, "no prior state");
                 return new FolderScanResult(results, new FolderProgress(accountName, folderName, 0, folderCount), pendingUpdate);
             }
 
             if (stored!.FirstUid <= 1)
             {
                 log.WriteLine($"[{accountName}/{folderName}] Folder is fully covered (no older messages below UID {stored.FirstUid}).");
-                reporter?.ReportFolderFinished(accountName, folderName, "fully covered");
+                reporter?.ReportFolderFinished(accountName, reportFolder, "fully covered");
                 return new FolderScanResult(results, BuildProgress(accountName, folderName, stored, folderCount), pendingUpdate);
             }
 
-            reporter?.ReportStatus(accountName, folderName, "searching");
+            reporter?.ReportStatus(accountName, reportFolder, "searching");
             var matched = await searchUidsAsync(1, stored.FirstUid - 1, cancellationToken);
             // Filter client-side because IMAP UID range responses can include out-of-range edge UIDs.
             var olderUids = matched
@@ -212,7 +795,7 @@ public static class ImapScanner
             if (olderUids.Count == 0)
             {
                 log.WriteLine($"[{accountName}/{folderName}] Folder is fully covered (no older messages below UID {stored.FirstUid}).");
-                reporter?.ReportFolderFinished(accountName, folderName, "fully covered");
+                reporter?.ReportFolderFinished(accountName, reportFolder, "fully covered");
                 return new FolderScanResult(results, BuildProgress(accountName, folderName, stored, folderCount), pendingUpdate);
             }
 
@@ -226,12 +809,12 @@ public static class ImapScanner
                 : $"[{accountName}/{folderName}] Backfill: found {olderUids.Count} older message(s); scanning newest {toScan.Count}...");
 
             var (minUid, maxUid, fetchedCount) = await FetchInBatchesAsync(
-                accountName, folderName, toScan, fetchBatchAsync, results, log, "Backfill progress", reporter, cancellationToken);
+                accountName, folderName, reportFolder, toScan, fetchBatchAsync, results, log, "Backfill progress", reporter, cancellationToken);
 
             if (reachesStart)
                 log.WriteLine($"[{accountName}/{folderName}] Folder is fully covered.");
 
-            reporter?.ReportFolderFinished(accountName, folderName, reachesStart ? "fully covered" : null);
+            reporter?.ReportFolderFinished(accountName, reportFolder, reachesStart ? "fully covered" : null);
             pendingUpdate = new PendingStateUpdate(accountName, folderName, uidValidity, minUid, maxUid, fetchedCount);
             var nextBackfillState = StateStore.ComputeNextState(stored, uidValidity, minUid, maxUid, fetchedCount);
             return new FolderScanResult(results, BuildProgress(accountName, folderName, nextBackfillState, folderCount), pendingUpdate);
@@ -240,7 +823,7 @@ public static class ImapScanner
         // Normal mode (no --backfill)
         if (!hasScannedRange)
         {
-            reporter?.ReportStatus(accountName, folderName, "searching");
+            reporter?.ReportStatus(accountName, reportFolder, "searching");
             var matched = await searchUidsAsync(1, uint.MaxValue, cancellationToken);
             var allUids = matched
                 .Where(uid => uid > 0)
@@ -253,7 +836,7 @@ public static class ImapScanner
                 if (stored is null)
                     pendingUpdate = new PendingStateUpdate(accountName, folderName, uidValidity, 0, 0, 0, IsReset: true);
                 log.WriteLine($"[{accountName}/{folderName}] No messages found.");
-                reporter?.ReportFolderFinished(accountName, folderName, "no messages");
+                reporter?.ReportFolderFinished(accountName, reportFolder, "no messages");
                 return new FolderScanResult(results, new FolderProgress(accountName, folderName, 0, folderCount), pendingUpdate);
             }
 
@@ -271,9 +854,9 @@ public static class ImapScanner
 
             // Descending order on first run keeps [first_uid, last_uid] contiguous at the newest end if interrupted.
             var (minUid, maxUid, fetchedCount) = await FetchInBatchesAsync(
-                accountName, folderName, toScan, fetchBatchAsync, results, log, "Progress", reporter, cancellationToken);
+                accountName, folderName, reportFolder, toScan, fetchBatchAsync, results, log, "Progress", reporter, cancellationToken);
 
-            reporter?.ReportFolderFinished(accountName, folderName);
+            reporter?.ReportFolderFinished(accountName, reportFolder);
             pendingUpdate = new PendingStateUpdate(accountName, folderName, uidValidity, minUid, maxUid, fetchedCount);
             var nextFirstState = StateStore.ComputeNextState(stored, uidValidity, minUid, maxUid, fetchedCount);
             return new FolderScanResult(results, BuildProgress(accountName, folderName, nextFirstState, folderCount), pendingUpdate);
@@ -282,7 +865,7 @@ public static class ImapScanner
         List<uint> newUids = [];
         if (stored!.LastUid < uint.MaxValue)
         {
-            reporter?.ReportStatus(accountName, folderName, "searching");
+            reporter?.ReportStatus(accountName, reportFolder, "searching");
             var matched = await searchUidsAsync(stored.LastUid + 1, uint.MaxValue, cancellationToken);
             // Filter client-side because IMAP UID ranges like N:* still return the highest UID when N > max.
             newUids = matched
@@ -295,7 +878,7 @@ public static class ImapScanner
         if (newUids.Count == 0)
         {
             log.WriteLine($"[{accountName}/{folderName}] No new messages.");
-            reporter?.ReportFolderFinished(accountName, folderName, "no new messages");
+            reporter?.ReportFolderFinished(accountName, reportFolder, "no new messages");
             return new FolderScanResult(results, BuildProgress(accountName, folderName, stored, folderCount), pendingUpdate);
         }
 
@@ -303,9 +886,9 @@ public static class ImapScanner
 
         // Ascending order after first run ensures last_uid advances without gaps even if interrupted.
         var (newMinUid, newMaxUid, newFetchedCount) = await FetchInBatchesAsync(
-            accountName, folderName, newUids, fetchBatchAsync, results, log, "Progress", reporter, cancellationToken);
+            accountName, folderName, reportFolder, newUids, fetchBatchAsync, results, log, "Progress", reporter, cancellationToken);
 
-        reporter?.ReportFolderFinished(accountName, folderName);
+        reporter?.ReportFolderFinished(accountName, reportFolder);
         pendingUpdate = new PendingStateUpdate(accountName, folderName, uidValidity, newMinUid, newMaxUid, newFetchedCount);
         var nextNormalState = StateStore.ComputeNextState(stored, uidValidity, newMinUid, newMaxUid, newFetchedCount);
         return new FolderScanResult(results, BuildProgress(accountName, folderName, nextNormalState, folderCount), pendingUpdate);
@@ -314,6 +897,7 @@ public static class ImapScanner
     private static async Task<(uint MinUid, uint MaxUid, int FetchedCount)> FetchInBatchesAsync(
         string accountName,
         string folderName,
+        string reportFolder,
         List<uint> uidsToScan,
         Func<IReadOnlyList<uint>, CancellationToken, Task<IReadOnlyList<ScannedMessage>>> fetchBatchAsync,
         List<ScannedMessage> results,
@@ -327,10 +911,11 @@ public static class ImapScanner
         uint minUid = uint.MaxValue;
         uint maxUid = 0;
 
-        reporter?.ReportProgress(accountName, folderName, 0, uidsToScan.Count);
+        reporter?.ReportProgress(accountName, reportFolder, 0, uidsToScan.Count);
 
         for (int offset = 0; offset < uidsToScan.Count; offset += BatchSize)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var batch = uidsToScan.GetRange(offset, Math.Min(BatchSize, uidsToScan.Count - offset));
             var fetched = await fetchBatchAsync(batch, cancellationToken);
             results.AddRange(fetched);
@@ -344,7 +929,7 @@ public static class ImapScanner
 
             processed += batch.Count;
             log.WriteLine($"[{accountName}/{folderName}] {progressLabel}: {processed}/{uidsToScan.Count}");
-            reporter?.ReportProgress(accountName, folderName, processed, uidsToScan.Count);
+            reporter?.ReportProgress(accountName, reportFolder, processed, uidsToScan.Count);
         }
 
         return (minUid, maxUid, fetchedCount);

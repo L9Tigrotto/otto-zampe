@@ -11,10 +11,35 @@ public sealed record SenderSummaryRow(
     bool HasListUnsubscribe,
     string SampleSubject);
 
+public enum ProgressStatusKind
+{
+    Waiting,
+    Working,
+    Done,
+    Skipped,
+    Failed
+}
+
+public sealed record ProgressLayout(
+    int LabelWidth,
+    int BarWidth,
+    int PercentageWidth,
+    int CounterWidth,
+    int ElapsedWidth,
+    int StatusWidth);
+
 public sealed class ConsoleUi
 {
     public const int DefaultTopSenders = 15;
     public const int DefaultMaxSubjectLength = 60;
+    public const int DefaultProgressBarWidth = 24;
+    public const int MinProgressBarWidth = 8;
+    public const int MinProgressLabelWidth = 8;
+    public const int ProgressPercentageWidth = 4;
+    public const int ProgressCounterWidth = 13;
+    public const int ProgressElapsedWidth = 8;
+    public const int ProgressStatusWidth = 15;
+    private const int ProgressColumnGaps = 6;
 
     private readonly IAnsiConsole _out;
     private readonly IAnsiConsole _err;
@@ -328,13 +353,72 @@ public sealed class ConsoleUi
         _out.Write(table);
     }
 
+    public void WriteAccountFolders(IReadOnlyList<AccountFoldersResult> accounts)
+    {
+        if (_plain)
+        {
+            foreach (var account in accounts)
+            {
+                _plainOut.WriteLine($"Account: {SanitizeForTerminal(account.Account)}");
+                if (account.Folders.Count == 0)
+                {
+                    _plainOut.WriteLine("  (no folders)");
+                    continue;
+                }
+
+                foreach (var folder in account.Folders)
+                {
+                    var role = ImapScanner.FormatSpecialUseRole(folder.Attributes);
+                    _plainOut.WriteLine($"  {SanitizeForTerminal(folder.FullName)} | {role} | {folder.MessageCount}");
+                }
+            }
+            return;
+        }
+
+        foreach (var account in accounts)
+        {
+            var table = new Table
+            {
+                Title = new TableTitle($"[bold]{EscapeMarkup(account.Account)}[/]"),
+                Border = SummaryTableBorder(_out),
+                UseSafeBorder = true,
+                BorderStyle = new Style(Color.Grey)
+            };
+            table.AddColumn(new TableColumn("Folder"));
+            table.AddColumn(new TableColumn("Special-Use"));
+            table.AddColumn(new TableColumn("Messages").RightAligned());
+
+            if (account.Folders.Count == 0)
+            {
+                table.AddRow(new Markup("[dim](no folders)[/]"), new Markup("[dim]none[/]"), new Text("0"));
+            }
+            else
+            {
+                foreach (var folder in account.Folders)
+                {
+                    var role = ImapScanner.FormatSpecialUseRole(folder.Attributes);
+                    var roleMarkup = role == "none"
+                        ? "[dim]none[/]"
+                        : $"[cyan]{Markup.Escape(role)}[/]";
+                    table.AddRow(
+                        new Markup(EscapeMarkup(folder.FullName)),
+                        new Markup(roleMarkup),
+                        new Text(folder.MessageCount.ToString(CultureInfo.InvariantCulture)));
+                }
+            }
+
+            _out.Write(table);
+        }
+    }
+
     public void WriteUsage()
     {
         if (_plain)
         {
             _plainOut.WriteLine("otto-zampe - read-only IMAP inbox scanner");
             _plainOut.WriteLine("Usage:");
-            _plainOut.WriteLine("  dotnet run -- [--config accounts.json] [--limit 2000] [--backfill] [--backfill-size 5000] [--plain] [--verbose]");
+            _plainOut.WriteLine("  dotnet run -- [--config accounts.json] [--account <name>] [--limit 2000] [--backfill] [--backfill-size 5000] [--parallel N] [--include-conversations] [--plain] [--verbose]");
+            _plainOut.WriteLine("  dotnet run -- --list-folders [--config accounts.json] [--account <name>] [--parallel N] [--plain] [--verbose]");
             _plainOut.WriteLine("  dotnet run -- --set-password <account> [--config accounts.json] [--plain]");
             _plainOut.WriteLine("  dotnet run -- --delete-password <account> [--plain]");
             _plainOut.WriteLine("  dotnet run -- --list-passwords [--config accounts.json] [--plain]");
@@ -344,7 +428,8 @@ public sealed class ConsoleUi
         var panel = new Panel(new Markup(
             "[bold]otto-zampe[/] [dim]- read-only IMAP inbox scanner[/]\n\n" +
             "[bold]Usage:[/]\n" +
-            "  dotnet run -- [[--config accounts.json]] [[--limit 2000]] [[--backfill]] [[--backfill-size 5000]] [[--plain]] [[--verbose]]\n" +
+            "  dotnet run -- [[--config accounts.json]] [[--account <name>]] [[--limit 2000]] [[--backfill]] [[--backfill-size 5000]] [[--parallel N]] [[--include-conversations]] [[--plain]] [[--verbose]]\n" +
+            "  dotnet run -- --list-folders [[--config accounts.json]] [[--account <name>]] [[--parallel N]] [[--plain]] [[--verbose]]\n" +
             "  dotnet run -- --set-password <account> [[--config accounts.json]] [[--plain]]\n" +
             "  dotnet run -- --delete-password <account> [[--plain]]\n" +
             "  dotnet run -- --list-passwords [[--config accounts.json]] [[--plain]]"))
@@ -355,6 +440,150 @@ public sealed class ConsoleUi
             Padding = new Padding(1, 0, 1, 0)
         };
         _out.Write(panel);
+    }
+
+    public static ProgressLayout ComputeProgressLayout(
+        IReadOnlyList<string> rawLabels,
+        int terminalWidth,
+        int defaultBarWidth = DefaultProgressBarWidth,
+        int minBarWidth = MinProgressBarWidth,
+        int minLabelWidth = MinProgressLabelWidth)
+    {
+        var widestLabel = rawLabels.Count == 0
+            ? Math.Max(1, minLabelWidth)
+            : Math.Max(1, rawLabels.Max(l => SanitizeForTerminal(l).Length));
+
+        var fixedOverhead = ProgressPercentageWidth
+            + ProgressCounterWidth
+            + ProgressElapsedWidth
+            + ProgressStatusWidth
+            + ProgressColumnGaps;
+
+        var labelWidth = widestLabel;
+        var barWidth = defaultBarWidth;
+        var overflow = labelWidth + barWidth + fixedOverhead - terminalWidth;
+
+        if (overflow > 0)
+        {
+            var barShrink = Math.Min(overflow, Math.Max(0, barWidth - minBarWidth));
+            barWidth -= barShrink;
+            overflow -= barShrink;
+        }
+
+        if (overflow > 0)
+        {
+            var floorLabel = Math.Min(widestLabel, Math.Max(1, minLabelWidth));
+            var labelShrink = Math.Min(overflow, Math.Max(0, labelWidth - floorLabel));
+            labelWidth -= labelShrink;
+            overflow -= labelShrink;
+        }
+
+        if (overflow > 0)
+        {
+            var extraBarShrink = Math.Min(overflow, Math.Max(0, barWidth - 4));
+            barWidth -= extraBarShrink;
+        }
+
+        return new ProgressLayout(
+            LabelWidth: labelWidth,
+            BarWidth: barWidth,
+            PercentageWidth: ProgressPercentageWidth,
+            CounterWidth: ProgressCounterWidth,
+            ElapsedWidth: ProgressElapsedWidth,
+            StatusWidth: ProgressStatusWidth);
+    }
+
+    public static string FormatProgressLabel(string rawLabel, int labelWidth)
+    {
+        var clean = SanitizeForTerminal(rawLabel);
+        var fitted = Truncate(clean, labelWidth);
+        return fitted.PadRight(labelWidth);
+    }
+
+    public static string NormalizeWorkingStatus(string? message)
+    {
+        var clean = SanitizeForTerminal(message);
+        if (clean.Length == 0)
+            return "working";
+
+        if (clean.StartsWith("password", StringComparison.OrdinalIgnoreCase))
+            return "authenticating";
+        if (clean.StartsWith("connecting", StringComparison.OrdinalIgnoreCase))
+            return "connecting";
+        if (clean.StartsWith("opening", StringComparison.OrdinalIgnoreCase))
+            return "opening";
+        if (clean.StartsWith("searching", StringComparison.OrdinalIgnoreCase))
+            return "searching";
+        if (clean.Contains("UIDVALIDITY", StringComparison.OrdinalIgnoreCase))
+            return "resetting";
+
+        return Truncate(clean, ProgressStatusWidth);
+    }
+
+    public static (ProgressStatusKind Kind, string Text) NormalizeFinishedStatus(string? note, bool fetchedMessages)
+    {
+        var clean = SanitizeForTerminal(note);
+        if (clean.Length == 0)
+            return (ProgressStatusKind.Done, "done");
+
+        if (string.Equals(clean, "empty, fully covered", StringComparison.OrdinalIgnoreCase))
+            return (ProgressStatusKind.Skipped, "empty, covered");
+
+        if (string.Equals(clean, "fully covered", StringComparison.OrdinalIgnoreCase))
+            return (fetchedMessages ? ProgressStatusKind.Done : ProgressStatusKind.Skipped, "fully covered");
+
+        if (string.Equals(clean, "no new messages", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(clean, "empty", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(clean, "no prior state", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(clean, "no messages", StringComparison.OrdinalIgnoreCase))
+            return (ProgressStatusKind.Skipped, clean.ToLowerInvariant());
+
+        return (fetchedMessages ? ProgressStatusKind.Done : ProgressStatusKind.Skipped, Truncate(clean, ProgressStatusWidth));
+    }
+
+    public static string FormatStatusCell(ProgressStatusKind kind, string? text = null, int width = ProgressStatusWidth)
+    {
+        var raw = SanitizeForTerminal(text);
+        if (raw.Length == 0)
+        {
+            raw = kind switch
+            {
+                ProgressStatusKind.Waiting => "waiting",
+                ProgressStatusKind.Working => "working",
+                ProgressStatusKind.Done => "done",
+                ProgressStatusKind.Skipped => "skipped",
+                ProgressStatusKind.Failed => "failed",
+                _ => ""
+            };
+        }
+
+        return Truncate(raw, width).PadRight(width);
+    }
+
+    public static Color GetStatusColor(ProgressStatusKind kind) => kind switch
+    {
+        ProgressStatusKind.Done => Color.Green,
+        ProgressStatusKind.Skipped => Color.Yellow,
+        ProgressStatusKind.Failed => Color.Red,
+        _ => Color.Grey
+    };
+
+    public static string FormatCounterCell(int done, int total, bool hasCount, bool failed, int width = ProgressCounterWidth)
+    {
+        var text = failed || !hasCount ? "-" : $"{done}/{total}";
+        return text.PadLeft(width);
+    }
+
+    public static string FormatElapsedCell(TimeSpan? elapsed, int width = ProgressElapsedWidth)
+    {
+        if (elapsed is null)
+            return "-".PadLeft(width);
+
+        var ts = elapsed.Value < TimeSpan.Zero ? TimeSpan.Zero : elapsed.Value;
+        var formatted = string.Create(
+            CultureInfo.InvariantCulture,
+            $"{(int)ts.TotalHours:00}:{ts.Minutes:00}:{ts.Seconds:00}");
+        return formatted.PadLeft(width);
     }
 
     public async Task RunWithProgressAsync(
@@ -368,15 +597,27 @@ public sealed class ConsoleUi
             return;
         }
 
+        var rowSpecs = new List<(string Account, string Folder, string RawLabel)>();
+        foreach (var account in accounts)
+        {
+            var folders = account.Folders ?? ["INBOX"];
+            foreach (var folder in folders)
+                rowSpecs.Add((account.Name, folder, $"{SanitizeForTerminal(account.Name)}/{SanitizeForTerminal(folder)}"));
+        }
+
+        var terminalWidth = _out.Profile.Width > 0 ? _out.Profile.Width : 120;
+        var layout = ComputeProgressLayout(rowSpecs.Select(r => r.RawLabel).ToList(), terminalWidth);
+
         await _out.Progress()
             .AutoClear(false)
             .HideCompleted(false)
             .Columns(
-                new TaskDescriptionColumn { Alignment = Justify.Left },
-                new ProgressBarColumn(),
-                new PercentageColumn(),
-                new CountProgressColumn(),
-                new ElapsedTimeColumn())
+                new FixedDescriptionColumn(layout.LabelWidth),
+                new ProgressBarColumn { Width = layout.BarWidth },
+                new FixedPercentageColumn(layout.PercentageWidth),
+                new FixedCountColumn(layout.CounterWidth),
+                new FixedElapsedColumn(layout.ElapsedWidth),
+                new FixedStatusColumn(layout.StatusWidth))
             .StartAsync(async ctx =>
             {
                 var tasks = new Dictionary<(string Account, string Folder), ProgressTask>(FolderKeyComparer.Instance);
@@ -386,14 +627,15 @@ public sealed class ConsoleUi
                 {
                     var folders = account.Folders ?? ["INBOX"];
                     accountFolders[account.Name] = folders.ToList();
-                    foreach (var folder in folders)
-                    {
-                        var label = $"{EscapeMarkup(account.Name)}/{EscapeMarkup(folder)}";
-                        var task = ctx.AddTask(label, autoStart: false, maxValue: 1);
-                        task.IsIndeterminate = true;
-                        task.Tag = new TaskCountState();
-                        tasks[(account.Name, folder)] = task;
-                    }
+                }
+
+                foreach (var (accountName, folder, rawLabel) in rowSpecs)
+                {
+                    var paddedEscaped = Markup.Escape(FormatProgressLabel(rawLabel, layout.LabelWidth));
+                    var task = ctx.AddTask(paddedEscaped, autoStart: false, maxValue: 1);
+                    task.IsIndeterminate = true;
+                    task.Tag = new ProgressTaskState();
+                    tasks.TryAdd((accountName, folder), task);
                 }
 
                 var reporter = new SpectreScanReporter(tasks, accountFolders);
@@ -406,7 +648,8 @@ public sealed class ConsoleUi
         int totalMessages,
         bool backfill,
         IReadOnlyList<FolderProgress> folderProgress,
-        int topN = DefaultTopSenders)
+        int topN = DefaultTopSenders,
+        int skippedConversations = 0)
     {
         var rows = BuildTopSenderRows(groups, topN);
         var label = backfill ? "backfilled" : "new";
@@ -428,6 +671,8 @@ public sealed class ConsoleUi
             }
 
             _plainOut.WriteLine($"Totals: {totalMessages} {label} message(s) across {groups.Count} sender(s).");
+            if (skippedConversations > 0)
+                _plainOut.WriteLine($"{skippedConversations} conversation message(s) skipped");
             foreach (var progress in folderProgress)
                 _plainOut.WriteLine(FormatBackfillProgressLine(progress));
             return;
@@ -464,6 +709,8 @@ public sealed class ConsoleUi
 
         var topNote = groups.Count > rows.Count ? $" [dim](top {rows.Count} shown)[/]" : "";
         _out.MarkupLine($"[bold]{totalMessages}[/] {label} message(s) across [bold]{groups.Count}[/] sender(s){topNote}");
+        if (skippedConversations > 0)
+            _out.MarkupLine($"[dim]{skippedConversations} conversation message(s) skipped[/]");
 
         foreach (var progress in folderProgress)
         {
@@ -488,13 +735,14 @@ public sealed class ConsoleUi
         _out.MarkupLine($"[dim]{elapsedLine}[/]");
     }
 
-    private sealed class TaskCountState
-    {
-        public int Done { get; set; }
-        public int Total { get; set; }
-        public bool HasCount { get; set; }
-        public bool Failed { get; set; }
-    }
+    // Immutable snapshot swapped atomically on ProgressTask.Tag so the render thread never sees torn state.
+    private sealed record ProgressTaskState(
+        int Done = 0,
+        int Total = 0,
+        bool HasCount = false,
+        bool Failed = false,
+        ProgressStatusKind StatusKind = ProgressStatusKind.Waiting,
+        string StatusText = "waiting");
 
     private sealed class FolderKeyComparer : IEqualityComparer<(string Account, string Folder)>
     {
@@ -510,24 +758,71 @@ public sealed class ConsoleUi
                 StringComparer.OrdinalIgnoreCase.GetHashCode(obj.Folder));
     }
 
-    private sealed class CountProgressColumn : ProgressColumn
+    private sealed class FixedDescriptionColumn(int width) : ProgressColumn
     {
         protected override bool NoWrap => true;
+        public override int? GetColumnWidth(RenderOptions options) => width;
+
+        public override IRenderable Render(RenderOptions options, ProgressTask task, TimeSpan deltaTime) =>
+            new Markup(task.Description) { Overflow = Overflow.Crop };
+    }
+
+    private sealed class FixedPercentageColumn(int width) : ProgressColumn
+    {
+        protected override bool NoWrap => true;
+        public override int? GetColumnWidth(RenderOptions options) => width;
 
         public override IRenderable Render(RenderOptions options, ProgressTask task, TimeSpan deltaTime)
         {
-            if (task.Tag is TaskCountState state)
+            var pct = task.IsIndeterminate ? 0 : (int)Math.Clamp(Math.Round(task.Percentage), 0, 100);
+            var text = $"{pct}%".PadLeft(width);
+            var style = pct == 100 && task.Tag is ProgressTaskState { Failed: false }
+                ? new Style(Color.Green)
+                : new Style(Color.Grey);
+            return new Text(text, style);
+        }
+    }
+
+    private sealed class FixedCountColumn(int width) : ProgressColumn
+    {
+        protected override bool NoWrap => true;
+        public override int? GetColumnWidth(RenderOptions options) => width;
+
+        public override IRenderable Render(RenderOptions options, ProgressTask task, TimeSpan deltaTime)
+        {
+            if (task.Tag is ProgressTaskState state)
             {
-                if (state.Failed)
-                    return new Text("-", new Style(Color.Red));
-                if (state.HasCount)
-                    return new Text($"{state.Done}/{state.Total}", new Style(Color.Grey));
+                var text = FormatCounterCell(state.Done, state.Total, state.HasCount, state.Failed, width);
+                var style = state.Failed ? new Style(Color.Red) : new Style(Color.Grey);
+                return new Text(text, style);
             }
 
-            if (task.IsIndeterminate)
-                return new Text("-", new Style(Color.Grey));
+            return new Text("-".PadLeft(width), new Style(Color.Grey));
+        }
+    }
 
-            return new Text($"{(int)task.Value}/{(int)task.MaxValue}", new Style(Color.Grey));
+    private sealed class FixedElapsedColumn(int width) : ProgressColumn
+    {
+        protected override bool NoWrap => true;
+        public override int? GetColumnWidth(RenderOptions options) => width;
+
+        public override IRenderable Render(RenderOptions options, ProgressTask task, TimeSpan deltaTime)
+        {
+            var text = FormatElapsedCell(task.ElapsedTime, width);
+            return new Text(text, new Style(Color.Grey));
+        }
+    }
+
+    private sealed class FixedStatusColumn(int width) : ProgressColumn
+    {
+        protected override bool NoWrap => true;
+        public override int? GetColumnWidth(RenderOptions options) => width;
+
+        public override IRenderable Render(RenderOptions options, ProgressTask task, TimeSpan deltaTime)
+        {
+            var state = task.Tag as ProgressTaskState ?? new ProgressTaskState();
+            var text = FormatStatusCell(state.StatusKind, state.StatusText, width);
+            return new Text(text, new Style(GetStatusColor(state.StatusKind)));
         }
     }
 
@@ -535,127 +830,160 @@ public sealed class ConsoleUi
         Dictionary<(string Account, string Folder), ProgressTask> tasks,
         Dictionary<string, List<string>> accountFolders) : IScanReporter
     {
+        private readonly Lock _sync = new();
+
         public void ReportStatus(string account, string? folder, string message)
         {
-            var targetFolder = folder;
-            if (targetFolder is null && accountFolders.TryGetValue(account, out var folders))
-                targetFolder = folders.FirstOrDefault(f => tasks.TryGetValue((account, f), out var t) && !t.IsFinished);
+            lock (_sync)
+            {
+                var targetFolder = folder;
+                if (targetFolder is null && accountFolders.TryGetValue(account, out var folders))
+                    targetFolder = folders.FirstOrDefault(f => tasks.TryGetValue((account, f), out var t) && !t.IsFinished);
 
-            if (targetFolder is null || !tasks.TryGetValue((account, targetFolder), out var task))
-                return;
+                if (targetFolder is null || !tasks.TryGetValue((account, targetFolder), out var task))
+                    return;
 
-            if (!task.IsStarted)
-                task.StartTask();
+                if (!task.IsStarted)
+                    task.StartTask();
 
-            task.Description = $"{EscapeMarkup(account)}/{EscapeMarkup(targetFolder)} [dim]({EscapeMarkup(message)})[/]";
+                var prev = task.Tag as ProgressTaskState ?? new ProgressTaskState();
+                task.Tag = prev with
+                {
+                    StatusKind = ProgressStatusKind.Working,
+                    StatusText = NormalizeWorkingStatus(message)
+                };
+            }
         }
 
         public void ReportProgress(string account, string folder, int done, int total)
         {
-            if (!tasks.TryGetValue((account, folder), out var task))
-                return;
-
-            if (!task.IsStarted)
-                task.StartTask();
-
-            task.Description = $"{EscapeMarkup(account)}/{EscapeMarkup(folder)}";
-
-            if (task.Tag is TaskCountState state)
+            lock (_sync)
             {
-                state.Done = done;
-                state.Total = total;
-                state.HasCount = true;
-            }
+                if (!tasks.TryGetValue((account, folder), out var task))
+                    return;
 
-            if (total > 0)
-            {
-                task.IsIndeterminate = false;
-                task.MaxValue = total;
-                task.Value = Math.Min(done, total);
+                if (!task.IsStarted)
+                    task.StartTask();
+
+                task.Tag = new ProgressTaskState(
+                    Done: done,
+                    Total: total,
+                    HasCount: true,
+                    Failed: false,
+                    StatusKind: ProgressStatusKind.Working,
+                    StatusText: "fetching");
+
+                if (total > 0)
+                {
+                    task.IsIndeterminate = false;
+                    task.MaxValue = total;
+                    task.Value = Math.Min(done, total);
+                }
             }
         }
 
         public void ReportFolderFinished(string account, string folder, string? note = null)
         {
-            if (!tasks.TryGetValue((account, folder), out var task))
-                return;
-
-            if (!task.IsStarted)
-                task.StartTask();
-
-            if (task.Tag is TaskCountState state)
+            lock (_sync)
             {
-                if (state.HasCount && state.Total > 0)
+                if (!tasks.TryGetValue((account, folder), out var task))
+                    return;
+
+                if (!task.IsStarted)
+                    task.StartTask();
+
+                var prev = task.Tag as ProgressTaskState ?? new ProgressTaskState();
+                var fetchedMessages = prev.HasCount && prev.Total > 0;
+                var (statusKind, statusText) = NormalizeFinishedStatus(note, fetchedMessages);
+
+                if (fetchedMessages)
                 {
+                    task.Tag = new ProgressTaskState(
+                        Done: prev.Total,
+                        Total: prev.Total,
+                        HasCount: true,
+                        Failed: false,
+                        StatusKind: statusKind,
+                        StatusText: statusText);
                     task.IsIndeterminate = false;
-                    task.MaxValue = state.Total;
-                    task.Value = state.Total;
+                    task.MaxValue = prev.Total;
+                    task.Value = prev.Total;
                 }
                 else
                 {
-                    state.Done = 0;
-                    state.Total = 0;
-                    state.HasCount = true;
+                    task.Tag = new ProgressTaskState(
+                        Done: 0,
+                        Total: 0,
+                        HasCount: true,
+                        Failed: false,
+                        StatusKind: statusKind,
+                        StatusText: statusText);
                     task.IsIndeterminate = false;
                     task.MaxValue = 1;
                     task.Value = 1;
                 }
-            }
-            else
-            {
-                task.IsIndeterminate = false;
-                task.Value = task.MaxValue;
-            }
 
-            task.Description = string.IsNullOrWhiteSpace(note)
-                ? $"{EscapeMarkup(account)}/{EscapeMarkup(folder)}"
-                : $"{EscapeMarkup(account)}/{EscapeMarkup(folder)} [dim]({EscapeMarkup(note)})[/]";
-
-            task.StopTask();
+                task.StopTask();
+            }
         }
 
         public void ReportFolderFailed(string account, string folder, Exception exception)
         {
-            if (!tasks.TryGetValue((account, folder), out var task))
-                return;
+            lock (_sync)
+            {
+                if (!tasks.TryGetValue((account, folder), out var task))
+                    return;
 
-            if (task.Tag is TaskCountState state)
-                state.Failed = true;
+                var prev = task.Tag as ProgressTaskState ?? new ProgressTaskState();
+                task.Tag = prev with
+                {
+                    Failed = true,
+                    StatusKind = ProgressStatusKind.Failed,
+                    StatusText = "failed"
+                };
 
-            task.IsIndeterminate = false;
-            task.Description = $"{EscapeMarkup(account)}/{EscapeMarkup(folder)} [red](failed)[/]";
-            task.StopTask();
+                task.IsIndeterminate = false;
+                task.StopTask();
+            }
         }
     }
 }
 
 public sealed class PlainScanReporter(TextWriter output) : IScanReporter
 {
+    private readonly Lock _sync = new();
+
+    private void WriteLine(string line)
+    {
+        lock (_sync)
+            output.WriteLine(line);
+    }
+
     public void ReportStatus(string account, string? folder, string message)
     {
         var scope = folder is null
             ? ConsoleUi.SanitizeForTerminal(account)
             : $"{ConsoleUi.SanitizeForTerminal(account)}/{ConsoleUi.SanitizeForTerminal(folder)}";
-        output.WriteLine($"[{scope}] {ConsoleUi.SanitizeForTerminal(message)}");
+        WriteLine($"[{scope}] {ConsoleUi.SanitizeForTerminal(message)}");
     }
 
     public void ReportProgress(string account, string folder, int done, int total)
     {
         if (done == 0)
             return;
-        output.WriteLine($"[{ConsoleUi.SanitizeForTerminal(account)}/{ConsoleUi.SanitizeForTerminal(folder)}] Progress: {done}/{total}");
+        WriteLine($"[{ConsoleUi.SanitizeForTerminal(account)}/{ConsoleUi.SanitizeForTerminal(folder)}] Progress: {done}/{total}");
     }
 
     public void ReportFolderFinished(string account, string folder, string? note = null)
     {
         if (string.IsNullOrWhiteSpace(note))
             return;
-        output.WriteLine($"[{ConsoleUi.SanitizeForTerminal(account)}/{ConsoleUi.SanitizeForTerminal(folder)}] {ConsoleUi.SanitizeForTerminal(note)}");
+        WriteLine($"[{ConsoleUi.SanitizeForTerminal(account)}/{ConsoleUi.SanitizeForTerminal(folder)}] {ConsoleUi.SanitizeForTerminal(note)}");
     }
 
     public void ReportFolderFailed(string account, string folder, Exception exception)
     {
-        output.WriteLine($"[{ConsoleUi.SanitizeForTerminal(account)}/{ConsoleUi.SanitizeForTerminal(folder)}] failed");
+        WriteLine($"[{ConsoleUi.SanitizeForTerminal(account)}/{ConsoleUi.SanitizeForTerminal(folder)}] failed");
     }
 }
 

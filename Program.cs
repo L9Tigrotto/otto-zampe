@@ -1,92 +1,39 @@
 using System.Diagnostics;
 using OttoZampe;
 
-var configPath = "accounts.json";
-var limit = 2000;
-var backfill = false;
-var backfillSize = 5000;
-var plain = false;
-var verbose = false;
-var showHelp = false;
-string? setPasswordAccount = null;
-string? deletePasswordAccount = null;
-var listPasswords = false;
-string? argError = null;
+var cli = CliOptions.Parse(args);
+var ui = ConsoleUi.CreateDefault(cli.Plain, cli.Verbose);
 
-for (int i = 0; i < args.Length; i++)
-{
-    switch (args[i])
-    {
-        case "--config" when i + 1 < args.Length:
-            configPath = args[++i];
-            break;
-        case "--limit" when i + 1 < args.Length:
-            if (!int.TryParse(args[++i], out limit) || limit <= 0)
-                argError ??= "--limit must be a positive integer.";
-            break;
-        case "--backfill":
-            backfill = true;
-            break;
-        case "--backfill-size" when i + 1 < args.Length:
-            if (!int.TryParse(args[++i], out backfillSize) || backfillSize <= 0)
-                argError ??= "--backfill-size must be a positive integer.";
-            break;
-        case "--plain":
-            plain = true;
-            break;
-        case "--verbose":
-            verbose = true;
-            break;
-        case "--set-password" when i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal):
-            setPasswordAccount = args[++i];
-            break;
-        case "--delete-password" when i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal):
-            deletePasswordAccount = args[++i];
-            break;
-        case "--list-passwords":
-            listPasswords = true;
-            break;
-        case "-h":
-        case "--help":
-            showHelp = true;
-            break;
-        default:
-            argError ??= $"Unknown or incomplete argument: {args[i]}";
-            break;
-    }
-}
-
-var ui = ConsoleUi.CreateDefault(plain, verbose);
-
-if (showHelp && argError is null)
+if (cli.ShowHelp && cli.Error is null)
 {
     ui.WriteUsage();
     return 0;
 }
 
-if (argError is not null)
+if (cli.Error is not null)
 {
-    ui.WriteError(argError);
+    ui.WriteError(cli.Error);
     ui.WriteUsage();
     return 1;
 }
 
-var passwordCommandCount =
-    (setPasswordAccount is not null ? 1 : 0) +
-    (deletePasswordAccount is not null ? 1 : 0) +
-    (listPasswords ? 1 : 0);
+var commandCount =
+    (cli.SetPasswordAccount is not null ? 1 : 0) +
+    (cli.DeletePasswordAccount is not null ? 1 : 0) +
+    (cli.ListPasswords ? 1 : 0) +
+    (cli.ListFolders ? 1 : 0);
 
-if (passwordCommandCount > 1)
+if (commandCount > 1)
 {
-    ui.WriteError("Specify only one of --set-password, --delete-password, or --list-passwords.");
+    ui.WriteError("Specify only one of --set-password, --delete-password, --list-passwords, or --list-folders.");
     return 1;
 }
 
 var resolver = new PasswordResolver(new WindowsCredentialStore());
 
-if (setPasswordAccount is not null)
+if (cli.SetPasswordAccount is not null)
 {
-    if (string.IsNullOrWhiteSpace(setPasswordAccount))
+    if (string.IsNullOrWhiteSpace(cli.SetPasswordAccount))
     {
         ui.WriteError("Account name cannot be empty.");
         return 1;
@@ -94,19 +41,19 @@ if (setPasswordAccount is not null)
 
     if (!resolver.IsStoreAvailable)
     {
-        var envVar = ConfigLoader.PasswordEnvVarName(setPasswordAccount);
+        var envVar = ConfigLoader.PasswordEnvVarName(cli.SetPasswordAccount);
         ui.WriteError($"Windows Credential Manager is only available on Windows. Set environment variable {envVar} instead.");
         return 1;
     }
 
-    if (!TryLoadAccounts(configPath, ui, out var configuredAccounts))
+    if (!TryLoadAccounts(cli.ConfigPath, ui, out var configuredAccounts))
         return 1;
 
     var matched = configuredAccounts.FirstOrDefault(
-        a => string.Equals(a.Name, setPasswordAccount.Trim(), StringComparison.OrdinalIgnoreCase));
+        a => string.Equals(a.Name, cli.SetPasswordAccount.Trim(), StringComparison.OrdinalIgnoreCase));
     if (matched is null)
     {
-        ui.WriteError($"Account '{setPasswordAccount}' not found in '{configPath}'.");
+        ui.WriteError($"Account '{cli.SetPasswordAccount}' not found in '{cli.ConfigPath}'.");
         return 1;
     }
 
@@ -133,9 +80,9 @@ if (setPasswordAccount is not null)
     return 0;
 }
 
-if (deletePasswordAccount is not null)
+if (cli.DeletePasswordAccount is not null)
 {
-    if (string.IsNullOrWhiteSpace(deletePasswordAccount))
+    if (string.IsNullOrWhiteSpace(cli.DeletePasswordAccount))
     {
         ui.WriteError("Account name cannot be empty.");
         return 1;
@@ -149,7 +96,7 @@ if (deletePasswordAccount is not null)
 
     try
     {
-        var normalized = PasswordResolver.NormalizeAccountName(deletePasswordAccount);
+        var normalized = PasswordResolver.NormalizeAccountName(cli.DeletePasswordAccount);
         var deleted = resolver.DeletePassword(normalized);
         if (deleted)
             ui.WriteSuccess($"Deleted stored credential for '{normalized}'.");
@@ -164,9 +111,9 @@ if (deletePasswordAccount is not null)
     }
 }
 
-if (listPasswords)
+if (cli.ListPasswords)
 {
-    if (!TryLoadAccounts(configPath, ui, out var configuredAccounts))
+    if (!TryLoadAccounts(cli.ConfigPath, ui, out var configuredAccounts))
         return 1;
 
     if (!resolver.IsStoreAvailable)
@@ -187,19 +134,98 @@ if (listPasswords)
     }
 }
 
-if (!TryLoadAccounts(configPath, ui, out var accounts))
+if (!TryLoadAccounts(cli.ConfigPath, ui, out var accounts))
     return 1;
 
-var stopwatch = Stopwatch.StartNew();
-var (statePath, reportsDir) = ConfigLoader.ResolveOutputPaths(configPath);
-var options = new ScanOptions(Limit: limit, Backfill: backfill, BackfillSize: backfillSize);
-var allMessages = new List<ScannedMessage>();
-var allProgress = new List<FolderProgress>();
-var allPendingUpdates = new List<PendingStateUpdate>();
-var errors = new List<ScanError>();
-var hadError = false;
+if (cli.AccountFilter is not null)
+{
+    var filtered = accounts
+        .Where(a => string.Equals(a.Name, cli.AccountFilter.Trim(), StringComparison.OrdinalIgnoreCase))
+        .ToList();
+    if (filtered.Count == 0)
+    {
+        ui.WriteError($"Account '{cli.AccountFilter}' not found in '{cli.ConfigPath}'.");
+        return 1;
+    }
+    accounts = filtered;
+}
 
-ui.WriteHeader(accounts, backfill);
+if (cli.ListFolders)
+{
+    var listParallel = CliOptions.ResolveParallelism(cli.Parallel, accounts.Count);
+    using var listCts = new CancellationTokenSource();
+    ConsoleCancelEventHandler listCancelHandler = (_, e) =>
+    {
+        try
+        {
+            if (!listCts.IsCancellationRequested)
+            {
+                e.Cancel = true;
+                listCts.Cancel();
+            }
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    };
+    Console.CancelKeyPress += listCancelHandler;
+
+    try
+    {
+        var listResult = await ImapScanner.ListFoldersForAccountsAsync(
+            accounts,
+            async (account, ct) =>
+            {
+                PasswordResolutionResult resolution;
+                try
+                {
+                    resolution = resolver.Resolve(account.Name);
+                }
+                catch (Exception ex)
+                {
+                    throw new InvalidOperationException($"Credential lookup failed: {ex.Message}", ex);
+                }
+
+                if (resolution.Resolved is null)
+                    throw new InvalidOperationException(resolution.ErrorMessage ?? "No password found.");
+
+                return await ImapScanner.ListAccountFoldersAsync(account, resolution.Resolved.Password, ct);
+            },
+            listParallel,
+            listCts.Token);
+
+        ui.WriteAccountFolders(listResult.Accounts);
+        ui.WriteErrors(listResult.Errors);
+        return listResult.HadError ? 1 : 0;
+    }
+    catch (OperationCanceledException) when (listCts.IsCancellationRequested)
+    {
+        ui.WriteWarning("Folder listing cancelled.");
+        return 130;
+    }
+    finally
+    {
+        Console.CancelKeyPress -= listCancelHandler;
+    }
+}
+
+var stopwatch = Stopwatch.StartNew();
+var (statePath, reportsDir) = ConfigLoader.ResolveOutputPaths(cli.ConfigPath);
+var options = new ScanOptions(
+    Limit: cli.Limit,
+    Backfill: cli.Backfill,
+    BackfillSize: cli.BackfillSize,
+    IncludeConversations: cli.IncludeConversations);
+var maxParallel = CliOptions.ResolveParallelism(cli.Parallel, accounts.Count);
+
+ui.WriteHeader(accounts, cli.Backfill);
+
+var redundantGmailAccounts = accounts
+    .Where(ImapScanner.HasRedundantGmailInboxAndAll)
+    .Select(a => a.Name)
+    .ToList();
+if (redundantGmailAccounts.Count > 0)
+    ui.WriteInfo($"Hint: on Gmail ({string.Join(", ", redundantGmailAccounts)}), 'all' already contains INBOX.");
 
 var schemaLog = new StringWriter();
 using var state = new StateStore(statePath, schemaLog);
@@ -207,94 +233,109 @@ var schemaMessage = schemaLog.ToString().Trim();
 if (schemaMessage.Length > 0)
     ui.WriteWarning(schemaMessage);
 
-await ui.RunWithProgressAsync(accounts, async reporter =>
+using var cts = new CancellationTokenSource();
+ConsoleCancelEventHandler cancelHandler = (_, e) =>
 {
-    var trackingReporter = new ForwardingScanReporter(reporter, (accountName, folderName, ex) =>
+    // First Ctrl+C cancels gracefully without writing report or state; a second falls back to default abort.
+    try
     {
-        errors.Add(new ScanError($"{accountName}/{folderName}", ex.Message, ex));
-        hadError = true;
-    });
-
-    foreach (var account in accounts)
-    {
-        var folders = account.Folders ?? ["INBOX"];
-
-        PasswordResolutionResult resolution;
-        try
+        if (!cts.IsCancellationRequested)
         {
-            resolution = resolver.Resolve(account.Name);
-        }
-        catch (Exception ex)
-        {
-            errors.Add(new ScanError(account.Name, $"Credential lookup failed: {ex.Message}", ex));
-            MarkAccountFoldersFailed(reporter, account.Name, folders, ex);
-            hadError = true;
-            continue;
-        }
-
-        if (resolution.Resolved is null)
-        {
-            var errMsg = resolution.ErrorMessage ?? "No password found.";
-            errors.Add(new ScanError(account.Name, errMsg));
-            MarkAccountFoldersFailed(reporter, account.Name, folders, new InvalidOperationException(errMsg));
-            hadError = true;
-            continue;
-        }
-
-        reporter.ReportStatus(account.Name, null, $"password from {resolution.Resolved.SourceLabel}");
-
-        try
-        {
-            var result = await ImapScanner.ScanAccountAsync(
-                account,
-                resolution.Resolved.Password,
-                state,
-                options,
-                trackingReporter);
-            allMessages.AddRange(result.Messages);
-            allProgress.AddRange(result.FolderProgress);
-            allPendingUpdates.AddRange(result.PendingStateUpdates);
-            if (result.FailedFolders.Count > 0)
-                hadError = true;
-        }
-        catch (Exception ex)
-        {
-            errors.Add(new ScanError(account.Name, $"Scan failed: {ex.Message}", ex));
-            MarkAccountFoldersFailed(reporter, account.Name, folders, ex);
-            hadError = true;
+            e.Cancel = true;
+            cts.Cancel();
         }
     }
-});
+    catch (ObjectDisposedException)
+    {
+    }
+};
+Console.CancelKeyPress += cancelHandler;
 
-string reportPath;
+MultiAccountScanResult scanResult = null!;
 try
 {
-    reportPath = Reporter.WriteReportAndCommit(
-        reportsDir,
-        DateTimeOffset.Now,
-        allMessages,
-        allProgress,
-        state,
-        allPendingUpdates);
+    try
+    {
+        await ui.RunWithProgressAsync(accounts, async reporter =>
+        {
+            scanResult = await ImapScanner.ScanAccountsAsync(
+                accounts,
+                async (account, accountReporter, ct) =>
+                {
+                    PasswordResolutionResult resolution;
+                    try
+                    {
+                        resolution = resolver.Resolve(account.Name);
+                    }
+                    catch (Exception ex)
+                    {
+                        throw new InvalidOperationException($"Credential lookup failed: {ex.Message}", ex);
+                    }
+
+                    if (resolution.Resolved is null)
+                        throw new InvalidOperationException(resolution.ErrorMessage ?? "No password found.");
+
+                    accountReporter.ReportStatus(account.Name, null, $"password from {resolution.Resolved.SourceLabel}");
+
+                    return await ImapScanner.ScanAccountAsync(
+                        account,
+                        resolution.Resolved.Password,
+                        state,
+                        options,
+                        accountReporter,
+                        cancellationToken: ct);
+                },
+                maxParallel,
+                reporter,
+                cts.Token);
+        });
+    }
+    catch (OperationCanceledException) when (cts.IsCancellationRequested)
+    {
+        ui.WriteWarning("Scan cancelled; no report written and no state updated.");
+        return 130;
+    }
+
+    if (cts.IsCancellationRequested)
+    {
+        ui.WriteWarning("Scan cancelled; no report written and no state updated.");
+        return 130;
+    }
+
+    string reportPath;
+    try
+    {
+        reportPath = Reporter.WriteReportAndCommit(
+            reportsDir,
+            DateTimeOffset.Now,
+            scanResult.Messages,
+            scanResult.FolderProgress,
+            state,
+            scanResult.PendingStateUpdates,
+            scanResult.SkippedConversations);
+    }
+    catch (Exception ex)
+    {
+        ui.WriteErrors([.. scanResult.Errors, new ScanError("report", $"Failed to write report or save state: {ex.Message}", ex)]);
+        return 1;
+    }
+
+    stopwatch.Stop();
+    var groups = Reporter.GroupBySender(scanResult.Messages);
+    ui.WriteSummary(
+        groups,
+        scanResult.Messages.Count,
+        cli.Backfill,
+        scanResult.FolderProgress,
+        skippedConversations: scanResult.SkippedConversations);
+    ui.WriteErrors(scanResult.Errors);
+    ui.WriteFooter(reportPath, stopwatch.Elapsed);
+
+    return scanResult.HadError ? 1 : 0;
 }
-catch (Exception ex)
+finally
 {
-    ui.WriteErrors([.. errors, new ScanError("report", $"Failed to write report or save state: {ex.Message}", ex)]);
-    return 1;
-}
-
-stopwatch.Stop();
-var groups = Reporter.GroupBySender(allMessages);
-ui.WriteSummary(groups, allMessages.Count, backfill, allProgress);
-ui.WriteErrors(errors);
-ui.WriteFooter(reportPath, stopwatch.Elapsed);
-
-return hadError ? 1 : 0;
-
-static void MarkAccountFoldersFailed(IScanReporter reporter, string accountName, IReadOnlyList<string> folders, Exception ex)
-{
-    foreach (var folder in folders)
-        reporter.ReportFolderFailed(accountName, folder, ex);
+    Console.CancelKeyPress -= cancelHandler;
 }
 
 static bool TryLoadAccounts(string path, ConsoleUi ui, out List<AccountConfig> accounts)

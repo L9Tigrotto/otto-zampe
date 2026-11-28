@@ -1,4 +1,5 @@
 using System.Text.Json;
+using MailKit;
 
 namespace OttoZampe;
 
@@ -8,12 +9,27 @@ public sealed class AccountConfig
     public string Provider { get; set; } = "";
     public string Username { get; set; } = "";
     public string[]? Folders { get; set; }
+    public string[]? Aliases { get; set; }
     public string? Host { get; set; }
     public int? Port { get; set; }
     public bool? UseSsl { get; set; }
 }
 
 public sealed record ServerEndpoint(string Host, int Port, bool UseSsl);
+
+public sealed record FolderEntry(
+    string FullName,
+    FolderAttributes Attributes,
+    int MessageCount);
+
+public sealed record AccountFoldersResult(
+    string Account,
+    IReadOnlyList<FolderEntry> Folders);
+
+public sealed record MultiAccountFoldersResult(
+    List<AccountFoldersResult> Accounts,
+    List<ScanError> Errors,
+    bool HadError);
 
 public sealed record ScannedMessage(
     string Account,
@@ -23,7 +39,12 @@ public sealed record ScannedMessage(
     string Subject,
     DateTimeOffset? Date,
     string? ListUnsubscribe,
-    string? ListId);
+    string? ListId,
+    ulong? GmailMessageId = null,
+    ulong? GmailThreadId = null,
+    string? MessageId = null,
+    string? InReplyTo = null,
+    string? References = null);
 
 public sealed record FolderProgress(
     string Account,
@@ -48,18 +69,154 @@ public sealed record FolderScanResult(
 public sealed record ScanOptions(
     int Limit = 2000,
     bool Backfill = false,
-    int BackfillSize = 5000);
+    int BackfillSize = 5000,
+    bool IncludeConversations = false);
 
 public sealed record AccountScanResult(
     List<ScannedMessage> Messages,
     List<FolderProgress> FolderProgress,
     List<PendingStateUpdate> PendingStateUpdates,
-    List<string> FailedFolders);
+    List<string> FailedFolders,
+    int SkippedConversations = 0);
 
 public sealed record ScanError(
     string Scope,
     string Message,
     Exception? Exception = null);
+
+public sealed record MultiAccountScanResult(
+    List<ScannedMessage> Messages,
+    List<FolderProgress> FolderProgress,
+    List<PendingStateUpdate> PendingStateUpdates,
+    List<ScanError> Errors,
+    bool HadError,
+    int SkippedConversations = 0);
+
+public sealed record CliOptions(
+    string ConfigPath,
+    int Limit,
+    bool Backfill,
+    int BackfillSize,
+    int? Parallel,
+    bool Plain,
+    bool Verbose,
+    bool ShowHelp,
+    string? SetPasswordAccount,
+    string? DeletePasswordAccount,
+    bool ListPasswords,
+    bool ListFolders,
+    string? AccountFilter,
+    bool IncludeConversations,
+    string? Error)
+{
+    public const int MaxDefaultParallelism = 6;
+
+    public static int ResolveParallelism(int? requested, int accountCount)
+    {
+        if (requested is int explicitValue)
+        {
+            if (explicitValue < 1)
+                throw new ArgumentOutOfRangeException(nameof(requested), "--parallel must be at least 1.");
+            return explicitValue;
+        }
+
+        return Math.Clamp(accountCount, 1, MaxDefaultParallelism);
+    }
+
+    public static CliOptions Parse(string[] args)
+    {
+        var configPath = "accounts.json";
+        var limit = 2000;
+        var backfill = false;
+        var backfillSize = 5000;
+        int? parallel = null;
+        var plain = false;
+        var verbose = false;
+        var showHelp = false;
+        string? setPasswordAccount = null;
+        string? deletePasswordAccount = null;
+        var listPasswords = false;
+        var listFolders = false;
+        string? accountFilter = null;
+        var includeConversations = false;
+        string? argError = null;
+
+        for (int i = 0; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "--config" when i + 1 < args.Length:
+                    configPath = args[++i];
+                    break;
+                case "--limit" when i + 1 < args.Length:
+                    if (!int.TryParse(args[++i], out limit) || limit <= 0)
+                        argError ??= "--limit must be a positive integer.";
+                    break;
+                case "--backfill":
+                    backfill = true;
+                    break;
+                case "--backfill-size" when i + 1 < args.Length:
+                    if (!int.TryParse(args[++i], out backfillSize) || backfillSize <= 0)
+                        argError ??= "--backfill-size must be a positive integer.";
+                    break;
+                case "--parallel" when i + 1 < args.Length:
+                    if (!int.TryParse(args[++i], out var parsedParallel) || parsedParallel <= 0)
+                        argError ??= "--parallel must be a positive integer.";
+                    else
+                        parallel = parsedParallel;
+                    break;
+                case "--plain":
+                    plain = true;
+                    break;
+                case "--verbose":
+                    verbose = true;
+                    break;
+                case "--set-password" when i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal):
+                    setPasswordAccount = args[++i];
+                    break;
+                case "--delete-password" when i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal):
+                    deletePasswordAccount = args[++i];
+                    break;
+                case "--list-passwords":
+                    listPasswords = true;
+                    break;
+                case "--list-folders":
+                    listFolders = true;
+                    break;
+                case "--account" when i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal):
+                    accountFilter = args[++i];
+                    break;
+                case "--include-conversations":
+                    includeConversations = true;
+                    break;
+                case "-h":
+                case "--help":
+                    showHelp = true;
+                    break;
+                default:
+                    argError ??= $"Unknown or incomplete argument: {args[i]}";
+                    break;
+            }
+        }
+
+        return new CliOptions(
+            configPath,
+            limit,
+            backfill,
+            backfillSize,
+            parallel,
+            plain,
+            verbose,
+            showHelp,
+            setPasswordAccount,
+            deletePasswordAccount,
+            listPasswords,
+            listFolders,
+            accountFilter,
+            includeConversations,
+            argError);
+    }
+}
 
 public interface IScanReporter
 {
@@ -124,6 +281,10 @@ public static class ConfigLoader
 
             if (account.Folders.Length == 0)
                 account.Folders = ["INBOX"];
+
+            account.Aliases = account.Aliases is { Length: > 0 }
+                ? account.Aliases.Where(a => !string.IsNullOrWhiteSpace(a)).Select(a => a.Trim()).ToArray()
+                : null;
 
             _ = ResolveEndpoint(account);
         }
