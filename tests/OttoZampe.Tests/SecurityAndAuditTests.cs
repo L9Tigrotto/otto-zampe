@@ -668,6 +668,28 @@ public class SecurityAndAuditTests
     }
 
     [Fact]
+    public void Sanitizer_KeepsOneEmojiPresentationSelectorAfterEmojiButDropsSmugglingRuns()
+    {
+        // A normal emoji with its presentation selector keeps its look.
+        Assert.Equal("✈️ go", ConsoleUi.SanitizeForTerminal("✈️ go"));
+        Assert.Equal("1️⃣", ConsoleUi.SanitizeForTerminal("1️⃣"));
+
+        // A run of selectors after an emoji (hidden bytes) collapses to a single one.
+        Assert.Equal("✈️", ConsoleUi.SanitizeForTerminal("✈️️️︀︁︎"));
+        Assert.Equal("✈", ConsoleUi.SanitizeForTerminal("✈" + string.Concat(Enumerable.Range(0xE0100, 40).Select(cp => new Rune(cp).ToString()))));
+
+        // Selectors after letters, spaces or at the start are dropped.
+        Assert.Equal("a b", ConsoleUi.SanitizeForTerminal("a️ ️b"));
+        Assert.Equal("x", ConsoleUi.SanitizeForTerminal("️x"));
+
+        // At most 8 kept per string, so one bit per emoji cannot carry a message.
+        var many = string.Concat(Enumerable.Repeat("✈️", 20));
+        var cleaned = ConsoleUi.SanitizeForTerminal(many);
+        Assert.Equal(8, cleaned.Count(ch => ch == '️'));
+        Assert.Equal(20, cleaned.Count(ch => ch == '✈'));
+    }
+
+    [Fact]
     public void Sanitizer_LimitsCombiningMarksToAtMostTwoPerBaseCharacter()
     {
         // Up to 2 NonSpacingMarks kept; 3rd+ dropped.

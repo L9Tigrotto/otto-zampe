@@ -126,6 +126,8 @@ public sealed class ConsoleUi
         return new ConsoleUi(outConsole, errConsole, plain, verbose, Console.Out, Console.Error);
     }
 
+    private const int MaxEmojiSelectorsPerString = 8;
+
     private static bool IsDroppedInvisibleCodePoint(int v) =>
         v is (>= 0xFE00 and <= 0xFE0F)
             or (>= 0xE0100 and <= 0xE01EF)
@@ -147,6 +149,9 @@ public sealed class ConsoleUi
         Span<char> buf = stackalloc char[2];
         int combiningRun = 0;
         bool hasBase = false;
+        bool emojiBase = false;
+        bool selectorUsed = false;
+        int selectorTotal = 0;
         foreach (var r in value.EnumerateRunes())
         {
             if (r.Value is '\r' or '\n' or '\t')
@@ -154,6 +159,22 @@ public sealed class ConsoleUi
                 sb.Append(' ');
                 combiningRun = 0;
                 hasBase = false;
+                emojiBase = false;
+                selectorUsed = false;
+                continue;
+            }
+
+            // Keep the normal emoji presentation selector (U+FE0F) so emoji look right, but only
+            // one directly after an emoji-like base and at most a few per string: long runs or
+            // selectors after letters are the "hidden bytes in emoji" trick.
+            if (r.Value == 0xFE0F)
+            {
+                if (emojiBase && !selectorUsed && selectorTotal < MaxEmojiSelectorsPerString)
+                {
+                    selectorUsed = true;
+                    selectorTotal++;
+                    sb.Append('️');
+                }
                 continue;
             }
 
@@ -181,6 +202,10 @@ public sealed class ConsoleUi
             {
                 combiningRun = 0;
                 hasBase = c is not UnicodeCategory.SpaceSeparator;
+                emojiBase = c is UnicodeCategory.OtherSymbol
+                    || r.Value is '#' or '*'
+                    || (r.Value is >= '0' and <= '9');
+                selectorUsed = false;
             }
 
             var written = r.EncodeToUtf16(buf);
