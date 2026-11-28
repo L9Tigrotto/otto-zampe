@@ -1,7 +1,7 @@
 # Prompt for an AI coding agent (Antigravity, Claude Code, Hermes, ...)
 
 Copy the text below into the agent. Replace `<REPO>` with the full path of this repository
-(for example `D:\Projects\otto-zampe`). If your agent's UI supports command permission settings,
+(for example `C:\path\to\otto-zampe`). If your agent's UI supports command permission settings,
 allow ONLY the launcher command pattern (`<REPO>\scripts\ottozampe-agent.cmd *`) and keep manual
 approval enabled for every other shell command and file access.
 

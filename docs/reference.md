@@ -105,7 +105,7 @@ OttoZampe logs which source was used (`credential manager` or `env var`) and nev
 Store an account password once (requires an interactive terminal, prompts without echo, and strips spaces automatically for `gmail` accounts so Gmail App Passwords can be pasted directly; spaces are preserved for all other providers, consistently across Credential Manager and env-var paths):
 
 ```powershell
-dotnet run --project src/OttoZampe -- --set-password leo
+dotnet run --project src/OttoZampe -- --set-password main
 ```
 
 Check which configured accounts have a stored credential (`yes`/`no`, never prints secrets):
@@ -117,7 +117,7 @@ dotnet run --project src/OttoZampe -- --list-passwords
 Remove a stored credential (also requires an interactive terminal):
 
 ```powershell
-dotnet run --project src/OttoZampe -- --delete-password leo
+dotnet run --project src/OttoZampe -- --delete-password main
 ```
 
 Security note: credentials are stored encrypted by Windows Credential Manager for the current user (`CRED_PERSIST_LOCAL_MACHINE`, user-scoped on this machine). Any process running as that Windows user can read them. You can revoke Gmail App Passwords at any time at https://myaccount.google.com/apppasswords.

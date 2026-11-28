@@ -914,12 +914,12 @@ public class OttoZampeTests
     public void PasswordResolver_StoreWinsOverEnvVar()
     {
         var store = new FakeCredentialStore();
-        const string binding = "imap.gmail.com|993|leo@example.com";
-        store.Set("leo", "from-store", binding);
-        var env = new Dictionary<string, string> { ["OTTOZAMPE_PASS_LEO"] = "from-env" };
+        const string binding = "imap.gmail.com|993|main@example.com";
+        store.Set("main", "from-store", binding);
+        var env = new Dictionary<string, string> { ["OTTOZAMPE_PASS_MAIN"] = "from-env" };
         var resolver = new PasswordResolver(store, name => env.GetValueOrDefault(name));
 
-        var result = resolver.Resolve("leo", expectedBinding: binding);
+        var result = resolver.Resolve("main", expectedBinding: binding);
 
         Assert.NotNull(result.Resolved);
         Assert.Null(result.ErrorMessage);
@@ -931,13 +931,13 @@ public class OttoZampeTests
     [Fact]
     public void PasswordResolver_FallsBackToEnvVar_WhenStoreEmptyOrUnavailable()
     {
-        var env = new Dictionary<string, string> { ["OTTOZAMPE_PASS_LEO"] = "from-env" };
-        const string binding = "imap.gmail.com|993|leo@example.com";
+        var env = new Dictionary<string, string> { ["OTTOZAMPE_PASS_MAIN"] = "from-env" };
+        const string binding = "imap.gmail.com|993|main@example.com";
 
         // Store available, no entry for account -> falls back to env var.
         var emptyStore = new FakeCredentialStore(isAvailable: true);
         var resolver1 = new PasswordResolver(emptyStore, name => env.GetValueOrDefault(name));
-        var r1 = resolver1.Resolve("leo", expectedBinding: binding);
+        var r1 = resolver1.Resolve("main", expectedBinding: binding);
         Assert.NotNull(r1.Resolved);
         Assert.Equal("from-env", r1.Resolved.Password);
         Assert.Equal(PasswordSource.EnvironmentVariable, r1.Resolved.Source);
@@ -945,13 +945,13 @@ public class OttoZampeTests
 
         // Store unavailable (non-Windows) -> ignores store, falls back to env var.
         var unavailableStore = new FakeCredentialStore(isAvailable: false);
-        unavailableStore.Set("leo", "ignored", binding);
+        unavailableStore.Set("main", "ignored", binding);
         var resolver2 = new PasswordResolver(unavailableStore, name => env.GetValueOrDefault(name));
-        var r2 = resolver2.Resolve("leo", expectedBinding: binding);
+        var r2 = resolver2.Resolve("main", expectedBinding: binding);
         Assert.NotNull(r2.Resolved);
         Assert.Equal("from-env", r2.Resolved.Password);
         Assert.Equal(PasswordSource.EnvironmentVariable, r2.Resolved.Source);
-        Assert.False(resolver2.HasStoredPassword("leo"));
+        Assert.False(resolver2.HasStoredPassword("main"));
     }
 
     [Fact]
@@ -960,37 +960,37 @@ public class OttoZampeTests
         var store = new FakeCredentialStore();
         var resolver = new PasswordResolver(store, _ => null);
 
-        var result = resolver.Resolve("Leo", expectedBinding: "imap.gmail.com|993|leo@example.com");
+        var result = resolver.Resolve("Main", expectedBinding: "imap.gmail.com|993|main@example.com");
 
         Assert.Null(result.Resolved);
         Assert.NotNull(result.ErrorMessage);
-        Assert.Contains("--set-password leo", result.ErrorMessage);
-        Assert.Contains("OTTOZAMPE_PASS_LEO", result.ErrorMessage);
+        Assert.Contains("--set-password main", result.ErrorMessage);
+        Assert.Contains("OTTOZAMPE_PASS_MAIN", result.ErrorMessage);
     }
 
     [Fact]
     public void PasswordResolver_NormalizesAccountName_ForTargetStoreEnvAndDelete()
     {
-        Assert.Equal("otto-zampe:leo", PasswordResolver.TargetName("  Leo  "));
+        Assert.Equal("otto-zampe:main", PasswordResolver.TargetName("  Main  "));
 
         var store = new FakeCredentialStore();
         var env = new Dictionary<string, string>();
         var resolver = new PasswordResolver(store, name => env.GetValueOrDefault(name));
-        const string binding = "imap.gmail.com|993|leo@example.com";
+        const string binding = "imap.gmail.com|993|main@example.com";
 
-        resolver.StorePassword("  Leo ", "secret123", binding: " IMAP.GMAIL.COM|993|LEO@example.com ");
+        resolver.StorePassword("  Main ", "secret123", binding: " IMAP.GMAIL.COM|993|MAIN@example.com ");
 
-        Assert.True(resolver.HasStoredPassword("LEO"));
-        var resolved = resolver.Resolve("LeO", expectedBinding: binding);
+        Assert.True(resolver.HasStoredPassword("MAIN"));
+        var resolved = resolver.Resolve("MaiN", expectedBinding: binding);
         Assert.NotNull(resolved.Resolved);
         Assert.Equal("secret123", resolved.Resolved.Password);
 
-        Assert.True(resolver.DeletePassword("  LEO  "));
-        Assert.False(resolver.DeletePassword("leo"));
-        Assert.False(resolver.HasStoredPassword("leo"));
+        Assert.True(resolver.DeletePassword("  MAIN  "));
+        Assert.False(resolver.DeletePassword("main"));
+        Assert.False(resolver.HasStoredPassword("main"));
 
-        env["OTTOZAMPE_PASS_LEO"] = "env-secret";
-        var fromEnv = resolver.Resolve("  LeO ", expectedBinding: binding);
+        env["OTTOZAMPE_PASS_MAIN"] = "env-secret";
+        var fromEnv = resolver.Resolve("  MaiN ", expectedBinding: binding);
         Assert.NotNull(fromEnv.Resolved);
         Assert.Equal("env-secret", fromEnv.Resolved.Password);
         Assert.Equal(PasswordSource.EnvironmentVariable, fromEnv.Resolved.Source);
@@ -1008,12 +1008,12 @@ public class OttoZampeTests
             ["OTTOZAMPE_PASS_CUSTOMENV"] = "my pass phrase"
         };
         var resolver = new PasswordResolver(store, name => env.GetValueOrDefault(name));
-        const string gmailBinding = "imap.gmail.com|993|leo@example.com";
+        const string gmailBinding = "imap.gmail.com|993|main@example.com";
         const string customBinding = "imap.example.com|993|work@example.com";
 
         // Gmail strips spaces on store and env var.
-        resolver.StorePassword("leo", "abcd efgh ijkl mnop", provider: "gmail", binding: gmailBinding);
-        Assert.Equal("abcdefghijklmnop", resolver.Resolve("leo", provider: "gmail", expectedBinding: gmailBinding).Resolved!.Password);
+        resolver.StorePassword("main", "abcd efgh ijkl mnop", provider: "gmail", binding: gmailBinding);
+        Assert.Equal("abcdefghijklmnop", resolver.Resolve("main", provider: "gmail", expectedBinding: gmailBinding).Resolved!.Password);
         Assert.Equal("abcdefghijklmnop", resolver.Resolve("gmailenv", provider: "gmail", expectedBinding: gmailBinding).Resolved!.Password);
 
         // Non-Gmail providers preserve spaces on store and env var.
@@ -1021,7 +1021,7 @@ public class OttoZampeTests
         Assert.Equal("my pass phrase", resolver.Resolve("work", provider: "custom", expectedBinding: customBinding).Resolved!.Password);
         Assert.Equal("my pass phrase", resolver.Resolve("customenv", provider: "outlook", expectedBinding: customBinding).Resolved!.Password);
 
-        Assert.Throws<ArgumentException>(() => resolver.StorePassword("leo", "   ", provider: "gmail", binding: gmailBinding));
+        Assert.Throws<ArgumentException>(() => resolver.StorePassword("main", "   ", provider: "gmail", binding: gmailBinding));
         Assert.Throws<ArgumentException>(() => resolver.StorePassword("work", "   ", provider: "custom", binding: customBinding));
         Assert.Throws<ArgumentException>(() => PasswordResolver.NormalizeAccountName("   "));
     }
@@ -1158,7 +1158,7 @@ public class OttoZampeTests
         ui.WriteHeader(accounts, backfill: true);
         ui.WriteSummary(groups, totalMessages: 45, backfill: true, progress);
         ui.WritePasswordList([("acc[1]", true), ("other", false)]);
-        ui.WriteFooter(@"D:\reports\2026-11-27.md", TimeSpan.FromSeconds(12.34));
+        ui.WriteFooter(@"C:\reports\2026-11-27.md", TimeSpan.FromSeconds(12.34));
 
         var renderedOut = outWriter.ToString();
         Assert.Contains("otto-zampe", renderedOut);
@@ -1169,7 +1169,7 @@ public class OttoZampeTests
         Assert.Contains("yes", renderedOut);
         Assert.Contains("no", renderedOut);
         Assert.Contains("scanned 40000 of 120000", renderedOut);
-        Assert.Contains(@"D:\reports\2026-11-27.md", renderedOut);
+        Assert.Contains(@"C:\reports\2026-11-27.md", renderedOut);
         Assert.Contains("done in 12.3s", renderedOut);
         // ASCII fallback when Unicode=false should not emit box-drawing characters.
         Assert.DoesNotContain("╭", renderedOut);

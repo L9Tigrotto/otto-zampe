@@ -130,7 +130,7 @@ Place an optional `cleanup-policy.json` next to `accounts.json` (gitignored; cop
 | `max_important_share` | `0.10` | Maximum fraction of messages with `\Important` (`0.0`..`1.0`) |
 | `max_conversation_messages` | `0` | Maximum conversation messages for an eligible sender (integer >= 0) |
 | `max_transactional_messages` | `0` | Maximum transactional-looking subjects for an eligible sender (integer >= 0) |
-| `protected_domains` | built-in list | Case-insensitive domain suffixes (e.g. `gov`, `gov.it`, `edu`, `edu.it`, `unipi.it`, `inps.it`, `agenziaentrate.gov.it`, `poste.it`, `paypal.com`, `paypal.it`, `stripe.com`, `revolut.com`, `wise.com`, `intesasanpaolo.com`, `ubibanca.it`, `accounts.google.com`, `google.com`, `steampowered.com`) and substrings (`bank`, `banca`, `bnl`, `unicredit`, `fineco`) |
+| `protected_domains` | built-in list | Case-insensitive domain suffixes (e.g. `gov`, `gov.it`, `edu`, `edu.it`, `inps.it`, `agenziaentrate.gov.it`, `poste.it`, `paypal.com`, `paypal.it`, `stripe.com`, `accounts.google.com`, `google.com`, `steampowered.com`) and substrings (`bank`, `banca`) |
 | `protected_senders` | `[]` | Exact normalized email addresses that are never eligible |
 
 ## Gmail behaviours NOT verified against a real server

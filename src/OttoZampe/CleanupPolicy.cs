@@ -49,25 +49,17 @@ public sealed record CleanupPolicy(
         "gov.it",
         "edu",
         "edu.it",
-        "unipi.it",
         "inps.it",
         "agenziaentrate.gov.it",
         "poste.it",
         "paypal.com",
         "paypal.it",
         "stripe.com",
-        "revolut.com",
-        "wise.com",
-        "intesasanpaolo.com",
-        "ubibanca.it",
         "accounts.google.com",
         "google.com",
         "steampowered.com",
         "bank",
-        "banca",
-        "bnl",
-        "unicredit",
-        "fineco"
+        "banca"
     ];
 
     public static readonly CleanupPolicy Default = new(

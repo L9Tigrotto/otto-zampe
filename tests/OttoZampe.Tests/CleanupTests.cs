@@ -372,27 +372,21 @@ public class CleanupTests
         string[] protectedAddresses =
         [
             "alerts@irs.gov",
-            "pec@comune.pisa.gov.it",
+            "pec@comune.example.gov.it",
             "info@mit.edu",
-            "segreteria@unipi.it",
+            "segreteria@ateneo.edu.it",
             "avvisi@inps.it",
             "fisco@agenziaentrate.gov.it",
             "servizi@poste.it",
             "service@mail.paypal.com",
             "noreply@paypal.it",
             "receipts@stripe.com",
-            "help@revolut.com",
-            "notify@wise.com",
-            "clienti@intesasanpaolo.com",
-            "info@ubibanca.it",
             "no-reply@accounts.google.com",
             "security@google.com",
             "noreply@steampowered.com",
             "promo@mybank.com",
-            "promo@bancasella.it",
-            "promo@bnlmail.it",
-            "promo@unicreditgroup.eu",
-            "promo@fineco.it"
+            "promo@bancaexample.it",
+            "promo@examplebank.it"
         ];
         foreach (var addr in protectedAddresses)
         {
@@ -455,7 +449,7 @@ public class CleanupTests
         }
 
         // Protected domain and protected sender still block human-approved junk (and report only 'protected').
-        foreach (var protectedAddr in new[] { "promo@paypal.com", "alerts@comune.pisa.gov.it", "promo@mybank.com", "vip@shop.example" })
+        foreach (var protectedAddr in new[] { "promo@paypal.com", "alerts@comune.example.gov.it", "promo@mybank.com", "vip@shop.example" })
         {
             var protHuman = CleanupGate.EvaluateSender(
                 new SenderGateMetrics(protectedAddr, 2, 0, 2, 1, 1, humanJunk with { SenderAddress = protectedAddr }),
