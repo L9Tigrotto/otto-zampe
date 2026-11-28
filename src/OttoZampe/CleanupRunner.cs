@@ -11,7 +11,8 @@ public sealed record ApplyOptions(
     string AccountName,
     string? SenderFilter = null,
     int? Limit = null,
-    bool DryRun = false);
+    bool DryRun = false,
+    bool ThoroughThreads = false);
 
 public sealed record ActionSenderBreakdownRow(
     string Sender,
@@ -76,6 +77,9 @@ public static class CleanupRunner
     public const int FetchChunkSize = 200;
     public const int LabelBatchSize = 500;
     public const int SearchDelayInterval = 50;
+    public const int NewMailFetchChunkSize = 500;
+    public const string SlowThreadCheckNotice =
+        "This plan has no scan snapshot (made by an older build, or with an incomplete backfill), so each candidate thread needs its own IMAP search; this can take many minutes. Run --plan again for a much faster apply.";
     public static readonly TimeSpan DefaultBatchDelay = TimeSpan.FromMilliseconds(250);
 
     public static string FormatRunLabel(DateTimeOffset nowUtc) =>
@@ -91,8 +95,12 @@ public static class CleanupRunner
         DateTimeOffset? nowUtc = null,
         TimeSpan? batchDelay = null,
         CancellationToken cancellationToken = default,
-        CleanupPolicy? currentPolicy = null)
+        CleanupPolicy? currentPolicy = null,
+        Action<string>? onProgress = null,
+        Action<string>? onNotice = null)
     {
+        var progress = onProgress ?? (_ => { });
+        var notice = onNotice ?? progress;
         if (options.Limit is int lim && lim < 1)
             throw new ArgumentOutOfRangeException(nameof(options), "--limit must be a positive integer.");
 
@@ -191,6 +199,7 @@ public static class CleanupRunner
                 pending.Add(pm);
         }
 
+        progress($"Connecting to {account.Name} and opening {targetFolder}...");
         var liveUidValidity = await labeler.OpenFolderReadWriteAsync(targetFolder, cancellationToken);
         if (liveUidValidity != expectedUidValidity)
         {
@@ -198,10 +207,42 @@ public static class CleanupRunner
                 $"UIDVALIDITY mismatch for '{account.Name}/{targetFolder}': plan has {expectedUidValidity}, server has {liveUidValidity}. Aborting account; rescan and create a new plan.");
         }
 
+        progress($"Opened {targetFolder} (UIDVALIDITY {liveUidValidity} matches the plan).");
+
+        // Fast thread check: one search for UIDs above the plan snapshot replaces one search per thread.
+        HashSet<ulong>? threadsWithNewMail = null;
+        if (pending.Count > 0)
+        {
+            var snapshots = accountPlanMessages.Select(m => m.SnapshotLastUid).Distinct().ToList();
+            uint? snapshotLastUid = snapshots.Count == 1 ? snapshots[0] : null;
+            if (options.ThoroughThreads)
+            {
+                progress("--thorough-threads: checking each candidate thread with its own IMAP search (slow).");
+            }
+            else if (snapshotLastUid is not uint snapshot)
+            {
+                notice(SlowThreadCheckNotice);
+            }
+            else
+            {
+                threadsWithNewMail = await CollectThreadsWithNewMailAsync(labeler, targetFolder, snapshot, progress, cancellationToken);
+                if (threadsWithNewMail is null)
+                    notice("A message that arrived after the plan has no Gmail thread id; falling back to the slower per-thread search.");
+            }
+        }
+
         var liveByUid = new Dictionary<uint, LiveMessageMetadata>();
         var threadSafetyCache = new Dictionary<ulong, bool>();
         var readyToLabel = new List<PlanMessageRecord>();
         int threadSearchesRun = 0;
+        int fetchedPlanned = 0;
+        int fetchReportStep = Math.Max(FetchChunkSize, pending.Count / 10);
+        int nextFetchReport = fetchReportStep;
+        int expectedThreadSearches = pending.Select(m => m.GmThreadId).Distinct().Count();
+        int threadReportStep = Math.Max(SearchDelayInterval, expectedThreadSearches / 10);
+
+        if (pending.Count > 0)
+            progress($"Fetching live metadata for {pending.Count} planned message(s)...");
 
         for (int offset = 0; offset < pending.Count; offset += FetchChunkSize)
         {
@@ -215,6 +256,13 @@ public static class CleanupRunner
 
             foreach (var meta in fetched)
                 liveByUid[meta.Uid] = meta;
+
+            fetchedPlanned += chunk.Count;
+            if (fetchedPlanned >= nextFetchReport || fetchedPlanned == pending.Count)
+            {
+                progress($"Live metadata: {fetchedPlanned}/{pending.Count}");
+                nextFetchReport = fetchedPlanned + fetchReportStep;
+            }
 
             foreach (var pm in chunk)
             {
@@ -236,13 +284,21 @@ public static class CleanupRunner
                 }
 
                 var liveTid = live.GmailThreadId!.Value;
-                if (!threadSafetyCache.TryGetValue(liveTid, out var threadSafe))
+                bool threadSafe;
+                if (threadsWithNewMail is not null)
+                {
+                    // Any post-snapshot arrival joins the thread as an unplanned UID, exactly what the per-thread search rejects.
+                    threadSafe = !threadsWithNewMail.Contains(liveTid);
+                }
+                else if (!threadSafetyCache.TryGetValue(liveTid, out threadSafe))
                 {
                     if (threadSearchesRun > 0 && threadSearchesRun % SearchDelayInterval == 0 && delay > TimeSpan.Zero)
                         await Task.Delay(delay, cancellationToken);
 
                     var liveThreadUids = await labeler.SearchThreadUidsAsync(liveTid, cancellationToken);
                     threadSearchesRun++;
+                    if (threadSearchesRun % threadReportStep == 0)
+                        progress($"Per-thread check: {threadSearchesRun}/~{expectedThreadSearches} thread(s) searched");
 
                     // Every live UID in the thread must belong to this sender's planned UIDs (no replies or extra copies).
                     threadSafe = liveThreadUids.Count > 0
@@ -367,6 +423,46 @@ public static class CleanupRunner
             SkippedByReason: orderedSkipped,
             DryRun: false,
             Aborted: false);
+    }
+
+    // Returns the thread ids of messages with UID > snapshot, or null when one lacks a thread id (caller falls back).
+    private static async Task<HashSet<ulong>?> CollectThreadsWithNewMailAsync(
+        IMessageLabeler labeler,
+        string folder,
+        uint snapshotLastUid,
+        Action<string> progress,
+        CancellationToken cancellationToken)
+    {
+        var threads = new HashSet<ulong>();
+        if (snapshotLastUid == uint.MaxValue)
+            return threads;
+
+        progress($"Checking threads: searching {folder} for messages newer than the plan (UID > {snapshotLastUid})...");
+        var matched = await labeler.SearchUidsFromAsync(snapshotLastUid + 1, cancellationToken);
+        // Filter client-side: IMAP 'N:*' returns the highest UID even when N is above it.
+        var newUids = matched.Where(uid => uid > snapshotLastUid).Distinct().OrderBy(uid => uid).ToList();
+        progress($"Checking threads: new messages since the plan: {newUids.Count}");
+
+        for (int offset = 0; offset < newUids.Count; offset += NewMailFetchChunkSize)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var chunk = newUids.GetRange(offset, Math.Min(NewMailFetchChunkSize, newUids.Count - offset));
+            var fetched = await labeler.FetchMetadataAsync(chunk, cancellationToken);
+            foreach (var meta in fetched)
+            {
+                if (meta.Uid <= snapshotLastUid)
+                    continue;
+                if (meta.GmailThreadId is not ulong tid || tid == 0)
+                    return null;
+                threads.Add(tid);
+            }
+
+            if (newUids.Count > NewMailFetchChunkSize)
+                progress($"Checking threads: fetched {offset + chunk.Count}/{newUids.Count} new message(s)");
+        }
+
+        progress($"Checking threads: {threads.Count} thread(s) received new mail; planned messages in them will be skipped.");
+        return threads;
     }
 
     public static async Task<UndoResult> UndoAsync(

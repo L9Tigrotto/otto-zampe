@@ -543,7 +543,7 @@ public sealed class ConsoleUi
             _plainOut.WriteLine("  dotnet run --project src/OttoZampe -- --set-verdict <sender_address> <keep|junk|unsure|mixed> [--note \"text\"] [--force] [--config accounts.json] [--plain]");
             _plainOut.WriteLine("  dotnet run --project src/OttoZampe -- --import-verdicts <file.csv> [--dry-run] [--approve] [--overwrite-human] [--force] [--config accounts.json] [--plain]");
             _plainOut.WriteLine("  dotnet run --project src/OttoZampe -- --plan [--account <name>] [--min-age-days 30] [--top N] [--allow-incomplete-backfill] [--format table|compact|json] [--config accounts.json] [--plain]");
-            _plainOut.WriteLine("  dotnet run --project src/OttoZampe -- --apply <plan_id> --account <name> [--sender <address>] [--limit N] [--dry-run] [--config accounts.json] [--plain]");
+            _plainOut.WriteLine("  dotnet run --project src/OttoZampe -- --apply <plan_id> --account <name> [--sender <address>] [--limit N] [--dry-run] [--thorough-threads] [--config accounts.json] [--plain]");
             _plainOut.WriteLine("  dotnet run --project src/OttoZampe -- --undo <run_id> [--account <name>] [--config accounts.json] [--plain]");
             _plainOut.WriteLine("  dotnet run --project src/OttoZampe -- --agent <command> (or OTTOZAMPE_AGENT=1; allows --schema, --query, --summary, --evidence, --help)");
             _plainOut.WriteLine("  dotnet run --project src/OttoZampe -- --set-password <account> [--config accounts.json] [--plain]");
@@ -554,6 +554,7 @@ public sealed class ConsoleUi
             _plainOut.WriteLine("  --sender applies only to --apply; --approve and --overwrite-human apply only to --import-verdicts; --dry-run applies only to --import-verdicts and --apply.");
             _plainOut.WriteLine("  --limit caps newest messages per folder on a first scan (default 2000), or caps messages to label in --apply.");
             _plainOut.WriteLine("  --apply --dry-run still requires an interactive terminal and stored password because it fetches live IMAP metadata.");
+            _plainOut.WriteLine("  --thorough-threads (apply only) checks every candidate thread with its own IMAP search instead of one search for mail newer than the plan; much slower.");
             return;
         }
 
@@ -569,7 +570,7 @@ public sealed class ConsoleUi
             "  dotnet run --project src/OttoZampe -- --set-verdict <sender_address> <keep|junk|unsure|mixed> [[--note \"text\"]] [[--force]] [[--config accounts.json]] [[--plain]]\n" +
             "  dotnet run --project src/OttoZampe -- --import-verdicts <file.csv> [[--dry-run]] [[--approve]] [[--overwrite-human]] [[--force]] [[--config accounts.json]] [[--plain]]\n" +
             "  dotnet run --project src/OttoZampe -- --plan [[--account <name>]] [[--min-age-days 30]] [[--top N]] [[--allow-incomplete-backfill]] [[--format table|compact|json]] [[--config accounts.json]] [[--plain]]\n" +
-            "  dotnet run --project src/OttoZampe -- --apply <plan_id> --account <name> [[--sender <address>]] [[--limit N]] [[--dry-run]] [[--config accounts.json]] [[--plain]]\n" +
+            "  dotnet run --project src/OttoZampe -- --apply <plan_id> --account <name> [[--sender <address>]] [[--limit N]] [[--dry-run]] [[--thorough-threads]] [[--config accounts.json]] [[--plain]]\n" +
             "  dotnet run --project src/OttoZampe -- --undo <run_id> [[--account <name>]] [[--config accounts.json]] [[--plain]]\n" +
             "  dotnet run --project src/OttoZampe -- --agent <command> (or OTTOZAMPE_AGENT=1; allows --schema, --query, --summary, --evidence, --help)\n" +
             "  dotnet run --project src/OttoZampe -- --set-password <account> [[--config accounts.json]] [[--plain]]\n" +
@@ -579,7 +580,8 @@ public sealed class ConsoleUi
             "[bold]Notes:[/]\n" +
             "  [dim]--sender applies only to --apply; --approve and --overwrite-human apply only to --import-verdicts; --dry-run applies only to --import-verdicts and --apply.[/]\n" +
             "  [dim]--limit caps newest messages per folder on a first scan (default 2000), or caps messages to label in --apply.[/]\n" +
-            "  [dim]--apply --dry-run still requires an interactive terminal and stored password because it fetches live IMAP metadata.[/]"))
+            "  [dim]--apply --dry-run still requires an interactive terminal and stored password because it fetches live IMAP metadata.[/]\n" +
+            "  [dim]--thorough-threads (apply only) checks every candidate thread with its own IMAP search instead of one search for mail newer than the plan; much slower.[/]"))
         {
             Border = PanelBorder(_out),
             UseSafeBorder = true,

@@ -20,6 +20,8 @@ public interface IMessageLabeler : IAsyncDisposable
     Task<IReadOnlyList<LiveMessageMetadata>> FetchMetadataAsync(IReadOnlyList<uint> uids, CancellationToken cancellationToken = default);
     Task<IReadOnlyList<uint>> SearchThreadUidsAsync(ulong gmailThreadId, CancellationToken cancellationToken = default);
     Task<IReadOnlyList<uint>> SearchMessageIdUidsAsync(ulong gmailMessageId, CancellationToken cancellationToken = default);
+    // UID SEARCH UID <minUid>:*; like any IMAP 'N:*' range it may also return the highest UID below minUid.
+    Task<IReadOnlyList<uint>> SearchUidsFromAsync(uint minUid, CancellationToken cancellationToken = default);
     Task EnsureLabelExistsAsync(string labelName, CancellationToken cancellationToken = default);
     Task AddLabelAsync(IReadOnlyList<uint> uids, string labelName, CancellationToken cancellationToken = default);
     Task RemoveLabelAsync(IReadOnlyList<uint> uids, string labelName, CancellationToken cancellationToken = default);
@@ -100,6 +102,16 @@ public sealed class GmailLabeler(AccountConfig account, string password) : IMess
     {
         var folder = RequireOpenFolder();
         var matched = await folder.SearchAsync(SearchQuery.GMailMessageId(gmailMessageId), cancellationToken);
+        return matched.Select(u => u.Id).ToList();
+    }
+
+    public async Task<IReadOnlyList<uint>> SearchUidsFromAsync(
+        uint minUid,
+        CancellationToken cancellationToken = default)
+    {
+        var folder = RequireOpenFolder();
+        var range = new UniqueIdRange(new UniqueId(Math.Max(minUid, 1u)), UniqueId.MaxValue);
+        var matched = await folder.SearchAsync(SearchQuery.Uids(range), cancellationToken);
         return matched.Select(u => u.Id).ToList();
     }
 

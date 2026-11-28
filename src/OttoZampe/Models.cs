@@ -150,7 +150,8 @@ public sealed record CliOptions(
     string? UndoRunId = null,
     string? SenderFilter = null,
     bool LimitSpecified = false,
-    bool AllowIncompleteBackfill = false)
+    bool AllowIncompleteBackfill = false,
+    bool ThoroughThreads = false)
 {
     public const int MaxDefaultParallelism = 6;
     public const int DefaultQueryRows = 200;
@@ -225,6 +226,7 @@ public sealed record CliOptions(
         string? senderFilter = null;
         var limitSpecified = false;
         var allowIncompleteBackfill = false;
+        var thoroughThreads = false;
         string? argError = null;
 
         for (int i = 0; i < args.Length; i++)
@@ -405,6 +407,9 @@ public sealed record CliOptions(
                 case "--allow-incomplete-backfill":
                     allowIncompleteBackfill = true;
                     break;
+                case "--thorough-threads":
+                    thoroughThreads = true;
+                    break;
                 case "--apply" when HasValueToken(args, i + 1):
                     hasDisallowedAgentCommand = true;
                     applyPlanId = args[++i];
@@ -584,7 +589,8 @@ public sealed record CliOptions(
             undoRunId,
             senderFilter,
             limitSpecified,
-            allowIncompleteBackfill);
+            allowIncompleteBackfill,
+            thoroughThreads);
     }
 }
 

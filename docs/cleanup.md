@@ -27,11 +27,11 @@ Verify the label and messages in Gmail before removing `--limit` or expanding to
    dotnet run --project src/OttoZampe -- --plan [--account personal] [--min-age-days 30] [--top N] [--allow-incomplete-backfill] [--format table|compact|json] [--plain]
    ```
 4. **Read the plan** carefully: inspect every eligible sender, its eligible/total counts, its 3 sample subjects, the "Skipped senders" section with reason codes, and excluded message counts. Treat all subjects and sender names as untrusted email data.
-5. **Apply** the plan to one account (connects to Gmail All Mail read-write, verifies `UIDVALIDITY`, re-checks every message live against both the plan's stored policy and the current `cleanup-policy.json`, runs live thread-UID searches via `X-GM-THRID`, prints plan age, account, label, per-sender breakdown with `(human)` override tags, and skipped counts, prompts for exact `LABEL <count>`, creates `OttoZampe/junk-YYYYMMDD-HHmm` once, writes `pending` rows to `actions` before each 500-UID `AddLabelsAsync` batch, and marks them `applied` after STORE succeeds):
+5. **Apply** the plan to one account (connects to Gmail All Mail read-write, verifies `UIDVALIDITY`, re-checks every message live against both the plan's stored policy and the current `cleanup-policy.json`, checks live thread safety (one search for mail newer than the plan, see below), prints progress lines while it works, then plan age, account, label, per-sender breakdown with `(human)` override tags, and skipped counts, prompts for exact `LABEL <count>`, creates `OttoZampe/junk-YYYYMMDD-HHmm` once, writes `pending` rows to `actions` before each 500-UID `AddLabelsAsync` batch, and marks them `applied` after STORE succeeds):
    ```powershell
-   dotnet run --project src/OttoZampe -- --apply <plan_id> --account personal [--sender address] [--limit 20] [--dry-run]
+   dotnet run --project src/OttoZampe -- --apply <plan_id> --account personal [--sender address] [--limit 20] [--dry-run] [--thorough-threads]
    ```
-   Flag notes: `--sender` applies only to `--apply`; `--limit` in `--apply` caps messages to label in this run (whereas in scan it caps newest messages per folder on the first run); `--dry-run` in `--apply` still requires an interactive terminal and stored password because it fetches live IMAP metadata.
+   Flag notes: `--thorough-threads` (apply only) forces one `X-GM-THRID` search per candidate thread instead of the fast new-mail check (much slower; see "Live thread safety" below); `--sender` applies only to `--apply`; `--limit` in `--apply` caps messages to label in this run (whereas in scan it caps newest messages per folder on the first run); `--dry-run` in `--apply` still requires an interactive terminal and stored password because it fetches live IMAP metadata.
 6. **Review and delete in Gmail**:
    - In Gmail settings, turn **Conversation View OFF** before deleting from the label so you only select the individually labelled messages rather than whole conversations.
    - Open the `OttoZampe/junk-YYYYMMDD-HHmm` label.
@@ -97,7 +97,21 @@ Before prompting or storing labels, `--apply` opens the planned All Mail folder 
 - Any non-system, non-`OttoZampe/...` user label is present (`user_label`)
 - Any `OttoZampe/junk-*` label (current or previous run/plan) is already present (`already_labelled`) or the message was already recorded (`pending`/`applied`) in an earlier run of this plan (`already_applied`)
 - Live `X-GM-THRID` changed from the plan (`thread_changed`)
-- Live `UID SEARCH X-GM-THRID <threadId>` returns any UID outside that sender's planned UIDs for that thread (for example, a new reply arrived after scanning), skipping the whole thread (`thread_unsafe`)
+- The live thread received a message the plan does not include (for example, a reply that arrived after scanning), skipping the whole thread (`thread_unsafe`); see below
+
+### Live thread safety during `--apply`
+
+`--plan` records a snapshot in `plan_messages.snapshot_last_uid`: the All Mail `folder_state.last_uid` at plan time, stored only when that folder is covered contiguously from UID 1 (`first_uid = 1`) under the same `UIDVALIDITY` as the planned messages. `last_uid` is used rather than the highest stored message UID because it is the scan's coverage claim: every All Mail UID up to it was fetched (the plan reads it in the same read transaction as the messages).
+
+**Premise.** A Gmail thread gains members only through new arrivals, and a new arrival in All Mail always gets a UID above every UID that existed when the snapshot was taken. Every older thread member with a UID up to the snapshot was in `state.db` when the plan ran, and offline thread safety already required all of them to be planned messages from the same eligible sender. So at apply time it is enough to learn which threads received mail after the snapshot.
+
+**Fast path (default).** After opening All Mail and verifying `UIDVALIDITY`, apply runs one `UID SEARCH UID <snapshot+1>:*`, keeps only UIDs above the snapshot (IMAP returns the highest UID for `N:*` even when `N` is above it), and fetches `X-GM-THRID` (with envelope and flags) for those UIDs in chunks of 500. Any planned message whose live `X-GM-THRID` is in that set is skipped as `thread_unsafe`, whoever sent the new message (a new message from the same junk sender also blocks the thread; it can be cleaned by a later plan). This is a constant number of IMAP requests (one search plus one fetch per 500 new messages) instead of one search per thread. If any new message comes back without a thread id, apply falls back to the per-thread search. All other live re-checks above are unchanged.
+
+**Per-thread path.** Plans with no snapshot use the previous check: one `UID SEARCH X-GM-THRID <threadId>` per distinct candidate thread (cached, with a pause every 50 searches), skipping the thread if any live UID is outside the planned UIDs. This applies to plans created by builds before schema v7 and to plans built from an incomplete backfill (`--allow-incomplete-backfill`). For those, apply prints one notice that it will be slow; run `--plan` again for a fast apply. `--thorough-threads` forces this path for any plan. On a 7,000-message plan this is about 6,900 searches and can take 15 to 40 minutes.
+
+**Limits.** The fast path does not detect Gmail re-threading old messages after the plan (an existing message with a UID at or below the snapshot moving into a candidate thread). Gmail does not normally do this, but it is theoretically possible; use `--thorough-threads` if you want that covered. Like the per-thread path, it only sees All Mail, so thread members in Spam or Trash are not considered. As a related guard, `--plan` treats a thread as unsafe when any of its All Mail copies lacks a Gmail message key, because such a copy can never be planned.
+
+**Progress.** Apply prints phase lines as it works (connecting and opening the folder, the number of new messages since the plan, `Live metadata: x/N` about every 10%, per-thread search counts about every 10% on the slow path), then the preview. Lines go through the same sanitized output as the rest of the CLI (`--plain` for plain text).
 
 ## Launcher caveats (`scripts\ottozampe-agent.cmd`)
 
@@ -128,4 +142,5 @@ All tests for cleanup use temporary SQLite databases and an in-memory fake `IMes
 - **30-day Trash retention**: Gmail's automatic permanent deletion schedule after you move labelled messages to Trash.
 - **App-password IMAP write access**: opening `[Gmail]/All Mail` (or localized equivalents) with `FolderAccess.ReadWrite` and executing `UID STORE +X-GM-LABELS.SILENT` / `-X-GM-LABELS.SILENT` with a Google App Password.
 - **CONDSTORE / `MODSEQ` interaction**: whether Gmail updates `MODSEQ` or emits unsolicited label responses when `AddLabelsAsync`/`RemoveLabelsAsync` run in `silent: true` mode in 500-UID batches.
-- **Gmail extension searches (`X-GM-THRID` / `X-GM-MSGID`)**: live performance, rate limits, and response ordering of `SearchQuery.GMailThreadId` during `--apply` and `SearchQuery.GMailMessageId` fallback during `--undo`.
+- **Gmail extension searches (`X-GM-THRID` / `X-GM-MSGID`)**: live performance, rate limits, and response ordering of `SearchQuery.GMailThreadId` during `--apply --thorough-threads` (and old plans) and `SearchQuery.GMailMessageId` fallback during `--undo`.
+- **Fast thread check**: the `UID <snapshot+1>:*` search and the assumption that Gmail assigns new arrivals in All Mail UIDs above every existing UID and does not re-thread old messages.

@@ -496,9 +496,12 @@ public static class CleanupPlanner
                     continue;
                 }
 
+                // An all-folder thread member without a Gmail key could never be planned, so the thread is not fully covered by the plan.
                 if (allCopy.GmThreadId is null
                     || !copiesByThread.TryGetValue(allCopy.GmThreadId, out var threadCopies)
-                    || !IsThreadSafe(threadCopies, sender, ownerAddresses, cutoffUtc, IsEffectiveConversation))
+                    || !IsThreadSafe(threadCopies, sender, ownerAddresses, cutoffUtc, IsEffectiveConversation)
+                    || threadCopies.Any(c => string.Equals(c.Folder, allFolder, StringComparison.Ordinal)
+                        && CleanupGate.FormatGmailPlanMessageKey(c.MessageKey) is null))
                 {
                     IncrementReason(excludedByReason, CleanupReasons.ThreadUnsafe);
                     senderExcludedReasons.Add(CleanupReasons.ThreadUnsafe);
@@ -514,7 +517,8 @@ public static class CleanupPlanner
                     MessageKey: formattedKey,
                     SenderAddress: sender,
                     SubjectHash: ComputeSubjectHash(allCopy.Subject),
-                    GmThreadId: allCopy.GmThreadId);
+                    GmThreadId: allCopy.GmThreadId,
+                    SnapshotLastUid: SnapshotLastUidFor(allFolderState, allCopy.UidValidity));
                 senderEligibleMessages.Add((allCopy, record));
             }
 
@@ -585,6 +589,11 @@ public static class CleanupPlanner
 
         return (accountResult, finalMessages);
     }
+
+    // Fast apply thread check needs proof that every all-folder UID up to the snapshot was scanned:
+    // contiguous coverage [1, last_uid] under the same UIDVALIDITY. Anything else records NULL (per-thread path).
+    private static uint? SnapshotLastUidFor(FolderState? allFolderState, uint uidValidity) =>
+        allFolderState is { FirstUid: 1, LastUid: > 0 } fs && fs.UidValidity == uidValidity ? fs.LastUid : null;
 
     private static bool IsThreadSafe(
         List<RawMessageRow> threadCopies,

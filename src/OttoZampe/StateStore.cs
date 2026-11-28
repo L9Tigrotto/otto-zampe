@@ -28,7 +28,8 @@ public sealed record PlanMessageRecord(
     string MessageKey,
     string SenderAddress,
     string SubjectHash,
-    string? GmThreadId = null);
+    string? GmThreadId = null,
+    uint? SnapshotLastUid = null);
 
 public sealed record StoredPlanRecord(
     string PlanId,
@@ -52,7 +53,7 @@ public sealed record CleanupActionRecord(
 
 public sealed class StateStore : IDisposable
 {
-    public const int CurrentSchemaVersion = 6;
+    public const int CurrentSchemaVersion = 7;
     public const int MaxSenderAddressLength = 254;
     public const int MaxVerdictNoteLength = 200;
     public const int MaxVerdictEchoNoteLength = 80;
@@ -203,6 +204,7 @@ public sealed class StateStore : IDisposable
             sender_address TEXT NOT NULL,
             subject_hash TEXT NOT NULL,
             gm_thread_id TEXT,
+            snapshot_last_uid INTEGER NULL,
             PRIMARY KEY (plan_id, account, folder, uidvalidity, uid)
         );
 
@@ -285,6 +287,12 @@ public sealed class StateStore : IDisposable
             {
                 MigrateV5ToV6(tx, log, originalVersion: schemaVersion);
                 version = 6;
+            }
+
+            if (version < 7)
+            {
+                MigrateV6ToV7(tx, log, originalVersion: schemaVersion);
+                version = 7;
             }
 
             ExecuteSql($"PRAGMA user_version = {version};", tx);
@@ -513,6 +521,16 @@ public sealed class StateStore : IDisposable
 
         if (originalVersion >= 2)
             log.WriteLine("Schema migrated (v5 -> v6); added messages(account, gm_thread_id) index, folder_state.special_use, and pending action status (existing data preserved).");
+    }
+
+    private void MigrateV6ToV7(SqliteTransaction tx, TextWriter log, int originalVersion)
+    {
+        // Additive nullable column only; existing plans keep NULL and apply falls back to the per-thread search.
+        if (TableExists("plan_messages", tx) && !GetTableColumns("plan_messages", tx).Contains("snapshot_last_uid"))
+            ExecuteSql("ALTER TABLE plan_messages ADD COLUMN snapshot_last_uid INTEGER NULL;", tx);
+
+        if (originalVersion >= 2)
+            log.WriteLine("Schema migrated (v6 -> v7); added plan_messages.snapshot_last_uid (existing data preserved; plans made before this version apply with the slower per-thread check).");
     }
 
     public static string NormalizeFolder(string folder) =>
@@ -1242,11 +1260,11 @@ public sealed class StateStore : IDisposable
                     msgCmd.CommandText = """
                         INSERT INTO plan_messages (
                             plan_id, account, folder, uidvalidity, uid,
-                            message_key, sender_address, subject_hash, gm_thread_id
+                            message_key, sender_address, subject_hash, gm_thread_id, snapshot_last_uid
                         )
                         VALUES (
                             $plan_id, $account, $folder, $uidvalidity, $uid,
-                            $message_key, $sender_address, $subject_hash, $gm_thread_id
+                            $message_key, $sender_address, $subject_hash, $gm_thread_id, $snapshot_last_uid
                         );
                         """;
                     var pPlanId = msgCmd.Parameters.Add("$plan_id", SqliteType.Text);
@@ -1258,6 +1276,7 @@ public sealed class StateStore : IDisposable
                     var pSender = msgCmd.Parameters.Add("$sender_address", SqliteType.Text);
                     var pSubjHash = msgCmd.Parameters.Add("$subject_hash", SqliteType.Text);
                     var pThread = msgCmd.Parameters.Add("$gm_thread_id", SqliteType.Text);
+                    var pSnapshot = msgCmd.Parameters.Add("$snapshot_last_uid", SqliteType.Integer);
 
                     pPlanId.Value = plan.PlanId;
                     foreach (var m in plan.Messages)
@@ -1270,6 +1289,7 @@ public sealed class StateStore : IDisposable
                         pSender.Value = m.SenderAddress;
                         pSubjHash.Value = m.SubjectHash;
                         pThread.Value = (object?)m.GmThreadId ?? DBNull.Value;
+                        pSnapshot.Value = m.SnapshotLastUid is uint snap ? (long)snap : DBNull.Value;
                         msgCmd.ExecuteNonQuery();
                     }
                 }
@@ -1315,7 +1335,7 @@ public sealed class StateStore : IDisposable
             using (var msgCmd = _connection.CreateCommand())
             {
                 msgCmd.CommandText = """
-                    SELECT account, folder, uidvalidity, uid, message_key, sender_address, subject_hash, gm_thread_id
+                    SELECT account, folder, uidvalidity, uid, message_key, sender_address, subject_hash, gm_thread_id, snapshot_last_uid
                     FROM plan_messages
                     WHERE plan_id = $plan_id
                     ORDER BY account ASC, folder ASC, uidvalidity ASC, uid ASC;
@@ -1333,7 +1353,8 @@ public sealed class StateStore : IDisposable
                         MessageKey: reader.GetString(4),
                         SenderAddress: reader.GetString(5),
                         SubjectHash: reader.GetString(6),
-                        GmThreadId: reader.IsDBNull(7) ? null : reader.GetString(7)));
+                        GmThreadId: reader.IsDBNull(7) ? null : reader.GetString(7),
+                        SnapshotLastUid: reader.IsDBNull(8) ? null : (uint)reader.GetInt64(8)));
                 }
             }
 

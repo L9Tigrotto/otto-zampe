@@ -67,6 +67,8 @@ public class CleanupTests
         public int FetchCallCount { get; private set; }
         public int ThreadSearchCount { get; private set; }
         public int MessageIdSearchCount { get; private set; }
+        public List<uint> UidFromSearches { get; } = [];
+        public List<IReadOnlyList<uint>> FetchedBatches { get; } = [];
         public int FailAfterAddBatchIndex { get; set; } = -1;
         private int _addBatchCounter;
 
@@ -81,6 +83,7 @@ public class CleanupTests
             CancellationToken cancellationToken = default)
         {
             FetchCallCount++;
+            FetchedBatches.Add(uids.ToList());
             var list = new List<LiveMessageMetadata>();
             foreach (var uid in uids)
             {
@@ -114,6 +117,17 @@ public class CleanupTests
                 .Select(m => m.Uid)
                 .OrderBy(u => u)
                 .ToList();
+            return Task.FromResult<IReadOnlyList<uint>>(matched);
+        }
+
+        public Task<IReadOnlyList<uint>> SearchUidsFromAsync(uint minUid, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            UidFromSearches.Add(minUid);
+            var matched = LiveMessages.Keys.Where(u => u >= minUid).OrderBy(u => u).ToList();
+            // Real IMAP quirk: 'N:*' with N above the highest UID still returns the highest UID.
+            if (matched.Count == 0 && LiveMessages.Count > 0)
+                matched.Add(LiveMessages.Keys.Max());
             return Task.FromResult<IReadOnlyList<uint>>(matched);
         }
 
@@ -1914,7 +1928,7 @@ public class CleanupTests
                     ]);
             }
 
-            Assert.Equal(6L, ScalarLong(dbPath, "PRAGMA user_version;"));
+            Assert.Equal(StateStore.CurrentSchemaVersion, ScalarLong(dbPath, "PRAGMA user_version;"));
             Assert.Equal(1L, ScalarLong(dbPath, "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_messages_account_thread';"));
             Assert.Equal(1L, ScalarLong(dbPath, "SELECT COUNT(*) FROM folder_state;"));
             Assert.Equal(1L, ScalarLong(dbPath, "SELECT COUNT(*) FROM verdicts;"));
@@ -2243,6 +2257,407 @@ public class CleanupTests
             Assert.Equal(7, proc.ExitCode);
             Assert.Contains($"ARGS:\"{Path.Combine(dist, "OttoZampe.dll")}\" --agent --query \"SELECT 'a b' AS c\" --format json", stdout);
             Assert.Contains("AGENT:1", stdout);
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    private static LiveMessageMetadata LivePromo(uint uid, ulong gmMsgId, ulong threadId, string sender = "promo@shop.example", DateTimeOffset? date = null) =>
+        new(uid, gmMsgId, threadId, sender, date ?? OldDate, MessageFlags.None, ["\\Inbox"], "Weekly deals 50% off");
+
+    private static void ExecSql(string dbPath, string sql)
+    {
+        using var conn = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = dbPath, Pooling = false }.ToString());
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = sql;
+        cmd.ExecuteNonQuery();
+    }
+
+    // Threads: 7001 = UIDs 1,2; 7002 = UIDs 3,4; 7003 = UID 5. Snapshot (last_uid) = 5.
+    private static (string DbPath, AccountConfig Account, string PlanId, FakeMessageLabeler Fake) SeedFiveMessageThreadPlan(string dir)
+    {
+        var dbPath = Path.Combine(dir, "state.db");
+        var account = ConfigLoader.Load(WriteAccountsConfig(dir, "personal", "me@gmail.com"))[0];
+        ulong[] threads = [7001, 7001, 7002, 7002, 7003];
+        var fake = new FakeMessageLabeler { LiveUidValidity = 100 };
+        using (var store = new StateStore(dbPath, TextWriter.Null))
+        {
+            var msgs = new List<ScannedMessage>();
+            for (uint u = 1; u <= 5; u++)
+            {
+                msgs.Add(MakePromoMessage("personal", "promo@shop.example", u, gmMsgId: 1000UL + u, gmThreadId: threads[u - 1]));
+                fake.LiveMessages[u] = LivePromo(u, 1000UL + u, threads[u - 1]);
+            }
+            store.ApplyUpdates([new PendingStateUpdate("personal", AllFolder, 100, 1, 5, 5)], msgs);
+            store.SetVerdict("promo@shop.example", "junk", null, source: "agent");
+        }
+
+        var plan = CleanupPlanner.CreatePlan(dbPath, CleanupPolicy.Default, new PlanOptions(), NowUtc);
+        Assert.Equal(5, plan.TotalEligibleMessages);
+        return (dbPath, account, plan.PlanId!, fake);
+    }
+
+    [Fact]
+    public async Task Apply_FastThreadCheck_NewArrivalBlocksOnlyItsThread_UnrelatedMailBlocksNothing_AndIgnoresUidRangeQuirk()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var (dbPath, account, planId, fake) = SeedFiveMessageThreadPlan(dir);
+            Assert.Equal(5L, ScalarLong(dbPath, "SELECT COUNT(*) FROM plan_messages WHERE snapshot_last_uid = 5;"));
+            using var openStore = new StateStore(dbPath, TextWriter.Null, allowMigrate: false);
+
+            // No new mail: the fake answers '6:*' with UID 5 (IMAP quirk); it must not count as new or be fetched.
+            var progress = new List<string>();
+            var quiet = await CleanupRunner.ApplyAsync(
+                openStore, account, fake, new ApplyOptions(planId, "personal", DryRun: true),
+                _ => { }, _ => null, nowUtc: NowUtc, batchDelay: TimeSpan.Zero, onProgress: progress.Add);
+            Assert.Equal(5, quiet.CandidateCount);
+            Assert.False(quiet.SkippedByReason.ContainsKey(CleanupReasons.ThreadUnsafe));
+            Assert.Equal(new uint[] { 6 }, fake.UidFromSearches);
+            Assert.Equal(0, fake.ThreadSearchCount);
+            Assert.Equal(1, fake.FetchCallCount); // planned metadata only
+            Assert.Contains("Checking threads: new messages since the plan: 0", progress);
+
+            // Conservative: a new message from the SAME junk sender in thread 7001 still blocks that thread.
+            var sameSender = new FakeMessageLabeler { LiveUidValidity = 100 };
+            foreach (var kv in fake.LiveMessages)
+                sameSender.LiveMessages[kv.Key] = kv.Value;
+            sameSender.LiveMessages[12] = LivePromo(12, 9012, 7001, date: NowUtc);
+            var same = await CleanupRunner.ApplyAsync(
+                openStore, account, sameSender, new ApplyOptions(planId, "personal", DryRun: true),
+                _ => { }, _ => null, nowUtc: NowUtc, batchDelay: TimeSpan.Zero);
+            Assert.Equal(3, same.CandidateCount);
+            Assert.Equal(2, same.SkippedByReason[CleanupReasons.ThreadUnsafe]);
+
+            // Owner reply in thread 7002 and an unrelated newsletter arrive after the plan.
+            var arrivals = new FakeMessageLabeler { LiveUidValidity = 100 };
+            foreach (var kv in fake.LiveMessages)
+                arrivals.LiveMessages[kv.Key] = kv.Value;
+            arrivals.LiveMessages[10] = new LiveMessageMetadata(10, 9010, 7002, "me@gmail.com", NowUtc, MessageFlags.None, ["\\Sent"], "Re: Weekly deals");
+            arrivals.LiveMessages[11] = LivePromo(11, 9011, 424242, "other@news.example", NowUtc);
+            var blocked = await CleanupRunner.ApplyAsync(
+                openStore, account, arrivals, new ApplyOptions(planId, "personal"),
+                _ => { }, expected => expected, nowUtc: NowUtc, batchDelay: TimeSpan.Zero);
+            Assert.Equal(3, blocked.LabelledCount);
+            Assert.Equal(2, blocked.SkippedByReason[CleanupReasons.ThreadUnsafe]);
+            Assert.Equal(new uint[] { 1, 2, 5 }, arrivals.AddedBatches[0].Uids);
+            Assert.Equal(0, arrivals.ThreadSearchCount);
+            Assert.Equal(new uint[] { 10, 11 }, arrivals.FetchedBatches[0]); // only the new UIDs, fetched before planned metadata
+
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task Apply_PlanWithoutSnapshot_OrNewMailWithoutThreadId_FallsBackToPerThreadSearch_WithNotice_AndThoroughFlagForcesIt()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var (dbPath, account, planId, fake) = SeedFiveMessageThreadPlan(dir);
+            fake.LiveMessages[10] = new LiveMessageMetadata(10, 9010, 7002, "me@gmail.com", NowUtc, MessageFlags.None, ["\\Sent"], "Re: Weekly deals");
+
+            // --thorough-threads: per-thread searches (3 distinct threads), no UID-range search, same verdict.
+            using (var openStore = new StateStore(dbPath, TextWriter.Null, allowMigrate: false))
+            {
+                var thoroughProgress = new List<string>();
+                var thorough = await CleanupRunner.ApplyAsync(
+                    openStore, account, fake, new ApplyOptions(planId, "personal", DryRun: true, ThoroughThreads: true),
+                    _ => { }, _ => null, nowUtc: NowUtc, batchDelay: TimeSpan.Zero, onProgress: thoroughProgress.Add);
+                Assert.Equal(3, thorough.CandidateCount);
+                Assert.Equal(2, thorough.SkippedByReason[CleanupReasons.ThreadUnsafe]);
+                Assert.Equal(3, fake.ThreadSearchCount);
+                Assert.Empty(fake.UidFromSearches);
+                Assert.Contains(thoroughProgress, l => l.Contains("--thorough-threads", StringComparison.Ordinal));
+            }
+
+            // New mail whose thread id is missing: fail closed to the per-thread path with a notice.
+            var noTid = new FakeMessageLabeler { LiveUidValidity = 100 };
+            foreach (var kv in fake.LiveMessages)
+                noTid.LiveMessages[kv.Key] = kv.Value;
+            noTid.LiveMessages[11] = new LiveMessageMetadata(11, 9011, null, "x@news.example", NowUtc, MessageFlags.None, ["\\Inbox"], "Hi");
+            var noTidNotices = new List<string>();
+            using (var openStore = new StateStore(dbPath, TextWriter.Null, allowMigrate: false))
+            {
+                var res = await CleanupRunner.ApplyAsync(
+                    openStore, account, noTid, new ApplyOptions(planId, "personal", DryRun: true),
+                    _ => { }, _ => null, nowUtc: NowUtc, batchDelay: TimeSpan.Zero, onNotice: noTidNotices.Add);
+                Assert.Equal(3, res.CandidateCount);
+                Assert.Equal(3, noTid.ThreadSearchCount);
+            }
+            Assert.Single(noTidNotices);
+
+            // A plan saved by an older build has NULL snapshots: per-thread search plus exactly one notice.
+            ExecSql(dbPath, "UPDATE plan_messages SET snapshot_last_uid = NULL;");
+            var legacy = new FakeMessageLabeler { LiveUidValidity = 100 };
+            foreach (var kv in fake.LiveMessages)
+                legacy.LiveMessages[kv.Key] = kv.Value;
+            var notices = new List<string>();
+            using (var openStore = new StateStore(dbPath, TextWriter.Null, allowMigrate: false))
+            {
+                var res = await CleanupRunner.ApplyAsync(
+                    openStore, account, legacy, new ApplyOptions(planId, "personal", DryRun: true),
+                    _ => { }, _ => null, nowUtc: NowUtc, batchDelay: TimeSpan.Zero, onNotice: notices.Add);
+                Assert.Equal(3, res.CandidateCount);
+                Assert.Equal(2, res.SkippedByReason[CleanupReasons.ThreadUnsafe]);
+            }
+            Assert.Equal(new[] { CleanupRunner.SlowThreadCheckNotice }, notices);
+            Assert.Equal(3, legacy.ThreadSearchCount);
+            Assert.Empty(legacy.UidFromSearches);
+
+            // Plans built on an incomplete backfill never get a snapshot.
+            ExecSql(dbPath, "DELETE FROM plan_messages; DELETE FROM plans; UPDATE folder_state SET first_uid = 2;");
+            var partial = CleanupPlanner.CreatePlan(dbPath, CleanupPolicy.Default, new PlanOptions(AllowIncompleteBackfill: true), NowUtc);
+            Assert.True(partial.Persisted);
+            Assert.Equal(0L, ScalarLong(dbPath, "SELECT COUNT(*) FROM plan_messages WHERE snapshot_last_uid IS NOT NULL;"));
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task Apply_7000MessagePlanAcross6000Threads_UsesBoundedThreadRequests_ChunksNewMail_AndThrottlesProgress()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var dbPath = Path.Combine(dir, "state.db");
+            var account = ConfigLoader.Load(WriteAccountsConfig(dir, "personal", "me@gmail.com"))[0];
+            const uint planned = 7000;
+            const uint newMail = 1234;
+            var fake = new FakeMessageLabeler { LiveUidValidity = 100 };
+            // UIDs 1..2000 pair up into 1000 threads; UIDs 2001..7000 are single-message threads: 6000 threads.
+            static ulong ThreadOf(uint u) => u <= 2000 ? 300_000UL + (u + 1) / 2 : 300_000UL + u;
+            using (var store = new StateStore(dbPath, TextWriter.Null))
+            {
+                var msgs = new List<ScannedMessage>((int)planned);
+                for (uint u = 1; u <= planned; u++)
+                {
+                    msgs.Add(MakePromoMessage("personal", "bulk@shop.example", u, gmMsgId: 100_000UL + u, gmThreadId: ThreadOf(u)));
+                    fake.LiveMessages[u] = LivePromo(u, 100_000UL + u, ThreadOf(u), "bulk@shop.example");
+                }
+                store.ApplyUpdates([new PendingStateUpdate("personal", AllFolder, 100, 1, planned, (int)planned)], msgs);
+                store.SetVerdict("bulk@shop.example", "junk", null, source: "agent");
+            }
+
+            var plan = CleanupPlanner.CreatePlan(dbPath, CleanupPolicy.Default, new PlanOptions(), NowUtc);
+            Assert.Equal((int)planned, plan.TotalEligibleMessages);
+
+            // 1234 unrelated arrivals, except UID 7001 which replies into the thread of UIDs 1 and 2.
+            for (uint u = planned + 1; u <= planned + newMail; u++)
+                fake.LiveMessages[u] = LivePromo(u, 900_000UL + u, u == planned + 1 ? ThreadOf(1) : 800_000UL + u, "other@news.example", NowUtc);
+
+            using var openStore = new StateStore(dbPath, TextWriter.Null, allowMigrate: false);
+            var progress = new List<string>();
+            var res = await CleanupRunner.ApplyAsync(
+                openStore, account, fake, new ApplyOptions(plan.PlanId!, "personal", DryRun: true),
+                _ => { }, _ => null, nowUtc: NowUtc, batchDelay: TimeSpan.Zero, onProgress: progress.Add);
+
+            Assert.Equal((int)planned - 2, res.CandidateCount);
+            Assert.Equal(2, res.SkippedByReason[CleanupReasons.ThreadUnsafe]);
+            Assert.Equal(0, fake.ThreadSearchCount);
+            Assert.Single(fake.UidFromSearches);
+            var newMailBatches = fake.FetchedBatches.Where(b => b.All(u => u > planned)).Select(b => b.Count).ToList();
+            Assert.Equal(new[] { 500, 500, 234 }, newMailBatches);
+            Assert.Equal(35 + 3, fake.FetchCallCount); // 7000 / 200 planned chunks + 3 new-mail chunks
+            Assert.Contains($"Checking threads: new messages since the plan: {newMail}", progress);
+            var metadataLines = progress.Where(l => l.StartsWith("Live metadata:", StringComparison.Ordinal)).ToList();
+            Assert.InRange(metadataLines.Count, 5, 11);
+            Assert.Equal($"Live metadata: {planned}/{planned}", metadataLines[^1]);
+            Assert.True(progress.Count < 30, $"Progress flooded: {progress.Count} lines");
+
+            // --thorough-threads on the same plan: one search per distinct thread, progress still throttled.
+            var thoroughFake = new FakeMessageLabeler { LiveUidValidity = 100 };
+            foreach (var kv in fake.LiveMessages)
+                thoroughFake.LiveMessages[kv.Key] = kv.Value;
+            var thoroughProgress = new List<string>();
+            var thorough = await CleanupRunner.ApplyAsync(
+                openStore, account, thoroughFake, new ApplyOptions(plan.PlanId!, "personal", DryRun: true, ThoroughThreads: true),
+                _ => { }, _ => null, nowUtc: NowUtc, batchDelay: TimeSpan.Zero, onProgress: thoroughProgress.Add);
+            Assert.Equal(res.CandidateCount, thorough.CandidateCount);
+            Assert.Equal(6000, thoroughFake.ThreadSearchCount);
+            Assert.Empty(thoroughFake.UidFromSearches);
+            Assert.InRange(thoroughProgress.Count(l => l.StartsWith("Per-thread check:", StringComparison.Ordinal)), 5, 11);
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task SchemaMigration_V6ToV7_AddsSnapshotColumn_PreservesAllTables_AndRefusedOnNoMigratePaths()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var dbPath = Path.Combine(dir, "state.db");
+            // Build a genuine v6 database, then strip it back to the v6 plan_messages shape.
+            using (var store = new StateStore(dbPath, TextWriter.Null))
+            {
+                store.ApplyUpdates(
+                    [new PendingStateUpdate("personal", AllFolder, 55, 1, 1, 1)],
+                    [MakePromoMessage("personal", "promo@shop.example", 1, gmMsgId: 1001, gmThreadId: 9001, uidValidity: 55)]);
+                store.SetVerdict("promo@shop.example", "junk", "bulk", source: "agent");
+            }
+            ExecSql(dbPath, """
+                DROP TABLE plan_messages;
+                CREATE TABLE plan_messages (
+                    plan_id TEXT NOT NULL, account TEXT NOT NULL, folder TEXT NOT NULL, uidvalidity INTEGER NOT NULL, uid INTEGER NOT NULL,
+                    message_key TEXT NOT NULL, sender_address TEXT NOT NULL, subject_hash TEXT NOT NULL, gm_thread_id TEXT,
+                    PRIMARY KEY (plan_id, account, folder, uidvalidity, uid)
+                );
+                CREATE INDEX idx_plan_messages_plan_account_sender ON plan_messages (plan_id, account, sender_address);
+                INSERT INTO plans VALUES ('p-old', '2026-11-20T00:00:00Z', '{}', '{}', '[]');
+                INSERT INTO plan_messages VALUES ('p-old', 'personal', '[Gmail]/All Mail', 55, 1, 'gm:1001', 'promo@shop.example', 'abc', '9001');
+                INSERT INTO actions VALUES ('r-old', 'p-old', 'personal', '[Gmail]/All Mail', 55, 1, 'gm:1001', 'OttoZampe/junk-20261120-0000', '2026-11-20T00:00:00Z', 'applied');
+                PRAGMA user_version = 6;
+                """);
+
+            SqliteConnection.ClearAllPools();
+            var bytesBefore = File.ReadAllBytes(dbPath);
+
+            // Read-only and agent paths refuse the v6 DB and leave it byte-identical.
+            Assert.Throws<InvalidOperationException>(() => DatabaseQuery.LoadSummary(dbPath, new SummaryOptions()));
+            Assert.Throws<InvalidOperationException>(() => new StateStore(dbPath, TextWriter.Null, allowMigrate: false));
+            var agentErr = new StringWriter();
+            Func<string, string?> agentEnv = name => name switch { "OTTOZAMPE_AGENT" => "1", "OTTOZAMPE_HOME" => dir, _ => null };
+            Assert.NotEqual(0, await CliDispatcher.RunAsync(["--summary", "--format", "compact"], new StringWriter(), agentErr, agentEnv, isInputRedirected: true, isOutputRedirected: true));
+            Assert.Contains("not current", agentErr.ToString());
+            SqliteConnection.ClearAllPools();
+            Assert.Equal(bytesBefore, File.ReadAllBytes(dbPath));
+            Assert.Equal(6L, ScalarLong(dbPath, "PRAGMA user_version;"));
+
+            var log = new StringWriter();
+            using (var store = new StateStore(dbPath, log, allowMigrate: true))
+            {
+                var oldPlan = store.GetPlan("p-old");
+                Assert.NotNull(oldPlan);
+                Assert.Null(Assert.Single(oldPlan!.Messages).SnapshotLastUid);
+            }
+
+            Assert.Equal(7L, StateStore.CurrentSchemaVersion);
+            Assert.Equal(7L, ScalarLong(dbPath, "PRAGMA user_version;"));
+            Assert.Contains("v6 -> v7", log.ToString());
+            Assert.Equal(1L, ScalarLong(dbPath, "SELECT COUNT(*) FROM messages;"));
+            Assert.Equal(1L, ScalarLong(dbPath, "SELECT COUNT(*) FROM folder_state;"));
+            Assert.Equal(1L, ScalarLong(dbPath, "SELECT COUNT(*) FROM verdicts;"));
+            Assert.Equal(1L, ScalarLong(dbPath, "SELECT COUNT(*) FROM plans;"));
+            Assert.Equal(1L, ScalarLong(dbPath, "SELECT COUNT(*) FROM plan_messages WHERE snapshot_last_uid IS NULL;"));
+            Assert.Equal(1L, ScalarLong(dbPath, "SELECT COUNT(*) FROM actions WHERE status = 'applied';"));
+
+            var schemaOut = new StringWriter();
+            Assert.Equal(0, await CliDispatcher.RunAsync(["--schema"], schemaOut, new StringWriter(), _ => null, isInputRedirected: true));
+            Assert.Contains("snapshot_last_uid", schemaOut.ToString());
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task Cli_Apply_PrintsPhaseProgressInPlainMode_SanitizesIt_AndRichModeEscapesMarkup()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var (dbPath, _, planId, fake) = SeedFiveMessageThreadPlan(dir);
+            var cfgPath = Path.Combine(dir, "accounts.json");
+            var credStore = new FakeCredentialStore(isAvailable: true);
+            credStore.Set("personal", "app-pw-1234", "imap.gmail.com|993|me@gmail.com");
+
+            var outW = new StringWriter();
+            var code = await CliDispatcher.RunAsync(
+                ["--apply", planId, "--account", "personal", "--dry-run", "--plain", "--config", cfgPath],
+                outW, new StringWriter(), _ => null,
+                isInputRedirected: false, isOutputRedirected: false,
+                credentialStore: credStore, clock: () => NowUtc,
+                labelerFactory: (_, _) => fake, batchDelay: TimeSpan.Zero);
+            Assert.Equal(0, code);
+            var text = outW.ToString();
+            int Pos(string s) { var i = text.IndexOf(s, StringComparison.Ordinal); Assert.True(i >= 0, $"Missing '{s}' in:\n{text}"); return i; }
+            var order = new[]
+            {
+                Pos("Connecting to personal and opening [Gmail]/All Mail..."),
+                Pos("UIDVALIDITY 100 matches the plan"),
+                Pos("Checking threads: new messages since the plan: 0"),
+                Pos("Fetching live metadata for 5 planned message(s)..."),
+                Pos("Live metadata: 5/5"),
+                Pos("Dry run complete")
+            };
+            Assert.Equal(order.OrderBy(i => i), order);
+            Assert.DoesNotContain('\u001b', text);
+
+            // Old plan through the CLI: the slow-path notice is printed once as a warning.
+            ExecSql(dbPath, "UPDATE plan_messages SET snapshot_last_uid = NULL;");
+            var legacyOut = new StringWriter();
+            Assert.Equal(0, await CliDispatcher.RunAsync(
+                ["--apply", planId, "--account", "personal", "--dry-run", "--plain", "--config", cfgPath],
+                legacyOut, new StringWriter(), _ => null,
+                isInputRedirected: false, isOutputRedirected: false,
+                credentialStore: credStore, clock: () => NowUtc,
+                labelerFactory: (_, _) => fake, batchDelay: TimeSpan.Zero));
+            Assert.Single(Regex.Matches(legacyOut.ToString(), Regex.Escape("Warning: " + CleanupRunner.SlowThreadCheckNotice)));
+
+            // --thorough-threads is ignored (with a warning) outside --apply.
+            var hintOut = new StringWriter();
+            await CliDispatcher.RunAsync(["--schema", "--thorough-threads"], hintOut, new StringWriter(), _ => null, isInputRedirected: true);
+            Assert.Contains("--thorough-threads is ignored", hintOut.ToString());
+
+            // Hostile folder names in progress lines: plain strips control chars, rich escapes markup instead of interpreting it.
+            const string hostile = "Opened [red]x[/] \u001b[31mEVIL\u0007";
+            var plainOut = new StringWriter();
+            var plainConsole = AnsiConsole.Create(new AnsiConsoleSettings { Ansi = AnsiSupport.No, Out = new AnsiConsoleOutput(plainOut) });
+            new ConsoleUi(plainConsole, plainConsole, plain: true, plainOut: plainOut, plainErr: new StringWriter()).WriteInfo(hostile);
+            Assert.DoesNotContain('\u001b', plainOut.ToString());
+            Assert.DoesNotContain('\u0007', plainOut.ToString());
+            Assert.Contains("[red]x[/]", plainOut.ToString());
+
+            var richOut = new StringWriter();
+            var richConsole = AnsiConsole.Create(new AnsiConsoleSettings { Ansi = AnsiSupport.No, ColorSystem = ColorSystemSupport.NoColors, Interactive = InteractionSupport.No, Out = new AnsiConsoleOutput(richOut) });
+            richConsole.Profile.Width = 200;
+            new ConsoleUi(richConsole, richConsole, plain: false).WriteInfo(hostile);
+            Assert.Contains("[red]x[/]", richOut.ToString());
+            Assert.DoesNotContain('\u001b', richOut.ToString());
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
+    public void Plan_ThreadWithAllMailCopyLackingGmailKey_IsThreadUnsafe()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var dbPath = Path.Combine(dir, "state.db");
+            using (var store = new StateStore(dbPath, TextWriter.Null))
+            {
+                var msgs = new List<ScannedMessage>();
+                for (uint u = 1; u <= 5; u++)
+                    msgs.Add(MakePromoMessage("personal", "promo@shop.example", u, gmThreadId: 7100 + u));
+                // UID 6 shares thread 7101 with UID 1 but has no X-GM-MSGID, so it could never be planned.
+                msgs.Add(MakePromoMessage("personal", "promo@shop.example", 6, gmThreadId: 7101) with { GmailMessageId = null });
+                store.ApplyUpdates([new PendingStateUpdate("personal", AllFolder, 100, 1, 6, 6)], msgs);
+                store.SetVerdict("promo@shop.example", "junk", null, source: "agent");
+            }
+
+            var plan = CleanupPlanner.CreatePlan(dbPath, CleanupPolicy.Default, new PlanOptions(), NowUtc);
+            Assert.Equal(4, plan.TotalEligibleMessages);
+            Assert.Equal(1, plan.Accounts[0].ExcludedMessagesByReason[CleanupReasons.ThreadUnsafe]);
+            Assert.Equal(0L, ScalarLong(dbPath, "SELECT COUNT(*) FROM plan_messages WHERE uid IN (1, 6);"));
         }
         finally
         {

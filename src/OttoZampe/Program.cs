@@ -578,7 +578,8 @@ public static class CliDispatcher
                     AccountName: matchedAccount.Name,
                     SenderFilter: cli.SenderFilter,
                     Limit: cli.LimitSpecified ? cli.Limit : null,
-                    DryRun: cli.DryRun);
+                    DryRun: cli.DryRun,
+                    ThoroughThreads: cli.ThoroughThreads);
 
                 var result = await CleanupRunner.ApplyAsync(
                     applyStore,
@@ -594,7 +595,9 @@ public static class CliDispatcher
                     nowUtc: nowUtc,
                     batchDelay: batchDelay,
                     cancellationToken: applyCts.Token,
-                    currentPolicy: applyPolicy);
+                    currentPolicy: applyPolicy,
+                    onProgress: ui.WriteInfo,
+                    onNotice: ui.WriteWarning);
 
                 if (result.DryRun)
                 {
@@ -1114,6 +1117,8 @@ public static class CliDispatcher
             ui.WriteWarning("Warning: --dry-run is ignored by this command (applies only to --import-verdicts and --apply).");
         if (cli.AllowIncompleteBackfill && !cli.Plan)
             ui.WriteWarning("Warning: --allow-incomplete-backfill is ignored by this command (applies only to --plan).");
+        if (cli.ThoroughThreads && cli.ApplyPlanId is null)
+            ui.WriteWarning("Warning: --thorough-threads is ignored by this command (applies only to --apply).");
     }
 
     private static ConsoleUi CreatePlainUi(TextWriter outWriter, TextWriter errWriter, bool verbose)

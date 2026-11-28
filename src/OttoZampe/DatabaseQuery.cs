@@ -845,6 +845,9 @@ public static class DatabaseQuery
           sender_address       TEXT NOT NULL     Normalized sender address
           subject_hash         TEXT NOT NULL     SHA-256 hex digest of stored subject
           gm_thread_id         TEXT              X-GM-THRID (Gmail) as decimal string
+          snapshot_last_uid    INTEGER           folder_state.last_uid of the all-mail folder at plan time when coverage was
+                                                 contiguous from UID 1 under the same UIDVALIDITY; apply searches only UIDs above
+                                                 it for new thread members. NULL (older plans, incomplete backfill) = per-thread search
           INDEXES: idx_plan_messages_plan_account_sender (plan_id, account, sender_address)
 
         TABLE actions (PRIMARY KEY: run_id, account, folder, uidvalidity, uid)
