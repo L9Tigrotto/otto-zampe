@@ -144,7 +144,11 @@ public sealed record CliOptions(
     bool OverwriteHuman = false,
     bool Plan = false,
     int? MinAgeDays = null,
-    bool TopSpecified = false)
+    bool TopSpecified = false,
+    string? ApplyPlanId = null,
+    string? UndoRunId = null,
+    string? SenderFilter = null,
+    bool LimitSpecified = false)
 {
     public const int MaxDefaultParallelism = 6;
     public const int DefaultQueryRows = 200;
@@ -214,6 +218,10 @@ public sealed record CliOptions(
         var plan = false;
         int? minAgeDays = null;
         var topSpecified = false;
+        string? applyPlanId = null;
+        string? undoRunId = null;
+        string? senderFilter = null;
+        var limitSpecified = false;
         string? argError = null;
 
         for (int i = 0; i < args.Length; i++)
@@ -261,6 +269,38 @@ public sealed record CliOptions(
                 continue;
             }
 
+            if (token.StartsWith("--apply=", StringComparison.Ordinal))
+            {
+                hasDisallowedAgentCommand = true;
+                var val = token["--apply=".Length..];
+                if (val.Length == 0)
+                    argError ??= "--apply requires <plan_id>.";
+                else
+                    applyPlanId = val;
+                continue;
+            }
+
+            if (token.StartsWith("--undo=", StringComparison.Ordinal))
+            {
+                hasDisallowedAgentCommand = true;
+                var val = token["--undo=".Length..];
+                if (val.Length == 0)
+                    argError ??= "--undo requires <run_id>.";
+                else
+                    undoRunId = val;
+                continue;
+            }
+
+            if (token.StartsWith("--sender=", StringComparison.Ordinal))
+            {
+                var val = token["--sender=".Length..];
+                if (val.Length == 0)
+                    argError ??= "--sender requires <address>.";
+                else
+                    senderFilter = val;
+                continue;
+            }
+
             switch (token)
             {
                 case "--config" when HasValueToken(args, i + 1):
@@ -287,6 +327,7 @@ public sealed record CliOptions(
                     force = true;
                     break;
                 case "--limit" when HasValueToken(args, i + 1):
+                    limitSpecified = true;
                     if (!int.TryParse(args[++i], out limit) || limit <= 0)
                         argError ??= "--limit must be a positive integer.";
                     break;
@@ -357,6 +398,28 @@ public sealed record CliOptions(
                 case "--plan":
                     hasDisallowedAgentCommand = true;
                     plan = true;
+                    break;
+                case "--apply" when HasValueToken(args, i + 1):
+                    hasDisallowedAgentCommand = true;
+                    applyPlanId = args[++i];
+                    break;
+                case "--apply":
+                    hasDisallowedAgentCommand = true;
+                    argError ??= "--apply requires <plan_id>.";
+                    break;
+                case "--undo" when HasValueToken(args, i + 1):
+                    hasDisallowedAgentCommand = true;
+                    undoRunId = args[++i];
+                    break;
+                case "--undo":
+                    hasDisallowedAgentCommand = true;
+                    argError ??= "--undo requires <run_id>.";
+                    break;
+                case "--sender" when HasValueToken(args, i + 1):
+                    senderFilter = args[++i];
+                    break;
+                case "--sender":
+                    argError ??= "--sender requires <address>.";
                     break;
                 case "--min-age-days" when HasValueToken(args, i + 1):
                     if (!int.TryParse(args[++i], out var parsedMinAge) || parsedMinAge <= 0)
@@ -462,6 +525,9 @@ public sealed record CliOptions(
         if (argError is null && plan && format is "md")
             argError = "--plan supports --format table, compact, or json.";
 
+        if (argError is null && applyPlanId is not null && string.IsNullOrWhiteSpace(accountFilter))
+            argError = "--apply requires --account <name>.";
+
         return new CliOptions(
             configPath,
             limit,
@@ -507,7 +573,11 @@ public sealed record CliOptions(
             overwriteHuman,
             plan,
             minAgeDays,
-            topSpecified);
+            topSpecified,
+            applyPlanId,
+            undoRunId,
+            senderFilter,
+            limitSpecified);
     }
 }
 

@@ -53,18 +53,25 @@ public static class CliDispatcher
         bool? isInputRedirected = null,
         string? defaultAgentDir = null,
         ICredentialStore? credentialStore = null,
-        Func<DateTimeOffset>? clock = null)
+        Func<DateTimeOffset>? clock = null,
+        bool? isOutputRedirected = null,
+        TextReader? stdin = null,
+        Func<AccountConfig, string, IMessageLabeler>? labelerFactory = null,
+        TimeSpan? batchDelay = null)
     {
         var cli = CliOptions.Parse(args);
         var outWriter = stdout ?? Console.Out;
         var errWriter = stderr ?? Console.Error;
+        var inReader = stdin ?? Console.In;
         var ui = stdout is null && stderr is null
             ? ConsoleUi.CreateDefault(cli.Plain, cli.Verbose)
             : CreatePlainUi(outWriter, errWriter, cli.Verbose);
         var inputRedirected = isInputRedirected ?? Console.IsInputRedirected;
+        var outputRedirected = isOutputRedirected ?? Console.IsOutputRedirected;
         var envLookup = getEnvVar ?? Environment.GetEnvironmentVariable;
         var agentMode = IsAgentMode(cli, envLookup);
         var nowUtc = (clock ?? (() => DateTimeOffset.UtcNow))();
+        var createLabeler = labelerFactory ?? ((acc, pwd) => new GmailLabeler(acc, pwd));
 
         var commandCount =
             (cli.SetPasswordAccount is not null ? 1 : 0) +
@@ -78,7 +85,9 @@ public static class CliDispatcher
             (cli.Query is not null ? 1 : 0) +
             (cli.SetVerdictAddress is not null ? 1 : 0) +
             (cli.ImportVerdictsPath is not null ? 1 : 0) +
-            (cli.Plan ? 1 : 0);
+            (cli.Plan ? 1 : 0) +
+            (cli.ApplyPlanId is not null ? 1 : 0) +
+            (cli.UndoRunId is not null ? 1 : 0);
 
         if (agentMode)
         {
@@ -96,7 +105,9 @@ public static class CliDispatcher
                 || cli.ListFolders
                 || cli.SetVerdictAddress is not null
                 || cli.ImportVerdictsPath is not null
-                || cli.Plan)
+                || cli.Plan
+                || cli.ApplyPlanId is not null
+                || cli.UndoRunId is not null)
             {
                 ui.WriteError("Command is not allowed in agent mode. Allowed: --schema, --query, --summary, --evidence, --help.");
                 return AgentBlockedExitCode;
@@ -149,7 +160,7 @@ public static class CliDispatcher
 
         if (commandCount > 1)
         {
-            ui.WriteError("Specify only one of --set-password, --delete-password, --list-passwords, --rebind-credentials, --list-folders, --summary, --evidence, --schema, --query, --set-verdict, --import-verdicts, or --plan.");
+            ui.WriteError("Specify only one of --set-password, --delete-password, --list-passwords, --rebind-credentials, --list-folders, --summary, --evidence, --schema, --query, --set-verdict, --import-verdicts, --plan, --apply, or --undo.");
             return 1;
         }
 
@@ -428,6 +439,230 @@ public static class CliDispatcher
         }
 
         var resolver = new PasswordResolver(credentialStore ?? new WindowsCredentialStore(), envLookup);
+
+        if (cli.ApplyPlanId is not null)
+        {
+            if (inputRedirected || outputRedirected)
+            {
+                ui.WriteError("Interactive terminal required for --apply (stdin and stdout must not be redirected).");
+                return 1;
+            }
+
+            var applyStatePath = ResolveDbPath();
+            if (!File.Exists(applyStatePath))
+            {
+                ui.WriteError($"Database not found: {applyStatePath}");
+                return 1;
+            }
+
+            if (!TryLoadAccounts(cli.ConfigPath, ui, out var applyAccounts))
+                return 1;
+
+            var matchedAccount = applyAccounts.FirstOrDefault(
+                a => string.Equals(a.Name, cli.AccountFilter!.Trim(), StringComparison.OrdinalIgnoreCase));
+            if (matchedAccount is null)
+            {
+                ui.WriteError($"Account '{cli.AccountFilter}' not found in '{cli.ConfigPath}'.");
+                return 1;
+            }
+
+            PasswordResolutionResult resolution;
+            try
+            {
+                resolution = resolver.Resolve(matchedAccount);
+            }
+            catch (Exception ex)
+            {
+                ui.WriteError($"Credential lookup failed: {ex.Message}", ex);
+                return 1;
+            }
+
+            if (resolution.Resolved is null)
+            {
+                ui.WriteError(resolution.ErrorMessage ?? "No password found.");
+                return 1;
+            }
+
+            using var applyCts = new CancellationTokenSource();
+            ConsoleCancelEventHandler applyCancelHandler = (_, e) =>
+            {
+                try
+                {
+                    if (!applyCts.IsCancellationRequested)
+                    {
+                        e.Cancel = true;
+                        applyCts.Cancel();
+                    }
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            };
+            Console.CancelKeyPress += applyCancelHandler;
+
+            try
+            {
+                var applySchemaLog = new StringWriter();
+                using var applyStore = new StateStore(applyStatePath, applySchemaLog, allowMigrate: true);
+                var applySchemaMsg = applySchemaLog.ToString().Trim();
+                if (applySchemaMsg.Length > 0)
+                    ui.WriteInfo(applySchemaMsg);
+
+                await using var labeler = createLabeler(matchedAccount, resolution.Resolved.Password);
+                var applyOptions = new ApplyOptions(
+                    PlanId: cli.ApplyPlanId,
+                    AccountName: matchedAccount.Name,
+                    SenderFilter: cli.SenderFilter,
+                    Limit: cli.LimitSpecified ? cli.Limit : null,
+                    DryRun: cli.DryRun);
+
+                var result = await CleanupRunner.ApplyAsync(
+                    applyStore,
+                    matchedAccount,
+                    labeler,
+                    applyOptions,
+                    onPreview: preview => ui.WriteApplyPreview(preview),
+                    readConfirmation: expectedToken =>
+                    {
+                        ui.WriteConfirmationPrompt(expectedToken);
+                        return inReader.ReadLine();
+                    },
+                    nowUtc: nowUtc,
+                    batchDelay: batchDelay,
+                    cancellationToken: applyCts.Token);
+
+                if (result.DryRun)
+                {
+                    ui.WriteInfo($"Dry run complete: {result.CandidateCount} message(s) would be labelled '{result.Label}'.");
+                    return 0;
+                }
+
+                if (result.Aborted)
+                {
+                    ui.WriteWarning("Aborted; no changes made.");
+                    return 1;
+                }
+
+                if (result.LabelledCount == 0)
+                {
+                    ui.WriteInfo("No messages to label.");
+                    return 0;
+                }
+
+                ui.WriteSuccess($"Applied label '{result.Label}' to {result.LabelledCount} message(s). Run ID: {result.RunId}");
+                ui.WriteInfo($"To undo: dotnet run -- --undo {result.RunId} --account {matchedAccount.Name}");
+                return 0;
+            }
+            catch (OperationCanceledException) when (applyCts.IsCancellationRequested)
+            {
+                ui.WriteWarning("Apply cancelled.");
+                return 130;
+            }
+            catch (Exception ex)
+            {
+                ui.WriteError(ex.Message, ex);
+                return 1;
+            }
+            finally
+            {
+                Console.CancelKeyPress -= applyCancelHandler;
+            }
+        }
+
+        if (cli.UndoRunId is not null)
+        {
+            if (inputRedirected || outputRedirected)
+            {
+                ui.WriteError("Interactive terminal required for --undo (stdin and stdout must not be redirected).");
+                return 1;
+            }
+
+            var undoStatePath = ResolveDbPath();
+            if (!File.Exists(undoStatePath))
+            {
+                ui.WriteError($"Database not found: {undoStatePath}");
+                return 1;
+            }
+
+            if (!TryLoadAccounts(cli.ConfigPath, ui, out var undoAccounts))
+                return 1;
+
+            using var undoCts = new CancellationTokenSource();
+            ConsoleCancelEventHandler undoCancelHandler = (_, e) =>
+            {
+                try
+                {
+                    if (!undoCts.IsCancellationRequested)
+                    {
+                        e.Cancel = true;
+                        undoCts.Cancel();
+                    }
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            };
+            Console.CancelKeyPress += undoCancelHandler;
+
+            try
+            {
+                var undoSchemaLog = new StringWriter();
+                using var undoStore = new StateStore(undoStatePath, undoSchemaLog, allowMigrate: true);
+                var undoSchemaMsg = undoSchemaLog.ToString().Trim();
+                if (undoSchemaMsg.Length > 0)
+                    ui.WriteInfo(undoSchemaMsg);
+
+                var undoOptions = new UndoOptions(cli.UndoRunId, cli.AccountFilter);
+                var result = await CleanupRunner.UndoAsync(
+                    undoStore,
+                    undoAccounts,
+                    openLabelerAsync: (account, _) =>
+                    {
+                        var res = resolver.Resolve(account);
+                        if (res.Resolved is null)
+                            throw new InvalidOperationException(res.ErrorMessage ?? "No password found.");
+                        return Task.FromResult(createLabeler(account, res.Resolved.Password));
+                    },
+                    undoOptions,
+                    onPreview: preview => ui.WriteUndoPreview(preview),
+                    readConfirmation: expectedToken =>
+                    {
+                        ui.WriteConfirmationPrompt(expectedToken);
+                        return inReader.ReadLine();
+                    },
+                    batchDelay: batchDelay,
+                    cancellationToken: undoCts.Token);
+
+                if (result.Accounts.Count == 0)
+                {
+                    ui.WriteInfo($"Run '{result.RunId}' has no applied actions left to undo.");
+                    return 0;
+                }
+
+                if (result.AnyAborted)
+                {
+                    ui.WriteWarning("Aborted; no changes made.");
+                    return 1;
+                }
+
+                ui.WriteSuccess($"Undo complete for run '{result.RunId}': removed label from {result.TotalUndone} message(s).");
+                return 0;
+            }
+            catch (OperationCanceledException) when (undoCts.IsCancellationRequested)
+            {
+                ui.WriteWarning("Undo cancelled.");
+                return 130;
+            }
+            catch (Exception ex)
+            {
+                ui.WriteError(ex.Message, ex);
+                return 1;
+            }
+            finally
+            {
+                Console.CancelKeyPress -= undoCancelHandler;
+            }
+        }
 
         if (cli.SetPasswordAccount is not null)
         {

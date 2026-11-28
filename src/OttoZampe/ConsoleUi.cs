@@ -543,6 +543,8 @@ public sealed class ConsoleUi
             _plainOut.WriteLine("  dotnet run -- --set-verdict <sender_address> <keep|junk|unsure|mixed> [--note \"text\"] [--force] [--config accounts.json] [--plain]");
             _plainOut.WriteLine("  dotnet run -- --import-verdicts <file.csv> [--dry-run] [--approve] [--overwrite-human] [--force] [--config accounts.json] [--plain]");
             _plainOut.WriteLine("  dotnet run -- --plan [--account <name>] [--min-age-days 30] [--top N] [--format table|compact|json] [--config accounts.json] [--plain]");
+            _plainOut.WriteLine("  dotnet run -- --apply <plan_id> --account <name> [--sender <address>] [--limit N] [--dry-run] [--config accounts.json] [--plain]");
+            _plainOut.WriteLine("  dotnet run -- --undo <run_id> [--account <name>] [--config accounts.json] [--plain]");
             _plainOut.WriteLine("  dotnet run -- --agent <command> (or OTTOZAMPE_AGENT=1; allows --schema, --query, --summary, --evidence, --help)");
             _plainOut.WriteLine("  dotnet run -- --set-password <account> [--config accounts.json] [--plain]");
             _plainOut.WriteLine("  dotnet run -- --delete-password <account> [--plain]");
@@ -563,6 +565,8 @@ public sealed class ConsoleUi
             "  dotnet run -- --set-verdict <sender_address> <keep|junk|unsure|mixed> [[--note \"text\"]] [[--force]] [[--config accounts.json]] [[--plain]]\n" +
             "  dotnet run -- --import-verdicts <file.csv> [[--dry-run]] [[--approve]] [[--overwrite-human]] [[--force]] [[--config accounts.json]] [[--plain]]\n" +
             "  dotnet run -- --plan [[--account <name>]] [[--min-age-days 30]] [[--top N]] [[--format table|compact|json]] [[--config accounts.json]] [[--plain]]\n" +
+            "  dotnet run -- --apply <plan_id> --account <name> [[--sender <address>]] [[--limit N]] [[--dry-run]] [[--config accounts.json]] [[--plain]]\n" +
+            "  dotnet run -- --undo <run_id> [[--account <name>]] [[--config accounts.json]] [[--plain]]\n" +
             "  dotnet run -- --agent <command> (or OTTOZAMPE_AGENT=1; allows --schema, --query, --summary, --evidence, --help)\n" +
             "  dotnet run -- --set-password <account> [[--config accounts.json]] [[--plain]]\n" +
             "  dotnet run -- --delete-password <account> [[--plain]]\n" +
@@ -1258,11 +1262,14 @@ public sealed class ConsoleUi
                 {
                     foreach (var s in acc.EligibleSenders)
                     {
+                        var senderMarkup = s.HumanOverride
+                            ? $"{EscapeMarkup(s.Sender)} [cyan](human)[/]"
+                            : EscapeMarkup(s.Sender);
                         var samples = s.SampleSubjects.Count > 0
                             ? EscapeMarkup(string.Join("; ", s.SampleSubjects))
                             : "[dim]-[/]";
                         table.AddRow(
-                            new Markup(EscapeMarkup(s.Sender)),
+                            new Markup(senderMarkup),
                             new Markup(Markup.Escape(s.EligibleMessages.ToString(CultureInfo.InvariantCulture))),
                             new Markup(Markup.Escape(s.TotalMessages.ToString(CultureInfo.InvariantCulture))),
                             new Markup(samples));
@@ -1271,7 +1278,7 @@ public sealed class ConsoleUi
 
                 _out.Write(table);
                 _out.MarkupLine(
-                    $"[bold]{acc.TotalEligibleMessages}[/] eligible message(s) across [bold]{acc.TotalEligibleSenders}[/] eligible sender(s) in [bold]{EscapeMarkup(acc.Account)}[/]");
+                    $"[bold]{acc.TotalEligibleMessages}[/] eligible message(s) across [bold]{acc.TotalEligibleSenders}[/] eligible sender(s) [dim]({acc.HumanOverrideSenders} via human override)[/] in [bold]{EscapeMarkup(acc.Account)}[/]");
             }
 
             if (acc.SkippedSenders.Count > 0)
@@ -1306,7 +1313,73 @@ public sealed class ConsoleUi
         }
 
         _out.MarkupLine(
-            $"[bold]Overall totals:[/] [bold]{plan.TotalEligibleMessages}[/] eligible message(s) across [bold]{plan.TotalEligibleSenders}[/] eligible sender(s)");
+            $"[bold]Overall totals:[/] [bold]{plan.TotalEligibleMessages}[/] eligible message(s) across [bold]{plan.TotalEligibleSenders}[/] eligible sender(s) [dim]({plan.TotalHumanOverrideSenders} via human override)[/]");
+    }
+
+    public void WriteApplyPreview(ApplyPreview preview)
+    {
+        var skippedText = preview.SkippedByReason.Count > 0
+            ? string.Join(", ", preview.SkippedByReason.Select(kv => $"{kv.Key}={kv.Value}"))
+            : "none";
+
+        if (_plain)
+        {
+            if (preview.DryRun)
+                _plainOut.WriteLine("Dry run (no label created, no store commands issued):");
+            _plainOut.WriteLine($"Account:  {SanitizeForTerminal(preview.Account)}");
+            _plainOut.WriteLine($"Folder:   {SanitizeForTerminal(preview.Folder)}");
+            _plainOut.WriteLine($"Plan ID:  {SanitizeForTerminal(preview.PlanId)}");
+            _plainOut.WriteLine($"Label:    {SanitizeForTerminal(preview.Label)}");
+            _plainOut.WriteLine($"To label: {preview.ToLabelCount}");
+            _plainOut.WriteLine($"Skipped:  {skippedText}");
+            return;
+        }
+
+        if (preview.DryRun)
+            _out.MarkupLine("[yellow]Dry run (no label created, no store commands issued):[/]");
+        _out.MarkupLine($"[bold]Account:[/]  {EscapeMarkup(preview.Account)}");
+        _out.MarkupLine($"[bold]Folder:[/]   {EscapeMarkup(preview.Folder)}");
+        _out.MarkupLine($"[bold]Plan ID:[/]  {EscapeMarkup(preview.PlanId)}");
+        _out.MarkupLine($"[bold]Label:[/]    [cyan]{EscapeMarkup(preview.Label)}[/]");
+        _out.MarkupLine($"[bold]To label:[/] [bold]{preview.ToLabelCount}[/]");
+        _out.MarkupLine($"[bold]Skipped:[/]  [dim]{EscapeMarkup(skippedText)}[/]");
+    }
+
+    public void WriteUndoPreview(UndoPreview preview)
+    {
+        var skippedText = preview.SkippedByReason.Count > 0
+            ? string.Join(", ", preview.SkippedByReason.Select(kv => $"{kv.Key}={kv.Value}"))
+            : "none";
+
+        if (_plain)
+        {
+            _plainOut.WriteLine($"Account: {SanitizeForTerminal(preview.Account)}");
+            _plainOut.WriteLine($"Folder:  {SanitizeForTerminal(preview.Folder)}");
+            _plainOut.WriteLine($"Run ID:  {SanitizeForTerminal(preview.RunId)}");
+            _plainOut.WriteLine($"Label:   {SanitizeForTerminal(preview.Label)}");
+            _plainOut.WriteLine($"To undo: {preview.ToUndoCount}");
+            _plainOut.WriteLine($"Skipped: {skippedText}");
+            return;
+        }
+
+        _out.MarkupLine($"[bold]Account:[/] {EscapeMarkup(preview.Account)}");
+        _out.MarkupLine($"[bold]Folder:[/]  {EscapeMarkup(preview.Folder)}");
+        _out.MarkupLine($"[bold]Run ID:[/]  {EscapeMarkup(preview.RunId)}");
+        _out.MarkupLine($"[bold]Label:[/]   [cyan]{EscapeMarkup(preview.Label)}[/]");
+        _out.MarkupLine($"[bold]To undo:[/] [bold]{preview.ToUndoCount}[/]");
+        _out.MarkupLine($"[bold]Skipped:[/] [dim]{EscapeMarkup(skippedText)}[/]");
+    }
+
+    public void WriteConfirmationPrompt(string expectedToken)
+    {
+        var clean = SanitizeForTerminal(expectedToken);
+        if (_plain)
+        {
+            _plainOut.Write($"Type '{clean}' to confirm (anything else aborts): ");
+            return;
+        }
+
+        _out.Markup($"Type [bold yellow]{Markup.Escape(clean)}[/] to confirm (anything else aborts): ");
     }
 
     // Immutable snapshot swapped atomically on ProgressTask.Tag so the render thread never sees torn state.

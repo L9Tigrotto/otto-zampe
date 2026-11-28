@@ -171,6 +171,9 @@ Options:
 - `--query "SELECT ..."`: run a single read-only `SELECT` or `WITH` query against `state.db` (`--config`, `--rows N=200` max `2000`, `--format compact|json|table`, `--plain`)
 - `--set-verdict <sender_address> <keep|junk|unsure|mixed> [--note "text"] [--force]`: record or update a human-approved sender triage verdict in an existing `state.db` (human terminal only; refused in agent mode with exit code `2`); rejects addresses not present in `messages` unless `--force` is passed (`--config`, `--plain`). Records `source='cli'`, `approved_by='human'`, and may overwrite any row. Notes are sanitized and capped at 200 chars on write (80 chars in the echo line).
 - `--import-verdicts <file.csv> [--dry-run] [--approve] [--overwrite-human] [--force] [--config accounts.json] [--plain]`: bulk-import verdicts from a UTF-8 CSV file (`sender_address,verdict,note`, max 1 MB and 5000 data rows, standard CSV quoting, tolerates UTF-8 BOM and CRLF, ignores blank lines and `#` comments) in one transaction (human terminal only; refused in agent mode with exit code `2`). Without `--approve`, rows are recorded as assistant proposals (`source='agent'`, `approved_by=NULL`); with `--approve`, rows are recorded as human-approved (`source='cli'`, `approved_by='human'`, `approved_at=now`). Existing human-approved rows are skipped unless `--overwrite-human` is passed. Unknown senders are rejected individually unless `--force` is passed.
+- `--plan [--account <name>] [--min-age-days N] [--top N] [--format table|compact|json] [--config accounts.json] [--plain]`: offline gated cleanup plan from `state.db` and optional `cleanup-policy.json`; persists an immutable 7-day plan snapshot (`plans`, `plan_messages`). Human terminal only (refused in agent mode with exit code `2`).
+- `--apply <plan_id> --account <name> [--sender <address>] [--limit N] [--dry-run] [--config accounts.json] [--plain]`: live-verify a plan against Gmail All Mail, create label `OttoZampe/junk-YYYYMMDD-HHmm`, require exact typed `LABEL <count>`, label in 500-UID batches, and record `actions`. Human interactive TTY only (refused in agent mode or when stdin/stdout is redirected).
+- `--undo <run_id> [--account <name>] [--config accounts.json] [--plain]`: live-verify recorded `actions` for `<run_id>`, require exact typed `UNDO <count>`, remove the run label, and mark actions `undone` (never deletes the label folder). Human interactive TTY only.
 - `--agent`: enable read-only agent mode (also enabled by `OTTOZAMPE_AGENT=1`); allows only `--schema`, `--query`, `--summary`, `--evidence`, and `--help`
 - `--plain`: disable live progress widgets, borders, and ANSI color
 - `--verbose`: include full exception stack traces on errors
@@ -189,6 +192,9 @@ Tables and views in `state.db`:
 - `messages`: stores every folder copy: `account`, `folder` (resolved real name), `uidvalidity`, `uid`, `message_key` (`X-GM-MSGID` or `mid:<sender>:<lowercased-message-id>`), `sender_address` (normalized: lowercased, invisible/format chars stripped, hard-capped at 254 chars), `sender_display`, `subject`, `date` (ISO UTC), `has_list_unsubscribe` (0/1), `list_id`, `has_in_reply_to` (0/1), `gm_thread_id` (`X-GM-THRID`, nullable), `is_conversation` (0/1, propagated across same-account Gmail threads on commit), `labels` (JSON array of decoded Gmail labels, or `NULL` for non-Gmail). Primary key `(account, folder, uidvalidity, uid)`, indexed on `sender_address`.
 - `verdicts`: `sender_address` (primary key, normalized identically to `messages.sender_address`), `verdict` (`keep`, `junk`, `unsure`, or `mixed`), `note` (sanitized, max 200 chars), `decided_at` (ISO UTC), `source` (`'cli'` or `'agent'`), `approved_by` (`'human'` or `NULL`), `approved_at` (ISO UTC or `NULL`).
 - `folder_state`: per-account, per-folder UID markers (`uid_validity`, `first_uid`, `last_uid`, `scanned_count`).
+- `plans`: immutable cleanup plan metadata (`plan_id`, `created_at`, `params`, `policy`, `account_totals`). Plans expire after 7 days.
+- `plan_messages`: planned message snapshots (`plan_id`, `account`, `folder`, `uidvalidity`, `uid`, `message_key`, `sender_address`, `subject_hash`, `gm_thread_id`).
+- `actions`: applied/undone Gmail label records (`run_id`, `plan_id`, `account`, `folder`, `uidvalidity`, `uid`, `message_key`, `label`, `applied_at`, `status`).
 
 Reruns use `INSERT OR REPLACE` so messages are never double-counted. A `UIDVALIDITY` change deletes old rows for that `(account, folder)` only; copies of the same message stored under other folders survive in `messages_unique`.
 
@@ -198,12 +204,13 @@ On Gmail accounts (when `X-GM-EXT-1` is advertised), OttoZampe requests `X-GM-LA
 
 ### Migrating an existing `state.db`
 
-Schema version is tracked with `PRAGMA user_version` (current version: `4`) and migrations run as ordered steps from the stored version up to the current version:
+Schema version is tracked with `PRAGMA user_version` (current version: `5`) and migrations run as ordered steps from the stored version up to the current version:
 
+- **v4 to v5 (additive)**: Adds `plans`, `plan_messages`, and `actions` tables and indexes for label-only cleanup. `messages`, `folder_state`, and `verdicts` are not touched; no rescan is required.
 - **v3 to v4 (verdicts-only)**: Opening a v3 database with a scan, `--set-verdict`, or `--import-verdicts` rebuilds `verdicts` inside a transaction to widen its `CHECK` constraint for `mixed` and copies all existing verdict rows intact. `messages` and `folder_state` are not touched; no rescan is required.
 - **v2 to v3 (additive)**: Adds `approved_by` and `approved_at` to `verdicts` via `ALTER TABLE` and sets existing pre-v3 verdict rows to `source='agent'`, `approved_by=NULL`, preserving `messages` and `folder_state` intact.
 - **Pre-v2 (v0/v1)**: Whenever `messages` must be dropped or recreated, OttoZampe also clears `folder_state` so scan positions stay in sync with `messages` (preventing `--backfill` from falsely reporting "fully covered"), while preserving `verdicts`. Re-run a scan and `--backfill` until all folders report fully covered.
-- **Newer schema versions (`user_version > 4`)**: OttoZampe refuses to open the database and makes no changes.
+- **Newer schema versions (`user_version > 5`)**: OttoZampe refuses to open the database and makes no changes.
 - **No-migrate paths**: Read-only commands (`--summary`, `--evidence`, `--query`) never migrate `state.db`; they fail with a clear message if `user_version` is not current. (`--schema` does not open `state.db`.)
 
 ### Verdict provenance
@@ -281,7 +288,7 @@ OttoZampe contains no AI or LLM calls. Because all email-derived fields (`subjec
 - **Agent mode (`OTTOZAMPE_AGENT=1` or `--agent`)**:
   - Strictly read-only: allows ONLY `--schema`, `--query`, `--summary`, `--evidence`, and `--help`.
   - `--summary`, `--evidence`, and `--query` default to `--format compact` and reject `--format table` and `--format md` (exit code `2`).
-  - Any other command (bare scan, `--backfill`, `--list-folders`, `--set-verdict`, `--import-verdicts`, `--set-password`, `--delete-password`, `--list-passwords`, `--rebind-credentials`), `--force`, or any path option (`--config`, `--state`) exits immediately with exit code `2` and `"not allowed in agent mode"`.
+  - Any other command (bare scan, `--backfill`, `--list-folders`, `--set-verdict`, `--import-verdicts`, `--plan`, `--apply`, `--undo`, `--set-password`, `--delete-password`, `--list-passwords`, `--rebind-credentials`), `--force`, or any path option (`--config`, `--state`) exits immediately with exit code `2` and `"not allowed in agent mode"`.
   - In agent mode, `state.db` is resolved strictly from `OTTOZAMPE_HOME\state.db` when `OTTOZAMPE_HOME` is set, or from the default location (`state.db` next to default `accounts.json` in the current directory) when `OTTOZAMPE_HOME` is unset.
 
 **Honest security limit**: Agent mode is a **guardrail, not a security boundary**. A compromised agent that has general shell execution can simply unset `OTTOZAMPE_AGENT` or omit `--agent`. The real security boundary must be enforced outside OttoZampe:
@@ -302,6 +309,33 @@ dotnet run --project src/OttoZampe -- --import-verdicts verdicts.csv
 ```
 
 Privacy note: `state.db` contains email subjects and sender addresses. It is gitignored and stays strictly local on your machine, but any query results returned to an AI agent are sent to that agent's model provider. Keep queries aggregated and narrow when minimizing data exposure.
+
+## Label-only cleanup (`--plan`, `--apply`, `--undo`)
+
+OttoZampe never deletes, moves, copies, flags, expunges, or sends mail, and never reads message bodies. Its only mailbox write is adding or removing a Gmail label (`OttoZampe/junk-YYYYMMDD-HHmm`), isolated in `src/OttoZampe/GmailLabeler.cs`. Full details, gate rules, policy keys, and unverified Gmail server behaviours live in [docs/cleanup.md](docs/cleanup.md).
+
+Workflow:
+1. Scan with `"folders": ["all"]` and classify senders (`--evidence`, `--set-verdict`, `--import-verdicts`).
+   A human-approved `junk` verdict (`approved_by = 'human'`) overrides the five statistical sender-level gate checks (`min_sender_messages`, `max_transactional_messages`, `min_unsubscribe_share`, `max_important_share`, `max_conversation_messages`); `--plan` tags senders admitted through the override with `(human)` and reports the override count in totals. It **never** overrides `protected_domains`/`protected_senders`, the scanned Gmail All Mail folder requirement, or any message-level, thread-level, or `--apply` live check (age, `\Starred`/`\Sent`/`\Drafts`, `is_conversation`, transactional subjects, thread safety). Agent-proposed `junk` still has to pass all statistical checks, and human `keep`/`mixed`/`unsure` still blocks.
+   ```powershell
+   dotnet run --project src/OttoZampe -- --set-verdict <sender> junk
+   dotnet run --project src/OttoZampe -- --import-verdicts file.csv --approve
+   ```
+2. Generate an offline plan (optional overrides in gitignored `cleanup-policy.json`; see `cleanup-policy.example.json`):
+   ```powershell
+   dotnet run --project src/OttoZampe -- --plan --account personal
+   ```
+3. Inspect the plan output, then run your first real apply scoped to one account, one sender, and `--limit 20` (try `--dry-run` first):
+   ```powershell
+   dotnet run --project src/OttoZampe -- --apply <plan_id> --account personal --sender promo@example.com --limit 20 --dry-run
+   dotnet run --project src/OttoZampe -- --apply <plan_id> --account personal --sender promo@example.com --limit 20
+   ```
+4. In Gmail, turn **Conversation View OFF**, open `OttoZampe/junk-YYYYMMDD-HHmm`, spot-check, select all, and delete. If anything looks wrong, revert the label:
+   ```powershell
+   dotnet run --project src/OttoZampe -- --undo <run_id> --account personal
+   ```
+
+Note: cleanup has been tested only with temp SQLite databases and fakes, never against a real Gmail server (label creation via IMAP, conversation-view deletion semantics, 30-day Trash retention, app-password write access, and CONDSTORE are not live-verified).
 
 ## Output
 

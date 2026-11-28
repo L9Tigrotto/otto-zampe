@@ -364,7 +364,8 @@ public sealed record SenderGateMetrics(
 public sealed record SenderGateDecision(
     bool Eligible,
     bool IsJunkCandidate,
-    IReadOnlyList<string> Reasons);
+    IReadOnlyList<string> Reasons,
+    bool HumanOverride = false);
 
 public static class CleanupGate
 {
@@ -386,34 +387,54 @@ public static class CleanupGate
                 : new SenderGateDecision(Eligible: false, IsJunkCandidate: false, Reasons: []);
         }
 
-        var reasons = new List<string>();
+        var statisticalReasons = new List<string>();
         if (metrics.TotalMessages < policy.MinSenderMessages)
-            reasons.Add(CleanupReasons.FewMessages);
+            statisticalReasons.Add(CleanupReasons.FewMessages);
         if (metrics.TransactionalMessages > policy.MaxTransactionalMessages)
-            reasons.Add(CleanupReasons.Transactional);
+            statisticalReasons.Add(CleanupReasons.Transactional);
 
         double unsubShare = metrics.TotalMessages > 0
             ? (double)metrics.UnsubscribeMessages / metrics.TotalMessages
             : 0.0;
         if (unsubShare + ShareEpsilon < policy.MinUnsubscribeShare)
-            reasons.Add(CleanupReasons.LowUnsub);
+            statisticalReasons.Add(CleanupReasons.LowUnsub);
 
         if (metrics.ConversationMessages > policy.MaxConversationMessages)
-            reasons.Add(CleanupReasons.Conversations);
+            statisticalReasons.Add(CleanupReasons.Conversations);
 
         double impShare = metrics.TotalMessages > 0
             ? (double)metrics.ImportantMessages / metrics.TotalMessages
             : 0.0;
         if (impShare - ShareEpsilon > policy.MaxImportantShare)
-            reasons.Add(CleanupReasons.Important);
+            statisticalReasons.Add(CleanupReasons.Important);
 
-        if (policy.IsProtectedSender(metrics.SenderAddress))
-            reasons.Add(CleanupReasons.Protected);
+        bool isProtected = policy.IsProtectedSender(metrics.SenderAddress);
+
+        // Human-approved junk skips statistical sender rules, never protected domains/senders.
+        if (verdict.IsHumanApproved)
+        {
+            if (isProtected)
+            {
+                return new SenderGateDecision(
+                    Eligible: false,
+                    IsJunkCandidate: true,
+                    Reasons: [CleanupReasons.Protected]);
+            }
+
+            return new SenderGateDecision(
+                Eligible: true,
+                IsJunkCandidate: true,
+                Reasons: [],
+                HumanOverride: statisticalReasons.Count > 0);
+        }
+
+        if (isProtected)
+            statisticalReasons.Add(CleanupReasons.Protected);
 
         return new SenderGateDecision(
-            Eligible: reasons.Count == 0,
+            Eligible: statisticalReasons.Count == 0,
             IsJunkCandidate: true,
-            Reasons: reasons);
+            Reasons: statisticalReasons);
     }
 
     public static bool IsStarredLabel(string label) =>

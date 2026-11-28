@@ -16,7 +16,8 @@ public sealed record EligibleSenderPlanRow(
     [property: JsonPropertyName("sender")] string Sender,
     [property: JsonPropertyName("eligible_messages")] int EligibleMessages,
     [property: JsonPropertyName("total_messages")] int TotalMessages,
-    [property: JsonPropertyName("sample_subjects")] IReadOnlyList<string> SampleSubjects);
+    [property: JsonPropertyName("sample_subjects")] IReadOnlyList<string> SampleSubjects,
+    [property: JsonPropertyName("human_override")] bool HumanOverride = false);
 
 public sealed record SkippedSenderPlanRow(
     [property: JsonPropertyName("sender")] string Sender,
@@ -31,7 +32,8 @@ public sealed record AccountPlanTotals(
     [property: JsonPropertyName("eligible_senders")] int EligibleSenders,
     [property: JsonPropertyName("eligible_messages")] int EligibleMessages,
     [property: JsonPropertyName("skipped_senders")] int SkippedSenders,
-    [property: JsonPropertyName("excluded_messages_by_reason")] IReadOnlyDictionary<string, int> ExcludedMessagesByReason);
+    [property: JsonPropertyName("excluded_messages_by_reason")] IReadOnlyDictionary<string, int> ExcludedMessagesByReason,
+    [property: JsonPropertyName("human_override_senders")] int HumanOverrideSenders = 0);
 
 public sealed record AccountPlanResult(
     [property: JsonPropertyName("account")] string Account,
@@ -42,7 +44,8 @@ public sealed record AccountPlanResult(
     [property: JsonPropertyName("skipped_senders")] IReadOnlyList<SkippedSenderPlanRow> SkippedSenders,
     [property: JsonPropertyName("total_eligible_messages")] int TotalEligibleMessages,
     [property: JsonPropertyName("total_eligible_senders")] int TotalEligibleSenders,
-    [property: JsonPropertyName("excluded_messages_by_reason")] IReadOnlyDictionary<string, int> ExcludedMessagesByReason);
+    [property: JsonPropertyName("excluded_messages_by_reason")] IReadOnlyDictionary<string, int> ExcludedMessagesByReason,
+    [property: JsonPropertyName("human_override_senders")] int HumanOverrideSenders = 0);
 
 public sealed record CleanupPlanResult(
     [property: JsonPropertyName("plan_id")] string? PlanId,
@@ -53,7 +56,8 @@ public sealed record CleanupPlanResult(
     [property: JsonPropertyName("total_eligible_senders")] int TotalEligibleSenders,
     [property: JsonPropertyName("total_eligible_messages")] int TotalEligibleMessages,
     [property: JsonPropertyName("persisted")] bool Persisted,
-    [property: JsonPropertyName("all_accounts_refused")] bool AllAccountsRefused);
+    [property: JsonPropertyName("all_accounts_refused")] bool AllAccountsRefused,
+    [property: JsonPropertyName("total_human_override_senders")] int TotalHumanOverrideSenders = 0);
 
 public static class CleanupPlanner
 {
@@ -271,7 +275,8 @@ public static class CleanupPlanner
                     a.TotalEligibleSenders,
                     a.TotalEligibleMessages,
                     a.SkippedSenders.Count,
-                    a.ExcludedMessagesByReason))
+                    a.ExcludedMessagesByReason,
+                    a.HumanOverrideSenders))
                 .ToList();
             var totalsJson = JsonSerializer.Serialize(totalsList, CompactJsonOptions);
 
@@ -292,6 +297,7 @@ public static class CleanupPlanner
 
         int totalEligibleSenders = accountResults.Sum(a => a.TotalEligibleSenders);
         int totalEligibleMessages = accountResults.Sum(a => a.TotalEligibleMessages);
+        int totalHumanOverrideSenders = accountResults.Sum(a => a.HumanOverrideSenders);
 
         return new CleanupPlanResult(
             PlanId: planId,
@@ -302,7 +308,8 @@ public static class CleanupPlanner
             TotalEligibleSenders: totalEligibleSenders,
             TotalEligibleMessages: totalEligibleMessages,
             Persisted: persisted,
-            AllAccountsRefused: allRefused);
+            AllAccountsRefused: allRefused,
+            TotalHumanOverrideSenders: totalHumanOverrideSenders);
     }
 
     private static (AccountPlanResult Result, List<PlanMessageRecord> PlannedMessages) PlanAccount(
@@ -515,7 +522,8 @@ public static class CleanupPlanner
                 Sender: ConsoleUi.FormatSenderForDisplay(sender, DatabaseQuery.MaxSenderFieldLength),
                 EligibleMessages: senderEligibleMessages.Count,
                 TotalMessages: senderUniqueRows.Count,
-                SampleSubjects: samples);
+                SampleSubjects: samples,
+                HumanOverride: gateDecision.HumanOverride);
 
             eligibleCandidates.Add((senderRow, senderEligibleMessages.Select(x => x.Record).ToList()));
         }
@@ -540,6 +548,7 @@ public static class CleanupPlanner
 
         var finalMessages = orderedEligible.SelectMany(x => x.Messages).ToList();
         var eligibleRows = orderedEligible.Select(x => x.Row).ToList();
+        int humanOverrideSenders = eligibleRows.Count(r => r.HumanOverride);
 
         var accountResult = new AccountPlanResult(
             Account: account,
@@ -550,7 +559,8 @@ public static class CleanupPlanner
             SkippedSenders: orderedSkipped,
             TotalEligibleMessages: finalMessages.Count,
             TotalEligibleSenders: eligibleRows.Count,
-            ExcludedMessagesByReason: orderedExcluded);
+            ExcludedMessagesByReason: orderedExcluded,
+            HumanOverrideSenders: humanOverrideSenders);
 
         return (accountResult, finalMessages);
     }
@@ -765,6 +775,8 @@ public static class CleanupPlanner
                     foreach (var s in acc.EligibleSenders)
                     {
                         var sender = DatabaseQuery.SanitizeCompactCell(s.Sender, DatabaseQuery.MaxSenderFieldLength);
+                        if (s.HumanOverride)
+                            sender += " (human)";
                         var samples = s.SampleSubjects.Count > 0
                             ? string.Join(" ; ", s.SampleSubjects.Select(subj => DatabaseQuery.SanitizeCompactCell(subj, PlanSubjectMaxLength)))
                             : "-";
@@ -772,7 +784,7 @@ public static class CleanupPlanner
                     }
                 }
 
-                sb.AppendLine($"Totals ({DatabaseQuery.SanitizeCompactCell(acc.Account)}): {acc.TotalEligibleMessages} eligible message(s) across {acc.TotalEligibleSenders} eligible sender(s)");
+                sb.AppendLine($"Totals ({DatabaseQuery.SanitizeCompactCell(acc.Account)}): {acc.TotalEligibleMessages} eligible message(s) across {acc.TotalEligibleSenders} eligible sender(s) ({acc.HumanOverrideSenders} via human override)");
             }
 
             if (acc.SkippedSenders.Count > 0)
@@ -794,7 +806,7 @@ public static class CleanupPlanner
         }
 
         sb.AppendLine();
-        sb.AppendLine($"Overall totals: {plan.TotalEligibleMessages} eligible message(s) across {plan.TotalEligibleSenders} eligible sender(s)");
+        sb.AppendLine($"Overall totals: {plan.TotalEligibleMessages} eligible message(s) across {plan.TotalEligibleSenders} eligible sender(s) ({plan.TotalHumanOverrideSenders} via human override)");
         return sb.ToString();
     }
 
@@ -811,6 +823,7 @@ public static class CleanupPlanner
             all_accounts_refused = plan.AllAccountsRefused,
             policy = plan.Policy,
             total_eligible_senders = plan.TotalEligibleSenders,
+            total_human_override_senders = plan.TotalHumanOverrideSenders,
             total_eligible_messages = plan.TotalEligibleMessages,
             accounts = plan.Accounts
         };
