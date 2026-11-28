@@ -16,3 +16,6 @@ TestResults/
 
 # local design notes
 docs/superpowers/
+
+# graphify knowledge graph (rebuildable locally)
+graphify-out/
