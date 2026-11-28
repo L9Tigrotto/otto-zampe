@@ -822,7 +822,7 @@ public class OttoZampeTests
             var arrayPath = Path.Combine(dir, "array.json");
             File.WriteAllText(arrayPath, """
                 [
-                  { "name": "personal", "provider": "gmail", "username": "u@gmail.com" },
+                  { "name": "personal", "provider": "gmail", "username": "u@example.com" },
                   { "name": "custom1", "provider": "custom", "username": "u@ex.com", "host": "imap.ex.com", "port": 143, "useSsl": false, "folders": [] }
                 ]
                 """);
@@ -850,8 +850,8 @@ public class OttoZampeTests
             File.WriteAllText(dupPath, """
                 {
                   "accounts": [
-                    { "name": "personal", "provider": "gmail", "username": "a@gmail.com" },
-                    { "name": " PERSONAL ", "provider": "gmail", "username": "b@gmail.com" }
+                    { "name": "personal", "provider": "gmail", "username": "a@example.com" },
+                    { "name": " PERSONAL ", "provider": "gmail", "username": "b@example.com" }
                   ]
                 }
                 """);
@@ -910,7 +910,7 @@ public class OttoZampeTests
     public void PasswordResolver_StoreWinsOverEnvVar()
     {
         var store = new FakeCredentialStore();
-        const string binding = "imap.gmail.com|993|leo@gmail.com";
+        const string binding = "imap.gmail.com|993|leo@example.com";
         store.Set("leo", "from-store", binding);
         var env = new Dictionary<string, string> { ["OTTOZAMPE_PASS_LEO"] = "from-env" };
         var resolver = new PasswordResolver(store, name => env.GetValueOrDefault(name));
@@ -928,7 +928,7 @@ public class OttoZampeTests
     public void PasswordResolver_FallsBackToEnvVar_WhenStoreEmptyOrUnavailable()
     {
         var env = new Dictionary<string, string> { ["OTTOZAMPE_PASS_LEO"] = "from-env" };
-        const string binding = "imap.gmail.com|993|leo@gmail.com";
+        const string binding = "imap.gmail.com|993|leo@example.com";
 
         // Store available, no entry for account -> falls back to env var.
         var emptyStore = new FakeCredentialStore(isAvailable: true);
@@ -956,7 +956,7 @@ public class OttoZampeTests
         var store = new FakeCredentialStore();
         var resolver = new PasswordResolver(store, _ => null);
 
-        var result = resolver.Resolve("Leo", expectedBinding: "imap.gmail.com|993|leo@gmail.com");
+        var result = resolver.Resolve("Leo", expectedBinding: "imap.gmail.com|993|leo@example.com");
 
         Assert.Null(result.Resolved);
         Assert.NotNull(result.ErrorMessage);
@@ -972,9 +972,9 @@ public class OttoZampeTests
         var store = new FakeCredentialStore();
         var env = new Dictionary<string, string>();
         var resolver = new PasswordResolver(store, name => env.GetValueOrDefault(name));
-        const string binding = "imap.gmail.com|993|leo@gmail.com";
+        const string binding = "imap.gmail.com|993|leo@example.com";
 
-        resolver.StorePassword("  Leo ", "secret123", binding: " IMAP.GMAIL.COM|993|LEO@GMAIL.COM ");
+        resolver.StorePassword("  Leo ", "secret123", binding: " IMAP.GMAIL.COM|993|LEO@example.com ");
 
         Assert.True(resolver.HasStoredPassword("LEO"));
         var resolved = resolver.Resolve("LeO", expectedBinding: binding);
@@ -1004,7 +1004,7 @@ public class OttoZampeTests
             ["OTTOZAMPE_PASS_CUSTOMENV"] = "my pass phrase"
         };
         var resolver = new PasswordResolver(store, name => env.GetValueOrDefault(name));
-        const string gmailBinding = "imap.gmail.com|993|leo@gmail.com";
+        const string gmailBinding = "imap.gmail.com|993|leo@example.com";
         const string customBinding = "imap.example.com|993|work@example.com";
 
         // Gmail strips spaces on store and env var.
@@ -2103,8 +2103,8 @@ public class OttoZampeTests
     {
         var accounts = new List<AccountConfig>
         {
-            new() { Name = "acc[1]", Provider = "gmail", Username = "a@gmail.com" },
-            new() { Name = "broken", Provider = "gmail", Username = "b@gmail.com" },
+            new() { Name = "acc[1]", Provider = "gmail", Username = "a@example.com" },
+            new() { Name = "broken", Provider = "gmail", Username = "b@example.com" },
             new() { Name = "work", Provider = "custom", Username = "w@ex.com", Host = "imap.ex.com", Port = 993 }
         };
 
@@ -2191,15 +2191,15 @@ public class OttoZampeTests
 
         Assert.True(ImapScanner.HasRedundantGmailInboxAndAll(new AccountConfig
         {
-            Name = "p", Provider = "gmail", Username = "u@gmail.com", Folders = ["INBOX", "all"]
+            Name = "p", Provider = "gmail", Username = "u@example.com", Folders = ["INBOX", "all"]
         }));
         Assert.True(ImapScanner.HasRedundantGmailInboxAndAll(new AccountConfig
         {
-            Name = "p", Provider = "gmail", Username = "u@gmail.com", Folders = ["inbox", "ALL"]
+            Name = "p", Provider = "gmail", Username = "u@example.com", Folders = ["inbox", "ALL"]
         }));
         Assert.False(ImapScanner.HasRedundantGmailInboxAndAll(new AccountConfig
         {
-            Name = "p", Provider = "gmail", Username = "u@gmail.com", Folders = ["all", "spam"]
+            Name = "p", Provider = "gmail", Username = "u@example.com", Folders = ["all", "spam"]
         }));
         Assert.False(ImapScanner.HasRedundantGmailInboxAndAll(new AccountConfig
         {
@@ -2227,7 +2227,7 @@ public class OttoZampeTests
     public void ConversationExclusion_FiltersRepliesOwnSentAndGmailThreads_KeepsRecurringNewsletters_AndHonorsFlag()
     {
         var t0 = new DateTimeOffset(2026, 11, 27, 12, 0, 0, TimeSpan.Zero);
-        var owners = new[] { "owner@gmail.com", "alias@custom.org" };
+        var owners = new[] { "owner@example.com", "alias@custom.org" };
 
         var messages = new List<ScannedMessage>
         {
@@ -2238,7 +2238,7 @@ public class OttoZampeTests
             // (a) References only -> skipped
             new("p", "All", 3, "bob@example.com", "Project update", t0, null, null, References: "<r1@ex> <r2@ex>"),
             // (b) Own-sent matching username (case-insensitive) -> skipped
-            new("p", "All", 4, "OWNER@GMAIL.COM", "Hello", t0, null, null, GmailThreadId: 200),
+            new("p", "All", 4, "OWNER@example.com", "Hello", t0, null, null, GmailThreadId: 200),
             // (c) Same Gmail thread (200) as own-sent above -> skipped
             new("p", "All", 5, "carol@example.com", "Hello", t0.AddMinutes(-2), null, null, GmailThreadId: 200),
             // (b) Own-sent matching alias -> skipped

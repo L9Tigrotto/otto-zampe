@@ -52,8 +52,8 @@ On Gmail, `all` already includes `INBOX`. If both `inbox` and `all` are configur
 To inspect the real folder names, special-use roles, and message counts for your configured accounts (read-only, no state changes, no report written):
 
 ```powershell
-dotnet run -- --list-folders
-dotnet run -- --list-folders --account personal
+dotnet run --project src/OttoZampe -- --list-folders
+dotnet run --project src/OttoZampe -- --list-folders --account personal
 ```
 
 ### Cross-folder deduplication
@@ -103,19 +103,19 @@ OttoZampe logs which source was used (`credential manager` or `env var`) and nev
 Store an account password once (requires an interactive terminal, prompts without echo, and strips spaces automatically for `gmail` accounts so Gmail App Passwords can be pasted directly; spaces are preserved for all other providers, consistently across Credential Manager and env-var paths):
 
 ```powershell
-dotnet run -- --set-password leo
+dotnet run --project src/OttoZampe -- --set-password leo
 ```
 
 Check which configured accounts have a stored credential (`yes`/`no`, never prints secrets):
 
 ```powershell
-dotnet run -- --list-passwords
+dotnet run --project src/OttoZampe -- --list-passwords
 ```
 
 Remove a stored credential (also requires an interactive terminal):
 
 ```powershell
-dotnet run -- --delete-password leo
+dotnet run --project src/OttoZampe -- --delete-password leo
 ```
 
 Security note: credentials are stored encrypted by Windows Credential Manager for the current user (`CRED_PERSIST_LOCAL_MACHINE`, user-scoped on this machine). Any process running as that Windows user can read them. You can revoke Gmail App Passwords at any time at https://myaccount.google.com/apppasswords.
@@ -135,10 +135,10 @@ $env:OTTOZAMPE_PASS_PERSONAL = "your-app-password"
 Unit tests use an in-memory fake and never touch the real Windows Credential Manager. To smoke-test the Win32 integration on Windows with a throwaway account in a temporary config file:
 
 ```powershell
-dotnet run -- --set-password selftest --config temp-accounts.json
-dotnet run -- --list-passwords --config temp-accounts.json
+dotnet run --project src/OttoZampe -- --set-password selftest --config temp-accounts.json
+dotnet run --project src/OttoZampe -- --list-passwords --config temp-accounts.json
 cmdkey /list:otto-zampe:selftest
-dotnet run -- --delete-password selftest
+dotnet run --project src/OttoZampe -- --delete-password selftest
 ```
 
 ## Run
@@ -146,14 +146,14 @@ dotnet run -- --delete-password selftest
 Normal run (scans newest `--limit` messages on a folder's first run, then scans all new messages above `last_uid` without truncation on subsequent runs):
 
 ```powershell
-dotnet run -- --config accounts.json
+dotnet run --project src/OttoZampe -- --config accounts.json
 ```
 
 Backfill run (scans older messages below `first_uid`, newest first, without scanning new mail; on a folder with no prior state it performs the first scan of the newest `max(--limit, --backfill-size)` messages; repeat until each folder reports fully covered):
 
 ```powershell
-dotnet run -- --config accounts.json --backfill
-dotnet run -- --config accounts.json --backfill --backfill-size 5000
+dotnet run --project src/OttoZampe -- --config accounts.json --backfill
+dotnet run --project src/OttoZampe -- --config accounts.json --backfill --backfill-size 5000
 ```
 
 Options:
@@ -221,19 +221,19 @@ All commands below read only local `state.db` (never connect to IMAP, never ask 
 All-time sender summary (uses `messages_unique`, evaluates conversation threads at read time across batches):
 
 ```powershell
-dotnet run -- --summary
-dotnet run -- --summary --account personal --top 50 --min-count 3 --unsub-only --sort count
-dotnet run -- --summary --verdict none --format compact
-dotnet run -- --summary --format json
-dotnet run -- --summary --format md
+dotnet run --project src/OttoZampe -- --summary
+dotnet run --project src/OttoZampe -- --summary --account personal --top 50 --min-count 3 --unsub-only --sort count
+dotnet run --project src/OttoZampe -- --summary --verdict none --format compact
+dotnet run --project src/OttoZampe -- --summary --format json
+dotnet run --project src/OttoZampe -- --summary --format md
 ```
 
 Per-sender evidence report (read-only over `messages_unique`, ranked by message count descending with stable address tie-break; computes account count, date range, distinct normalized subjects, unsubscribe %, conversation count, `\Important` label %, transactional and promotional subject counts, up to 3 transactional and 2 other sample subjects capped at 80 chars, and current verdict):
 
 ```powershell
-dotnet run -- --evidence --unverdicted --top 30 --offset 0
-dotnet run -- --evidence --account personal --min-count 5 --verdict mixed --format table
-dotnet run -- --evidence --format json
+dotnet run --project src/OttoZampe -- --evidence --unverdicted --top 30 --offset 0
+dotnet run --project src/OttoZampe -- --evidence --account personal --min-count 5 --verdict mixed --format table
+dotnet run --project src/OttoZampe -- --evidence --format json
 ```
 
 Transactional vs. promotional subject matching lives in `TransactionalSubjectMatcher.cs` (`TransactionalWordPatterns`, `PromotionalWordPatterns`, and `PromotionalRawPatterns`), a pure static Italian/English word-boundary matcher reused by `--evidence` and future cleanup steps. Subjects matching both lists count as promotional (not transactional). Use verdict `mixed` for senders that send mostly promotional mail alongside real account, order, or security notices.
@@ -241,7 +241,7 @@ Transactional vs. promotional subject matching lives in `TransactionalSubjectMat
 Print database schema, `messages_unique` view, and example queries:
 
 ```powershell
-dotnet run -- --schema
+dotnet run --project src/OttoZampe -- --schema
 ```
 
 Run a safe read-only SQL query:
@@ -252,16 +252,16 @@ Run a safe read-only SQL query:
 - Output caps: default 200 rows (max 2000), `sender_address`/`sender_display`/`list_id` capped at 120 chars, `subject`/other cells at 200 chars, and total output capped at 200,000 chars with a `truncated` indicator. Non-finite floating-point values (`Infinity`, `-Infinity`, `NaN`) are formatted as JSON strings in `--format json`.
 
 ```powershell
-dotnet run -- --query "SELECT sender_address, COUNT(*) AS cnt FROM messages_unique WHERE is_conversation = 0 GROUP BY sender_address ORDER BY cnt DESC LIMIT 20" --format compact
-dotnet run -- --query "SELECT j.value AS label, COUNT(*) AS cnt FROM messages_unique m, json_each(m.labels) j GROUP BY j.value ORDER BY cnt DESC" --format table
+dotnet run --project src/OttoZampe -- --query "SELECT sender_address, COUNT(*) AS cnt FROM messages_unique WHERE is_conversation = 0 GROUP BY sender_address ORDER BY cnt DESC LIMIT 20" --format compact
+dotnet run --project src/OttoZampe -- --query "SELECT j.value AS label, COUNT(*) AS cnt FROM messages_unique m, json_each(m.labels) j GROUP BY j.value ORDER BY cnt DESC" --format table
 ```
 
 Record a triage verdict (the only write command outside scanning; requires an existing `state.db` and an existing `sender_address` in `messages` unless `--force` is passed):
 
 ```powershell
-dotnet run -- --set-verdict news@example.com junk --note "marketing newsletter"
-dotnet run -- --set-verdict billing@bank.example keep --note "monthly statements"
-dotnet run -- --set-verdict future@example.com junk --force --note "pre-emptive block"
+dotnet run --project src/OttoZampe -- --set-verdict news@example.com junk --note "marketing newsletter"
+dotnet run --project src/OttoZampe -- --set-verdict billing@bank.example keep --note "monthly statements"
+dotnet run --project src/OttoZampe -- --set-verdict future@example.com junk --force --note "pre-emptive block"
 ```
 
 ## Using it with an AI agent
@@ -286,8 +286,8 @@ OttoZampe contains no AI or LLM calls. Because all email-derived fields (`subjec
 
 Typical agent workflow (full procedure in [docs/classify-senders.md](docs/classify-senders.md)):
 
-1. Have the agent run `dotnet run -- --agent --schema` once to learn the tables, `messages_unique` view, and `--evidence` columns.
-2. Have the agent run `dotnet run -- --agent --evidence --unverdicted --top 30 --offset 0` in batches to inspect per-sender counts, shares, and sample subjects.
+1. Have the agent run `dotnet run --project src/OttoZampe -- --agent --schema` once to learn the tables, `messages_unique` view, and `--evidence` columns.
+2. Have the agent run `dotnet run --project src/OttoZampe -- --agent --evidence --unverdicted --top 30 --offset 0` in batches to inspect per-sender counts, shares, and sample subjects.
 3. Have the agent record each decision via `--set-verdict <sender_address> <keep|junk|unsure|mixed> --note "..."`.
 
 Privacy note: `state.db` contains email subjects and sender addresses. It is gitignored and stays strictly local on your machine, but any query results returned to an AI agent are sent to that agent's model provider. Keep queries aggregated and narrow when minimizing data exposure.

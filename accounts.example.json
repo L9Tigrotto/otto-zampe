@@ -1,0 +1,6 @@
+{
+  "accounts": [
+    { "name": "main", "provider": "gmail", "username": "you@example.com", "folders": ["all"] },
+    { "name": "work", "provider": "gmail", "username": "you.work@example.com", "folders": ["all", "spam"] }
+  ]
+}

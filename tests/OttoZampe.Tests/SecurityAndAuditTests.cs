@@ -486,7 +486,7 @@ public class SecurityAndAuditTests
 
             // --delete-password requires interactive terminal
             var fakeStore = new FakeCredentialStore(isAvailable: true);
-            fakeStore.Set("personal", "secret", "imap.gmail.com|993|me@gmail.com");
+            fakeStore.Set("personal", "secret", "imap.gmail.com|993|me@example.com");
 
             var o2 = new StringWriter();
             var e2 = new StringWriter();
@@ -522,10 +522,10 @@ public class SecurityAndAuditTests
             var env = new Dictionary<string, string> { ["OTTOZAMPE_PASS_PERSONAL"] = "env-fallback" };
             var resolver = new PasswordResolver(store, name => env.GetValueOrDefault(name));
 
-            var legitAccount = new AccountConfig { Name = "personal", Provider = "gmail", Username = "me@gmail.com" };
-            var wrongHostAccount = new AccountConfig { Name = "personal", Provider = "custom", Username = "me@gmail.com", Host = "evil.example.com", Port = 993 };
-            var wrongPortAccount = new AccountConfig { Name = "personal", Provider = "custom", Username = "me@gmail.com", Host = "imap.gmail.com", Port = 1993 };
-            var wrongUserAccount = new AccountConfig { Name = "personal", Provider = "gmail", Username = "attacker@gmail.com" };
+            var legitAccount = new AccountConfig { Name = "personal", Provider = "gmail", Username = "me@example.com" };
+            var wrongHostAccount = new AccountConfig { Name = "personal", Provider = "custom", Username = "me@example.com", Host = "evil.example.com", Port = 993 };
+            var wrongPortAccount = new AccountConfig { Name = "personal", Provider = "custom", Username = "me@example.com", Host = "imap.gmail.com", Port = 1993 };
+            var wrongUserAccount = new AccountConfig { Name = "personal", Provider = "gmail", Username = "attacker@example.com" };
 
             // 1. Unbound stored credential is refused with clear instruction (never prints secret, never silently falls back).
             store.Set("personal", superSecret, binding: null);
@@ -540,7 +540,7 @@ public class SecurityAndAuditTests
             File.WriteAllText(cfgPath, """
                 {
                   "accounts": [
-                    { "name": "personal", "provider": "gmail", "username": "Me@Gmail.com" },
+                    { "name": "personal", "provider": "gmail", "username": "Me@example.com" },
                     { "name": "work", "provider": "custom", "username": "w@ex.com", "host": "imap.ex.com", "port": 993 }
                   ]
                 }
@@ -569,12 +569,12 @@ public class SecurityAndAuditTests
                 ["--rebind-credentials", "--config", cfgPath],
                 okOut, okErr, _ => null, isInputRedirected: false, credentialStore: store);
             Assert.Equal(0, okCode);
-            Assert.Equal("imap.gmail.com|993|me@gmail.com", store.Get("personal")!.Binding);
+            Assert.Equal("imap.gmail.com|993|me@example.com", store.Get("personal")!.Binding);
             Assert.Equal(superSecret, store.Get("personal")!.Password);
             Assert.Null(store.Get("work")); // Not stored -> skipped
             Assert.DoesNotContain(superSecret, okOut.ToString());
             Assert.DoesNotContain(superSecret, okErr.ToString());
-            Assert.Contains("imap.gmail.com|993|me@gmail.com", okOut.ToString());
+            Assert.Contains("imap.gmail.com|993|me@example.com", okOut.ToString());
 
             // 3. Matching endpoint is accepted.
             var matchRes = resolver.Resolve(legitAccount);
@@ -1046,7 +1046,7 @@ public class SecurityAndAuditTests
             File.WriteAllText(cfgPath, """
                 {
                   "accounts": [
-                    { "name": "personal", "provider": "gmail", "username": "me@gmail.com" }
+                    { "name": "personal", "provider": "gmail", "username": "me@example.com" }
                   ]
                 }
                 """);

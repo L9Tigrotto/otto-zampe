@@ -1,7 +1,14 @@
+# private data: never commit
+accounts.json
 state.db
 state.db-shm
 state.db-wal
+*.db
 reports/
+
+# build output
 bin/
 obj/
-accounts.json
+dist/
+.vs/
+TestResults/

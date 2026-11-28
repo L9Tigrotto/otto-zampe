@@ -19,7 +19,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\OttoZampe.csproj" />
+    <ProjectReference Include="..\..\src\OttoZampe\OttoZampe.csproj" />
   </ItemGroup>
 
 </Project>
