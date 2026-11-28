@@ -885,4 +885,143 @@ public class OttoZampeTests
                 Directory.Delete(dir, recursive: true);
         }
     }
+
+    private sealed class FakeCredentialStore(bool isAvailable = true) : ICredentialStore
+    {
+        private readonly Dictionary<string, string> _entries = new(StringComparer.Ordinal);
+
+        public bool IsAvailable { get; } = isAvailable;
+
+        public string? Get(string accountName) =>
+            _entries.TryGetValue(accountName, out var value) ? value : null;
+
+        public void Set(string accountName, string password) =>
+            _entries[accountName] = password;
+
+        public bool Delete(string accountName) =>
+            _entries.Remove(accountName);
+    }
+
+    [Fact]
+    public void PasswordResolver_StoreWinsOverEnvVar()
+    {
+        var store = new FakeCredentialStore();
+        store.Set("leo", "from-store");
+        var env = new Dictionary<string, string> { ["OTTOZAMPE_PASS_LEO"] = "from-env" };
+        var resolver = new PasswordResolver(store, name => env.GetValueOrDefault(name));
+
+        var result = resolver.Resolve("leo");
+
+        Assert.NotNull(result.Resolved);
+        Assert.Null(result.ErrorMessage);
+        Assert.Equal("from-store", result.Resolved.Password);
+        Assert.Equal(PasswordSource.CredentialManager, result.Resolved.Source);
+        Assert.Equal("credential manager", result.Resolved.SourceLabel);
+    }
+
+    [Fact]
+    public void PasswordResolver_FallsBackToEnvVar_WhenStoreEmptyOrUnavailable()
+    {
+        var env = new Dictionary<string, string> { ["OTTOZAMPE_PASS_LEO"] = "from-env" };
+
+        // Store available, no entry for account -> falls back to env var.
+        var emptyStore = new FakeCredentialStore(isAvailable: true);
+        var resolver1 = new PasswordResolver(emptyStore, name => env.GetValueOrDefault(name));
+        var r1 = resolver1.Resolve("leo");
+        Assert.NotNull(r1.Resolved);
+        Assert.Equal("from-env", r1.Resolved.Password);
+        Assert.Equal(PasswordSource.EnvironmentVariable, r1.Resolved.Source);
+        Assert.Equal("env var", r1.Resolved.SourceLabel);
+
+        // Store unavailable (non-Windows) -> ignores store, falls back to env var.
+        var unavailableStore = new FakeCredentialStore(isAvailable: false);
+        unavailableStore.Set("leo", "ignored");
+        var resolver2 = new PasswordResolver(unavailableStore, name => env.GetValueOrDefault(name));
+        var r2 = resolver2.Resolve("leo");
+        Assert.NotNull(r2.Resolved);
+        Assert.Equal("from-env", r2.Resolved.Password);
+        Assert.Equal(PasswordSource.EnvironmentVariable, r2.Resolved.Source);
+        Assert.False(resolver2.HasStoredPassword("leo"));
+    }
+
+    [Fact]
+    public void PasswordResolver_NeitherPresent_ReturnsClearErrorNamingBothWays()
+    {
+        var store = new FakeCredentialStore();
+        var resolver = new PasswordResolver(store, _ => null);
+
+        var result = resolver.Resolve("Leo");
+
+        Assert.Null(result.Resolved);
+        Assert.NotNull(result.ErrorMessage);
+        Assert.Contains("--set-password leo", result.ErrorMessage);
+        Assert.Contains("OTTOZAMPE_PASS_LEO", result.ErrorMessage);
+    }
+
+    [Fact]
+    public void PasswordResolver_NormalizesAccountName_ForTargetStoreEnvAndDelete()
+    {
+        Assert.Equal("otto-zampe:leo", PasswordResolver.TargetName("  Leo  "));
+
+        var store = new FakeCredentialStore();
+        var env = new Dictionary<string, string>();
+        var resolver = new PasswordResolver(store, name => env.GetValueOrDefault(name));
+
+        resolver.StorePassword("  Leo ", "secret123");
+
+        Assert.True(resolver.HasStoredPassword("LEO"));
+        var resolved = resolver.Resolve("LeO");
+        Assert.NotNull(resolved.Resolved);
+        Assert.Equal("secret123", resolved.Resolved.Password);
+
+        Assert.True(resolver.DeletePassword("  LEO  "));
+        Assert.False(resolver.DeletePassword("leo"));
+        Assert.False(resolver.HasStoredPassword("leo"));
+
+        env["OTTOZAMPE_PASS_LEO"] = "env-secret";
+        var fromEnv = resolver.Resolve("  LeO ");
+        Assert.NotNull(fromEnv.Resolved);
+        Assert.Equal("env-secret", fromEnv.Resolved.Password);
+        Assert.Equal(PasswordSource.EnvironmentVariable, fromEnv.Resolved.Source);
+    }
+
+    [Fact]
+    public void PasswordResolver_StripsSpacesOnStore_AndRejectsEmpty()
+    {
+        Assert.Equal("abcdefghijklmnop", PasswordResolver.StripSpaces("abcd efgh ijkl mnop"));
+
+        var store = new FakeCredentialStore();
+        var resolver = new PasswordResolver(store, _ => null);
+
+        resolver.StorePassword("leo", "abcd efgh ijkl mnop");
+        var resolved = resolver.Resolve("leo");
+        Assert.NotNull(resolved.Resolved);
+        Assert.Equal("abcdefghijklmnop", resolved.Resolved.Password);
+
+        Assert.Throws<ArgumentException>(() => resolver.StorePassword("leo", "   "));
+        Assert.Throws<ArgumentException>(() => PasswordResolver.NormalizeAccountName("   "));
+    }
+
+    [Fact]
+    public void PasswordResolver_ReadPasswordHidden_SupportsBackspaceNoEchoAndControlFiltering()
+    {
+        var keys = new Queue<ConsoleKeyInfo>(
+        [
+            new ConsoleKeyInfo('a', ConsoleKey.A, false, false, false),
+            new ConsoleKeyInfo('x', ConsoleKey.X, false, false, false),
+            new ConsoleKeyInfo('\b', ConsoleKey.Backspace, false, false, false),
+            new ConsoleKeyInfo('b', ConsoleKey.B, false, false, false),
+            new ConsoleKeyInfo(' ', ConsoleKey.Spacebar, false, false, false),
+            new ConsoleKeyInfo('\0', ConsoleKey.LeftArrow, false, false, false),
+            new ConsoleKeyInfo('c', ConsoleKey.C, false, false, false),
+            new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false),
+        ]);
+        var output = new StringWriter();
+
+        var entered = PasswordResolver.ReadPasswordHidden(() => keys.Dequeue(), output);
+
+        Assert.Equal("ab c", entered);
+        Assert.Equal("abc", PasswordResolver.StripSpaces(entered));
+        Assert.Equal(Environment.NewLine, output.ToString());
+    }
 }

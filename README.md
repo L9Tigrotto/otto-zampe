@@ -38,18 +38,59 @@ Read-only IMAP inbox scanner in C# (.NET 10, MailKit, SQLite). Fetches headers a
 
 ### Provider notes
 
-- **Gmail**: Enable IMAP in Gmail settings, enable 2-Step Verification on your Google account, and generate an App Password to use as the password.
+- **Gmail**: Enable IMAP in Gmail settings (`Settings` -> `See all settings` -> `Forwarding and POP/IMAP`), turn on 2-Step Verification on your Google account, and generate a 16-character App Password at https://myaccount.google.com/apppasswords.
 - **Gmail bandwidth**: Gmail enforces daily IMAP download limits (~2.5 GB/day). OttoZampe fetches headers only, which keeps traffic low, but for large mailboxes you should still work through the backlog in batches using `--backfill --backfill-size 5000` (or smaller) across runs instead of scanning everything at once.
 - **Outlook / Microsoft personal accounts**: Personal Microsoft accounts require OAuth2 for IMAP and are not supported in v1 (app passwords only).
 
 ## Secrets
 
-Set one environment variable per account named `OTTOZAMPE_PASS_<ACCOUNTNAME>` (uppercase). OttoZampe never logs or writes passwords to disk.
+Password lookup order per account:
+1. Windows Credential Manager entry (`otto-zampe:<accountname>`, lowercased)
+2. Environment variable `OTTOZAMPE_PASS_<ACCOUNTNAME>` (uppercase) as fallback
+
+OttoZampe logs which source was used (`credential manager` or `env var`) and never prints, logs, or writes passwords to disk.
+
+### Windows Credential Manager (recommended, one-time setup)
+
+Store an account password once (prompts without echo and strips spaces automatically, so Gmail App Passwords can be pasted directly):
+
+```powershell
+dotnet run -- --set-password leo
+```
+
+Check which configured accounts have a stored credential (`yes`/`no`, never prints secrets):
+
+```powershell
+dotnet run -- --list-passwords
+```
+
+Remove a stored credential:
+
+```powershell
+dotnet run -- --delete-password leo
+```
+
+Security note: credentials are stored encrypted by Windows Credential Manager for the current user (`CRED_PERSIST_LOCAL_MACHINE`, user-scoped on this machine). Any process running as that Windows user can read them. You can revoke Gmail App Passwords at any time at https://myaccount.google.com/apppasswords.
+
+### Environment variable fallback (Windows or non-Windows)
+
+Set one environment variable per account named `OTTOZAMPE_PASS_<ACCOUNTNAME>` (uppercase). On non-Windows OSes, the Credential Manager store is unavailable and this path is used automatically.
 
 Windows PowerShell example:
 
 ```powershell
 $env:OTTOZAMPE_PASS_PERSONAL = "your-app-password"
+```
+
+### Manual smoke test for Windows Credential Manager
+
+Unit tests use an in-memory fake and never touch the real Windows Credential Manager. To smoke-test the Win32 integration on Windows with a throwaway account in a temporary config file:
+
+```powershell
+dotnet run -- --set-password selftest --config temp-accounts.json
+dotnet run -- --list-passwords --config temp-accounts.json
+cmdkey /list:otto-zampe:selftest
+dotnet run -- --delete-password selftest
 ```
 
 ## Run
@@ -72,6 +113,9 @@ Options:
 - `--limit <N>`: max most recent messages to scan per folder on the first run only (default `2000`); subsequent normal runs scan all new messages without truncation
 - `--backfill`: scan older messages below `first_uid` (newest first) and do not scan new mail
 - `--backfill-size <N>`: max older messages to scan per folder per `--backfill` run (default `5000`)
+- `--set-password <account>`: prompt without echo and store the account password in Windows Credential Manager
+- `--delete-password <account>`: delete the account password from Windows Credential Manager
+- `--list-passwords`: list configured accounts and whether a credential is stored (`yes`/`no`)
 
 ## Test
 
