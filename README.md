@@ -54,7 +54,7 @@ Start small: apply one sender with `--sender <address> --limit 20` and check the
 - Labelling uses Gmail IMAP extensions, so cleanup works with Gmail only. Scanning works with any IMAP server.
 - Tested on real Gmail accounts with Italian and English mail. The subject matcher that protects account, order, security and payment mail knows Italian and English only.
 - Agent mode is a guardrail, not a security boundary. A program that can run a shell as you can ignore it. Restrict the agent's permissions instead (see `docs/agent-prompt.md`).
-- Deleting is done by you in Gmail. Deleted mail stays in Trash for 30 days.
+- Deleting is done by you in Gmail. Deleted mail stays in Trash for 30 days. The next normal scan removes it from the local database.
 - Not affiliated with Google.
 
 ## Development

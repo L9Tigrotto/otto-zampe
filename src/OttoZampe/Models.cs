@@ -65,7 +65,12 @@ public sealed record PendingStateUpdate(
     uint MaxUid,
     int ScannedCount,
     bool IsReset = false,
-    string? SpecialUse = null);
+    string? SpecialUse = null,
+    IReadOnlyList<uint>? RemovedUids = null)
+{
+    // Prune-only: no new mail was fetched, so folder_state coverage must not change.
+    public bool IsPruneOnly => !IsReset && MaxUid == 0 && RemovedUids is { Count: > 0 };
+}
 
 public sealed record FolderScanResult(
     List<ScannedMessage> Messages,

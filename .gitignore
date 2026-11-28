@@ -13,3 +13,6 @@ obj/
 dist/
 .vs/
 TestResults/
+
+# local design notes
+docs/superpowers/

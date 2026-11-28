@@ -186,6 +186,105 @@ public class OttoZampeTests
         Assert.Equal(20, result.Progress.ScannedApprox);
     }
 
+    private static async Task<StateStore> StoreWithTenInboxRowsAsync()
+    {
+        var store = new StateStore(":memory:", TextWriter.Null);
+        var uids = Enumerable.Range(1, 10).Select(i => (uint)i).ToList();
+        var first = await ImapScanner.ScanFolderAsync("personal", "INBOX", 100, uids.Count,
+            (min, max, _) => FakeSearch(uids, min, max), (batch, _) => FakeFetch("personal", "INBOX", batch),
+            store, new ScanOptions(Limit: 10), TextWriter.Null);
+        store.ApplyUpdates([first.PendingUpdate!], first.Messages);
+        return store;
+    }
+
+    [Fact]
+    public async Task NormalRun_PrunesRowsMissingOnServer_KeepsStateAndOtherRows()
+    {
+        using var store = await StoreWithTenInboxRowsAsync();
+        store.ApplyUpdates([],
+        [
+            new ScannedMessage("personal", "Archive", 2, "a@example.com", "s", DateTimeOffset.UtcNow, null, null, UidValidity: 100),
+            new ScannedMessage("personal", "INBOX", 2, "a@example.com", "s", DateTimeOffset.UtcNow, null, null, UidValidity: 99)
+        ]);
+        uint[] live = [1, 3, 5];
+        var log = new StringWriter();
+
+        var result = await ImapScanner.ScanFolderAsync("personal", "INBOX", 100, live.Length,
+            (min, max, _) => FakeSearch(live, min, max), (batch, _) => FakeFetch("personal", "INBOX", batch),
+            store, new ScanOptions(Limit: 10), log);
+        Assert.Equal(new uint[] { 1, 3, 5 }, store.GetStoredUids("personal", "INBOX", 100, 10)
+            .Except(result.PendingUpdate!.RemovedUids!).OrderBy(u => u));
+        store.ApplyUpdates([result.PendingUpdate!], result.Messages);
+
+        Assert.Equal(new uint[] { 1, 3, 5 }, store.GetStoredUids("personal", "INBOX", 100, uint.MaxValue).OrderBy(u => u));
+        Assert.Equal(new uint[] { 2 }, store.GetStoredUids("personal", "Archive", 100, uint.MaxValue));
+        Assert.Equal(new uint[] { 2 }, store.GetStoredUids("personal", "INBOX", 99, uint.MaxValue));
+        var state = store.Get("personal", "INBOX")!;
+        Assert.Equal(1u, state.FirstUid);
+        Assert.Equal(10u, state.LastUid);
+        Assert.Contains("Removed 7 deleted message(s)", log.ToString());
+    }
+
+    [Fact]
+    public async Task NormalRun_PruneAndNewMail_CommitTogether()
+    {
+        using var store = await StoreWithTenInboxRowsAsync();
+        uint[] live = [2, 4, 11, 12];
+
+        var result = await ImapScanner.ScanFolderAsync("personal", "INBOX", 100, live.Length,
+            (min, max, _) => FakeSearch(live, min, max), (batch, _) => FakeFetch("personal", "INBOX", batch),
+            store, new ScanOptions(Limit: 10), TextWriter.Null);
+        store.ApplyUpdates([result.PendingUpdate!], result.Messages);
+
+        Assert.Equal(new uint[] { 2, 4, 11, 12 }, store.GetStoredUids("personal", "INBOX", 100, uint.MaxValue).OrderBy(u => u));
+        Assert.Equal(12u, store.Get("personal", "INBOX")!.LastUid);
+    }
+
+    [Fact]
+    public async Task NormalRun_EmptyLiveSearch_WithMessages_DoesNotPrune()
+    {
+        using var store = await StoreWithTenInboxRowsAsync();
+        var log = new StringWriter();
+        var reporter = new RecordingScanReporter();
+
+        var result = await ImapScanner.ScanFolderAsync("personal", "INBOX", 100, folderCount: 10,
+            (_, _, _) => Task.FromResult<IReadOnlyList<uint>>([]), (batch, _) => FakeFetch("personal", "INBOX", batch),
+            store, new ScanOptions(Limit: 10), log, reporter: reporter);
+
+        Assert.Null(result.PendingUpdate);
+        Assert.Contains(reporter.Finished, f => f.Note == "prune skipped");
+        Assert.Contains("skipping prune", log.ToString());
+        Assert.Equal(10, store.GetStoredUids("personal", "INBOX", 100, uint.MaxValue).Count);
+    }
+
+    [Fact]
+    public async Task NormalRun_PruneSearchThrows_PrunesNothing()
+    {
+        using var store = await StoreWithTenInboxRowsAsync();
+
+        await Assert.ThrowsAsync<IOException>(() => ImapScanner.ScanFolderAsync("personal", "INBOX", 100, folderCount: 10,
+            (min, max, _) => min == 1 ? throw new IOException("search failed") : FakeSearch([], min, max),
+            (batch, _) => FakeFetch("personal", "INBOX", batch),
+            store, new ScanOptions(Limit: 10), TextWriter.Null));
+
+        Assert.Equal(10, store.GetStoredUids("personal", "INBOX", 100, uint.MaxValue).Count);
+    }
+
+    [Fact]
+    public async Task Backfill_DoesNotPrune()
+    {
+        using var store = await StoreWithTenInboxRowsAsync();
+        uint[] live = [1];
+
+        var result = await ImapScanner.ScanFolderAsync("personal", "INBOX", 100, live.Length,
+            (min, max, _) => FakeSearch(live, min, max), (batch, _) => FakeFetch("personal", "INBOX", batch),
+            store, new ScanOptions(Limit: 10, Backfill: true), TextWriter.Null);
+        if (result.PendingUpdate is not null)
+            store.ApplyUpdates([result.PendingUpdate], result.Messages);
+
+        Assert.Equal(10, store.GetStoredUids("personal", "INBOX", 100, uint.MaxValue).Count);
+    }
+
     [Fact]
     public async Task Backfill_MovesFirstUidDown_NewestFirst_IgnoresNewMail_AndStopsAtCovered()
     {

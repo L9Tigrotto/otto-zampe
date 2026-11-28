@@ -1488,7 +1488,7 @@ public sealed class ConsoleUi
                 table.AddColumn(new TableColumn("Sender"));
                 table.AddColumn(new TableColumn("Eligible").RightAligned());
                 table.AddColumn(new TableColumn("Total").RightAligned());
-                table.AddColumn(new TableColumn("Sample Subjects"));
+                table.AddColumn(new TableColumn("Sample Subject").NoWrap());
 
                 if (acc.EligibleSenders.Count == 0)
                 {
@@ -1505,8 +1505,9 @@ public sealed class ConsoleUi
                         var senderMarkup = s.HumanOverride
                             ? $"{EscapeMarkup(s.Sender)} [cyan](human)[/]"
                             : EscapeMarkup(s.Sender);
+                        // One subject on one line keeps tall senders from stretching the table.
                         var samples = s.SampleSubjects.Count > 0
-                            ? EscapeMarkup(string.Join("; ", s.SampleSubjects))
+                            ? EscapeMarkup(Truncate(s.SampleSubjects[0], 60))
                             : "[dim]-[/]";
                         table.AddRow(
                             new Markup(senderMarkup),
@@ -1539,7 +1540,7 @@ public sealed class ConsoleUi
                     skippedTable.AddRow(
                         new Markup(EscapeMarkup(sk.Sender)),
                         new Markup(Markup.Escape(sk.TotalMessages.ToString(CultureInfo.InvariantCulture))),
-                        new Markup($"[yellow]{EscapeMarkup(string.Join(", ", sk.Reasons))}[/]"));
+                        new Markup($"[yellow]{EscapeMarkup(string.Join(", ", sk.Reasons.Select(r => r == CleanupReasons.Transactional ? "transactional" : r)))}[/]"));
                 }
 
                 _out.Write(skippedTable);

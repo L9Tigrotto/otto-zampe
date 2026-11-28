@@ -687,8 +687,11 @@ public sealed class StateStore : IDisposable
                 {
                     if (update.IsReset)
                         Reset(update.Account, update.Folder, update.UidValidity, update.SpecialUse, tx);
-                    else
+                    else if (!update.IsPruneOnly)
                         RecordScanned(update.Account, update.Folder, update.UidValidity, update.MinUid, update.MaxUid, update.ScannedCount, update.SpecialUse, tx);
+
+                    if (update.RemovedUids is { Count: > 0 } removed)
+                        DeleteMessages(update.Account, NormalizeFolder(update.Folder), update.UidValidity, removed, tx);
                 }
 
                 if (messageList.Count > 0)
@@ -1086,6 +1089,46 @@ public sealed class StateStore : IDisposable
         {
             pAccount.Value = account;
             pThread.Value = threadId;
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public IReadOnlyList<uint> GetStoredUids(string account, string folder, uint uidValidity, uint upToUid)
+    {
+        lock (_sync)
+        {
+            using var cmd = _connection.CreateCommand();
+            cmd.CommandText = """
+                SELECT uid FROM messages
+                WHERE account = $account AND folder = $folder AND uidvalidity = $uidvalidity AND uid <= $upTo;
+                """;
+            cmd.Parameters.AddWithValue("$account", account);
+            cmd.Parameters.AddWithValue("$folder", NormalizeFolder(folder));
+            cmd.Parameters.AddWithValue("$uidvalidity", (long)uidValidity);
+            cmd.Parameters.AddWithValue("$upTo", (long)upToUid);
+            var uids = new List<uint>();
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+                uids.Add((uint)reader.GetInt64(0));
+            return uids;
+        }
+    }
+
+    private void DeleteMessages(string account, string normalizedFolder, uint uidValidity, IReadOnlyList<uint> uids, SqliteTransaction transaction)
+    {
+        using var cmd = _connection.CreateCommand();
+        cmd.Transaction = transaction;
+        cmd.CommandText = """
+            DELETE FROM messages
+            WHERE account = $account AND folder = $folder AND uidvalidity = $uidvalidity AND uid = $uid;
+            """;
+        cmd.Parameters.AddWithValue("$account", account);
+        cmd.Parameters.AddWithValue("$folder", normalizedFolder);
+        cmd.Parameters.AddWithValue("$uidvalidity", (long)uidValidity);
+        var uidParam = cmd.Parameters.Add("$uid", SqliteType.Integer);
+        foreach (var uid in uids)
+        {
+            uidParam.Value = (long)uid;
             cmd.ExecuteNonQuery();
         }
     }

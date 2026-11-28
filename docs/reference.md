@@ -200,6 +200,8 @@ Tables and views in `state.db`:
 
 Reruns use `INSERT OR REPLACE` so messages are never double-counted. A `UIDVALIDITY` change deletes old rows for that `(account, folder)` only; copies of the same message stored under other folders survive in `messages_unique`.
 
+A normal scan also prunes: it runs one read-only `UID SEARCH 1:<last_uid>` per folder and deletes the stored rows whose UID the server no longer has (deleted, or moved out of that folder), in the same transaction as the new mail. `folder_state`, `verdicts`, `plans`, `plan_messages` and `actions` are not touched. If that search returns no UIDs while the folder still holds older messages, pruning is skipped with a warning. `--backfill` never prunes.
+
 ### Gmail labels
 
 On Gmail accounts (when `X-GM-EXT-1` is advertised), OttoZampe requests `X-GM-LABELS` in the same header fetch (no extra round trips, no message bodies), decodes IMAP modified UTF-7 names, and stores them as a JSON array in `messages.labels` (preserving system labels like `\Inbox`, `\Important`, `\Sent`). Non-Gmail providers store `NULL`. `--summary` prints a "Labels Seen" table (capped at top 20 labels, 60 chars each) so you can inspect which labels your server actually returns.

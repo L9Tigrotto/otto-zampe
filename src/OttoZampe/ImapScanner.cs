@@ -1045,10 +1045,18 @@ public static class ImapScanner
                 .ToList();
         }
 
+        var removedUids = await FindRemovedUidsAsync(accountName, folderName, uidValidity, folderCount - newUids.Count, stored.LastUid, searchUidsAsync, state, log, cancellationToken);
+        // Short notes: the live view's status column cuts off after about 15 characters.
+        var removedNote = removedUids is null ? "prune skipped"
+            : removedUids.Count > 0 ? $"removed {removedUids.Count}" : null;
+        removedUids ??= [];
+
         if (newUids.Count == 0)
         {
             log.WriteLine($"[{accountName}/{folderName}] No new messages.");
-            reporter?.ReportFolderFinished(accountName, reportFolder, "no new messages");
+            reporter?.ReportFolderFinished(accountName, reportFolder, removedNote ?? "no new messages");
+            if (removedUids.Count > 0)
+                pendingUpdate = new PendingStateUpdate(accountName, folderName, uidValidity, 0, 0, 0, SpecialUse: specialUse, RemovedUids: removedUids);
             return new FolderScanResult(results, BuildProgress(accountName, folderName, stored, folderCount), pendingUpdate);
         }
 
@@ -1058,10 +1066,42 @@ public static class ImapScanner
         var (newMinUid, newMaxUid, newFetchedCount) = await FetchInBatchesAsync(
             accountName, folderName, reportFolder, uidValidity, newUids, fetchBatchAsync, results, log, "Progress", reporter, cancellationToken);
 
-        reporter?.ReportFolderFinished(accountName, reportFolder);
-        pendingUpdate = new PendingStateUpdate(accountName, folderName, uidValidity, newMinUid, newMaxUid, newFetchedCount, SpecialUse: specialUse);
+        reporter?.ReportFolderFinished(accountName, reportFolder, removedNote);
+        pendingUpdate = new PendingStateUpdate(accountName, folderName, uidValidity, newMinUid, newMaxUid, newFetchedCount, SpecialUse: specialUse,
+            RemovedUids: removedUids.Count > 0 ? removedUids : null);
         var nextNormalState = StateStore.ComputeNextState(stored, uidValidity, newMinUid, newMaxUid, newFetchedCount);
         return new FolderScanResult(results, BuildProgress(accountName, folderName, nextNormalState, folderCount), pendingUpdate);
+    }
+
+    // Stored UIDs up to last_uid that the server no longer has (deleted or moved out of this folder).
+    // Returns null when the live search looks wrong and pruning was skipped.
+    private static async Task<IReadOnlyList<uint>?> FindRemovedUidsAsync(
+        string accountName,
+        string folderName,
+        uint uidValidity,
+        int expectedOldCount,
+        uint lastUid,
+        Func<uint, uint, CancellationToken, Task<IReadOnlyList<uint>>> searchUidsAsync,
+        StateStore state,
+        TextWriter log,
+        CancellationToken cancellationToken)
+    {
+        var live = (await searchUidsAsync(1, lastUid, cancellationToken))
+            .Where(uid => uid > 0 && uid <= lastUid)
+            .ToHashSet();
+
+        if (live.Count == 0 && expectedOldCount > 0)
+        {
+            log.WriteLine($"[{accountName}/{folderName}] Live search returned no UIDs; skipping prune.");
+            return null;
+        }
+
+        var removed = state.GetStoredUids(accountName, folderName, uidValidity, lastUid)
+            .Where(uid => !live.Contains(uid))
+            .ToList();
+        if (removed.Count > 0)
+            log.WriteLine($"[{accountName}/{folderName}] Removed {removed.Count} deleted message(s) from the local database.");
+        return removed;
     }
 
     private static async Task<(uint MinUid, uint MaxUid, int FetchedCount)> FetchInBatchesAsync(
