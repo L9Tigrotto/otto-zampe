@@ -47,11 +47,18 @@ public class VerdictImportTests
 
     private static async Task<(int Code, string Out, string Err)> RunCli(
         string[] args,
-        Func<string, string?>? env = null)
+        Func<string, string?>? env = null,
+        bool isInputRedirected = true,
+        bool isOutputRedirected = true,
+        string? stdin = null)
     {
         var o = new StringWriter();
         var e = new StringWriter();
-        var code = await CliDispatcher.RunAsync(args, o, e, env ?? (_ => null), isInputRedirected: true);
+        var code = await CliDispatcher.RunAsync(
+            args, o, e, env ?? (_ => null),
+            isInputRedirected: isInputRedirected,
+            isOutputRedirected: isOutputRedirected,
+            stdin: stdin is null ? null : new StringReader(stdin));
         return (code, o.ToString(), e.ToString());
     }
 
@@ -110,9 +117,12 @@ public class VerdictImportTests
             Assert.Equal("unsure", qProposals.Rows[3][1]);
             Assert.Null(qProposals.Rows[3][2]);
 
-            // --approve records human decisions (source='cli', approved_by='human', approved_at set) and overwrites agent proposals
-            var (code2, out2, _) = await RunCli(["--import-verdicts", csvPath, "--approve", "--config", cfgPath, "--plain"]);
+            // --approve requires interactive terminal and exact APPROVE <n> token, then records human decisions
+            var (code2, out2, _) = await RunCli(
+                ["--import-verdicts", csvPath, "--approve", "--config", cfgPath, "--plain"],
+                isInputRedirected: false, isOutputRedirected: false, stdin: "APPROVE 1\n");
             Assert.Equal(0, code2);
+            Assert.Contains("b@ex.com", out2);
             Assert.Contains("human-approved", out2, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("imported:                 4", out2);
 
@@ -174,14 +184,18 @@ public class VerdictImportTests
             Assert.Equal("keep", q1.Rows[1][1]); // human@ex.com preserved
             Assert.Equal("keep", q1.Rows[2][1]); // legacy@ex.com preserved
 
-            // Even with --approve, without --overwrite-human existing human-approved rows are still skipped
-            var (c1b, out1b, _) = await RunCli(["--import-verdicts", csvPath, "--approve", "--config", cfgPath]);
+            // Even with --approve, without --overwrite-human existing human-approved rows are still skipped (only 1 junk row approved)
+            var (c1b, out1b, _) = await RunCli(
+                ["--import-verdicts", csvPath, "--approve", "--config", cfgPath],
+                isInputRedirected: false, isOutputRedirected: false, stdin: "APPROVE 1\n");
             Assert.Equal(0, c1b);
             Assert.Contains("skipped (human-approved): 2", out1b);
             Assert.Equal("keep", DatabaseQuery.ExecuteReadOnlyQuery(dbPath, "SELECT verdict FROM verdicts WHERE sender_address='human@ex.com'").Rows[0][0]);
 
-            // With --overwrite-human: human-approved rows ARE overwritten
-            var (c2, out2, _) = await RunCli(["--import-verdicts", csvPath, "--approve", "--overwrite-human", "--config", cfgPath]);
+            // With --overwrite-human: all 3 junk rows approved after typing APPROVE 3
+            var (c2, out2, _) = await RunCli(
+                ["--import-verdicts", csvPath, "--approve", "--overwrite-human", "--config", cfgPath],
+                isInputRedirected: false, isOutputRedirected: false, stdin: "APPROVE 3\n");
             Assert.Equal(0, c2);
             Assert.Contains("imported:                 3", out2);
             Assert.Contains("skipped (human-approved): 0", out2);
@@ -512,6 +526,169 @@ public class VerdictImportTests
             Assert.Contains("line 21:", capOut); // 20th data row (line 1 is header)
             Assert.DoesNotContain("line 22:", capOut);
             Assert.Contains("and 5 more", capOut);
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task HumanApproval_RequiresInteractiveTty_AndExactApproveTokenForJunk_EvenWithForce()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var senders = Enumerable.Range(1, 45).Select(i => $"junk{i:D2}@ex.com").Append("keep@ex.com").ToArray();
+            var (dbPath, cfgPath) = SeedDatabase(dir, senders);
+
+            var csvPath = Path.Combine(dir, "many-junk.csv");
+            var sb = new StringBuilder();
+            sb.AppendLine("sender_address,verdict,note");
+            for (int i = 1; i <= 45; i++)
+                sb.AppendLine($"junk{i:D2}@ex.com,junk,promo {i}");
+            sb.AppendLine("keep@ex.com,keep,important");
+            File.WriteAllText(csvPath, sb.ToString());
+
+            // 1. --import-verdicts --approve refused when stdin OR stdout is redirected (exit code 1, nothing written)
+            var (rIn, _, eIn) = await RunCli(["--import-verdicts", csvPath, "--approve", "--force", "--config", cfgPath], isInputRedirected: true, isOutputRedirected: false, stdin: "APPROVE 45\n");
+            Assert.Equal(1, rIn);
+            Assert.Contains("Interactive terminal required", eIn);
+            Assert.Equal(0L, ScalarLong(dbPath, "SELECT COUNT(*) FROM verdicts;"));
+
+            var (rOut, _, eOut) = await RunCli(["--import-verdicts", csvPath, "--approve", "--force", "--config", cfgPath], isInputRedirected: false, isOutputRedirected: true, stdin: "APPROVE 45\n");
+            Assert.Equal(1, rOut);
+            Assert.Contains("Interactive terminal required", eOut);
+            Assert.Equal(0L, ScalarLong(dbPath, "SELECT COUNT(*) FROM verdicts;"));
+
+            // 2. Wrong APPROVE token (even with --force!) aborts with zero DB changes and lists up to 40 senders + "... and 5 more"
+            foreach (var bad in new[] { "", "approve 45", "APPROVE 44", "YES", "APPROVE 45 " })
+            {
+                var (cBad, outBad, errBad) = await RunCli(
+                    ["--import-verdicts", csvPath, "--approve", "--force", "--config", cfgPath],
+                    isInputRedirected: false, isOutputRedirected: false, stdin: bad + "\n");
+                Assert.Equal(1, cBad);
+                Assert.Contains("junk01@ex.com", outBad);
+                Assert.Contains("junk40@ex.com", outBad);
+                Assert.DoesNotContain("junk41@ex.com", outBad);
+                Assert.Contains("and 5 more", outBad);
+                Assert.Contains("Aborted", outBad);
+                Assert.Equal(0L, ScalarLong(dbPath, "SELECT COUNT(*) FROM verdicts;"));
+            }
+
+            // 3. Exact APPROVE 45 writes all 46 rows as human-approved
+            var (cOk, outOk, _) = await RunCli(
+                ["--import-verdicts", csvPath, "--approve", "--config", cfgPath],
+                isInputRedirected: false, isOutputRedirected: false, stdin: "APPROVE 45\n");
+            Assert.Equal(0, cOk);
+            Assert.Contains("junk:    45", outOk);
+            Assert.Equal(46L, ScalarLong(dbPath, "SELECT COUNT(*) FROM verdicts WHERE approved_by = 'human';"));
+
+            // 4. --set-verdict refused without terminal for ALL verdicts (keep, mixed, unsure, junk)
+            foreach (var v in new[] { "keep", "mixed", "unsure", "junk" })
+            {
+                var (cNoTty, _, eNoTty) = await RunCli(
+                    ["--set-verdict", "new@ex.com", v, "--force", "--config", cfgPath],
+                    isInputRedirected: true, isOutputRedirected: false, stdin: "APPROVE 1\n");
+                Assert.Equal(1, cNoTty);
+                Assert.Contains("Interactive terminal required", eNoTty);
+            }
+
+            // 5. --set-verdict keep/mixed/unsure needs interactive terminal, NO typed token
+            var (cKeep, outKeep, _) = await RunCli(
+                ["--set-verdict", "nonjunk@ex.com", "keep", "--force", "--config", cfgPath],
+                isInputRedirected: false, isOutputRedirected: false, stdin: "");
+            Assert.Equal(0, cKeep);
+            Assert.Contains("nonjunk@ex.com -> keep", outKeep);
+
+            // 6. --set-verdict junk requires exact APPROVE 1 even with --force; wrong token aborts with no change
+            var (cJunkAbort, outJunkAbort, errJunkAbort) = await RunCli(
+                ["--set-verdict", "badjunk@ex.com", "junk", "--force", "--config", cfgPath],
+                isInputRedirected: false, isOutputRedirected: false, stdin: "YES\n");
+            Assert.Equal(1, cJunkAbort);
+            Assert.Contains("badjunk@ex.com", outJunkAbort);
+            Assert.Contains("Aborted", outJunkAbort);
+            Assert.Equal(0L, ScalarLong(dbPath, "SELECT COUNT(*) FROM verdicts WHERE sender_address = 'badjunk@ex.com';"));
+
+            var (cJunkOk, outJunkOk, _) = await RunCli(
+                ["--set-verdict", "badjunk@ex.com", "junk", "--force", "--config", cfgPath],
+                isInputRedirected: false, isOutputRedirected: false, stdin: "APPROVE 1\n");
+            Assert.Equal(0, cJunkOk);
+            Assert.Contains("badjunk@ex.com -> junk", outJunkOk);
+            Assert.Equal(1L, ScalarLong(dbPath, "SELECT COUNT(*) FROM verdicts WHERE sender_address = 'badjunk@ex.com' AND verdict = 'junk' AND approved_by = 'human';"));
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task ImportVerdicts_UnterminatedQuoteRejectsOnlyBrokenRecord_AndDuplicatesKeepLastAndReportCount()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var (dbPath, cfgPath) = SeedDatabase(dir, "a@ex.com", "b@ex.com", "c@ex.com");
+            var csvPath = Path.Combine(dir, "quotes-and-dups.csv");
+            File.WriteAllText(
+                csvPath,
+                "sender_address,verdict,note\n" +
+                "a@ex.com,junk,\"unterminated quote\n" +
+                "b@ex.com,junk,first verdict\n" +
+                "c@ex.com,mixed,valid row after broken line\n" +
+                "B@EX.COM,keep,last wins\n");
+
+            var (code, output, err) = await RunCli(["--import-verdicts", csvPath, "--config", cfgPath, "--plain"]);
+            Assert.Equal(0, code);
+            Assert.Equal("", err);
+            Assert.Contains("imported:                 2", output);
+            Assert.Contains("duplicates (kept last):   1", output);
+            Assert.Contains("rejected:                 1", output);
+            Assert.Contains("line 2: unterminated quoted field", output);
+            Assert.Contains("keep:    1", output);
+            Assert.Contains("junk:    0", output);
+            Assert.Contains("mixed:   1", output);
+
+            var q = DatabaseQuery.ExecuteReadOnlyQuery(dbPath, "SELECT sender_address, verdict, note FROM verdicts ORDER BY sender_address");
+            Assert.Equal(2, q.Rows.Count);
+            Assert.Equal("b@ex.com", q.Rows[0][0]);
+            Assert.Equal("keep", q.Rows[0][1]);
+            Assert.Equal("last wins", q.Rows[0][2]);
+            Assert.Equal("c@ex.com", q.Rows[1][0]);
+            Assert.Equal("mixed", q.Rows[1][1]);
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
+    public void ImportApprove_RefusesWhenApprovedJunkSetDiffersFromConfirmedPreview_AndWritesNothing()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var (dbPath, _) = SeedDatabase(dir, "a@x.example", "b@x.example");
+            var rows = VerdictImporter.ParseText("sender_address,verdict,note\na@x.example,junk,\nb@x.example,junk,\n");
+
+            using (var store = new StateStore(dbPath, TextWriter.Null))
+            {
+                var ex = Assert.Throws<InvalidOperationException>(() =>
+                    store.ImportVerdicts(rows, approve: true, confirmedJunkSenders: ["a@x.example"]));
+                Assert.Contains("changed since the confirmation preview", ex.Message);
+                using (var conn = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = dbPath, Pooling = false }.ToString()))
+                {
+                    conn.Open();
+                    using var cmd = conn.CreateCommand();
+                    cmd.CommandText = "SELECT COUNT(*) FROM verdicts;";
+                    Assert.Equal(0L, (long)cmd.ExecuteScalar()!);
+                }
+
+                var ok = store.ImportVerdicts(rows, approve: true, confirmedJunkSenders: ["b@x.example", "a@x.example"]);
+                Assert.Equal(2, ok.JunkCount);
+            }
         }
         finally
         {

@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -58,11 +59,16 @@ public class CleanupTests
     {
         public uint LiveUidValidity { get; set; } = 100;
         public Dictionary<uint, LiveMessageMetadata> LiveMessages { get; } = [];
+        public Dictionary<ulong, IReadOnlyList<uint>>? CustomThreadSearch { get; set; }
         public List<string> OpenedFolders { get; } = [];
         public List<string> CreatedLabels { get; } = [];
         public List<(IReadOnlyList<uint> Uids, string Label)> AddedBatches { get; } = [];
         public List<(IReadOnlyList<uint> Uids, string Label)> RemovedBatches { get; } = [];
         public int FetchCallCount { get; private set; }
+        public int ThreadSearchCount { get; private set; }
+        public int MessageIdSearchCount { get; private set; }
+        public int FailAfterAddBatchIndex { get; set; } = -1;
+        private int _addBatchCounter;
 
         public Task<uint> OpenFolderReadWriteAsync(string folderName, CancellationToken cancellationToken = default)
         {
@@ -84,6 +90,33 @@ public class CleanupTests
             return Task.FromResult<IReadOnlyList<LiveMessageMetadata>>(list);
         }
 
+        public Task<IReadOnlyList<uint>> SearchThreadUidsAsync(ulong gmailThreadId, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            ThreadSearchCount++;
+            if (CustomThreadSearch is not null && CustomThreadSearch.TryGetValue(gmailThreadId, out var custom))
+                return Task.FromResult(custom);
+
+            var matched = LiveMessages.Values
+                .Where(m => m.GmailThreadId == gmailThreadId)
+                .Select(m => m.Uid)
+                .OrderBy(u => u)
+                .ToList();
+            return Task.FromResult<IReadOnlyList<uint>>(matched);
+        }
+
+        public Task<IReadOnlyList<uint>> SearchMessageIdUidsAsync(ulong gmailMessageId, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            MessageIdSearchCount++;
+            var matched = LiveMessages.Values
+                .Where(m => m.GmailMessageId == gmailMessageId)
+                .Select(m => m.Uid)
+                .OrderBy(u => u)
+                .ToList();
+            return Task.FromResult<IReadOnlyList<uint>>(matched);
+        }
+
         public Task EnsureLabelExistsAsync(string labelName, CancellationToken cancellationToken = default)
         {
             CreatedLabels.Add(labelName);
@@ -101,6 +134,10 @@ public class CleanupTests
                     LiveMessages[uid] = meta with { GmailLabels = [.. meta.GmailLabels, labelName] };
                 }
             }
+
+            if (_addBatchCounter++ == FailAfterAddBatchIndex)
+                throw new IOException("Simulated connection drop after STORE was applied on server.");
+
             return Task.CompletedTask;
         }
 
@@ -171,16 +208,20 @@ public class CleanupTests
         return cfgPath;
     }
 
-    private static string FindRepoRoot()
+    private static string FindRepoRoot([CallerFilePath] string callerFilePath = "")
     {
-        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        if (string.IsNullOrWhiteSpace(callerFilePath))
+            throw new DirectoryNotFoundException("CallerFilePath was empty; could not locate repository root (OttoZampe.slnx).");
+
+        var startDir = Path.GetDirectoryName(Path.GetFullPath(callerFilePath));
+        var dir = startDir is null ? null : new DirectoryInfo(startDir);
         while (dir is not null)
         {
             if (File.Exists(Path.Combine(dir.FullName, "OttoZampe.slnx")))
                 return dir.FullName;
             dir = dir.Parent;
         }
-        throw new DirectoryNotFoundException("Could not locate repository root (OttoZampe.slnx).");
+        throw new DirectoryNotFoundException($"Could not locate repository root (OttoZampe.slnx) walking up from '{callerFilePath}'.");
     }
 
     [Fact]
@@ -755,33 +796,34 @@ public class CleanupTests
             Assert.NotNull(plan.PlanId);
             Assert.Equal(16, plan.TotalEligibleMessages);
 
-            // Build fake live state where UIDs 1..9 fail each distinct live check and UIDs 10..16 pass (incl. tool label on 16).
+            // Build fake live state where UIDs 1..9 and 16 fail each distinct live check and UIDs 10..15 pass.
+            const string promoSubj = "Weekly deals 50% off";
             FakeMessageLabeler BuildLiveFake(uint uidValidity = 100)
             {
                 var fake = new FakeMessageLabeler { LiveUidValidity = uidValidity };
                 // 1: message_key mismatch
-                fake.LiveMessages[1] = new LiveMessageMetadata(1, 999_999UL, 5001UL, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox"]);
+                fake.LiveMessages[1] = new LiveMessageMetadata(1, 999_999UL, 5001UL, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox"], promoSubj);
                 // 2: sender mismatch
-                fake.LiveMessages[2] = new LiveMessageMetadata(2, 1002UL, 5002UL, "other@shop.example", OldDate, MessageFlags.None, ["\\Inbox"]);
+                fake.LiveMessages[2] = new LiveMessageMetadata(2, 1002UL, 5002UL, "other@shop.example", OldDate, MessageFlags.None, ["\\Inbox"], promoSubj);
                 // 3: INTERNALDATE too recent (even though stored Date header was old!)
-                fake.LiveMessages[3] = new LiveMessageMetadata(3, 1003UL, 5003UL, "promo@shop.example", RecentDate, MessageFlags.None, ["\\Inbox"]);
+                fake.LiveMessages[3] = new LiveMessageMetadata(3, 1003UL, 5003UL, "promo@shop.example", RecentDate, MessageFlags.None, ["\\Inbox"], promoSubj);
                 // 4: starred/flagged
-                fake.LiveMessages[4] = new LiveMessageMetadata(4, 1004UL, 5004UL, "promo@shop.example", OldDate, MessageFlags.Flagged, ["\\Inbox", "\\Starred"]);
+                fake.LiveMessages[4] = new LiveMessageMetadata(4, 1004UL, 5004UL, "promo@shop.example", OldDate, MessageFlags.Flagged, ["\\Inbox", "\\Starred"], promoSubj);
                 // 5: sent
-                fake.LiveMessages[5] = new LiveMessageMetadata(5, 1005UL, 5005UL, "promo@shop.example", OldDate, MessageFlags.None, ["\\Sent"]);
+                fake.LiveMessages[5] = new LiveMessageMetadata(5, 1005UL, 5005UL, "promo@shop.example", OldDate, MessageFlags.None, ["\\Sent"], promoSubj);
                 // 6: drafts
-                fake.LiveMessages[6] = new LiveMessageMetadata(6, 1006UL, 5006UL, "promo@shop.example", OldDate, MessageFlags.Draft, ["\\Drafts"]);
+                fake.LiveMessages[6] = new LiveMessageMetadata(6, 1006UL, 5006UL, "promo@shop.example", OldDate, MessageFlags.Draft, ["\\Drafts"], promoSubj);
                 // 7: user-created label
-                fake.LiveMessages[7] = new LiveMessageMetadata(7, 1007UL, 5007UL, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox", "Receipts"]);
+                fake.LiveMessages[7] = new LiveMessageMetadata(7, 1007UL, 5007UL, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox", "Receipts"], promoSubj);
                 // 8: already carrying run label
-                fake.LiveMessages[8] = new LiveMessageMetadata(8, 1008UL, 5008UL, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox", runLabel]);
+                fake.LiveMessages[8] = new LiveMessageMetadata(8, 1008UL, 5008UL, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox", runLabel], promoSubj);
                 // 9: live thread id changed
-                fake.LiveMessages[9] = new LiveMessageMetadata(9, 1009UL, 99999UL, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox"]);
+                fake.LiveMessages[9] = new LiveMessageMetadata(9, 1009UL, 99999UL, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox"], promoSubj);
                 // 10..15: clean passing
                 for (uint u = 10; u <= 15; u++)
-                    fake.LiveMessages[u] = new LiveMessageMetadata(u, 1000UL + u, 5000UL + u, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox"]);
-                // 16: clean passing with an older tool label (allowed!)
-                fake.LiveMessages[16] = new LiveMessageMetadata(16, 1016UL, 5016UL, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox", "OttoZampe/junk-20260101-0000"]);
+                    fake.LiveMessages[u] = new LiveMessageMetadata(u, 1000UL + u, 5000UL + u, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox"], promoSubj);
+                // 16: carries an older OttoZampe/junk-* label -> skipped as already_labelled (no double labelling across plans!)
+                fake.LiveMessages[16] = new LiveMessageMetadata(16, 1016UL, 5016UL, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox", "OttoZampe/junk-20260101-0000"], promoSubj);
                 return fake;
             }
 
@@ -793,7 +835,7 @@ public class CleanupTests
                 CleanupRunner.ApplyAsync(
                     storeOpen, account, expiredFake,
                     new ApplyOptions(plan.PlanId!, "personal"),
-                    _ => { }, _ => "LABEL 7",
+                    _ => { }, _ => "LABEL 6",
                     nowUtc: NowUtc.AddDays(8), batchDelay: TimeSpan.Zero));
             Assert.Empty(expiredFake.OpenedFolders);
 
@@ -803,7 +845,7 @@ public class CleanupTests
                 CleanupRunner.ApplyAsync(
                     storeOpen, account, badUidValFake,
                     new ApplyOptions(plan.PlanId!, "personal"),
-                    _ => { }, _ => "LABEL 7",
+                    _ => { }, _ => "LABEL 6",
                     nowUtc: NowUtc, batchDelay: TimeSpan.Zero));
             Assert.Empty(badUidValFake.CreatedLabels);
             Assert.Empty(badUidValFake.AddedBatches);
@@ -818,7 +860,7 @@ public class CleanupTests
                 _ => throw new InvalidOperationException("Dry-run must not prompt."),
                 nowUtc: NowUtc, batchDelay: TimeSpan.Zero);
             Assert.True(dryRes.DryRun);
-            Assert.Equal(7, dryRes.CandidateCount);
+            Assert.Equal(6, dryRes.CandidateCount);
             Assert.Equal(0, dryRes.LabelledCount);
             Assert.True(dryFake.FetchCallCount > 0);
             Assert.Empty(dryFake.CreatedLabels);
@@ -831,12 +873,12 @@ public class CleanupTests
             Assert.Equal(1, dryPreview.SkippedByReason[CleanupReasons.Sent]);
             Assert.Equal(1, dryPreview.SkippedByReason[CleanupReasons.Drafts]);
             Assert.Equal(1, dryPreview.SkippedByReason[CleanupReasons.UserLabel]);
-            Assert.Equal(1, dryPreview.SkippedByReason[CleanupReasons.AlreadyLabelled]);
+            Assert.Equal(2, dryPreview.SkippedByReason[CleanupReasons.AlreadyLabelled]); // UID 8 + UID 16
             Assert.Equal(1, dryPreview.SkippedByReason[CleanupReasons.ThreadChanged]);
             Assert.Equal(0L, ScalarLong(dbPath, "SELECT COUNT(*) FROM actions;"));
 
             // 4. Wrong confirmation token aborts with zero label creation and zero store calls.
-            foreach (var badToken in new[] { "", "label 7", "LABEL 8", "YES", "LABEL 7 " })
+            foreach (var badToken in new[] { "", "label 6", "LABEL 7", "YES", "LABEL 6 " })
             {
                 var abortFake = BuildLiveFake();
                 var abortRes = await CleanupRunner.ApplyAsync(
@@ -860,11 +902,11 @@ public class CleanupTests
             Assert.False(applyRes.Aborted);
             Assert.NotNull(applyRes.RunId);
             Assert.Equal(runLabel, applyRes.Label);
-            Assert.Equal(7, applyRes.LabelledCount);
+            Assert.Equal(6, applyRes.LabelledCount);
             Assert.Single(applyFake.CreatedLabels, runLabel);
             Assert.Single(applyFake.AddedBatches);
-            Assert.Equal(new uint[] { 10, 11, 12, 13, 14, 15, 16 }, applyFake.AddedBatches[0].Uids);
-            Assert.Equal(7L, ScalarLong(dbPath, "SELECT COUNT(*) FROM actions WHERE status = 'applied';"));
+            Assert.Equal(new uint[] { 10, 11, 12, 13, 14, 15 }, applyFake.AddedBatches[0].Uids);
+            Assert.Equal(6L, ScalarLong(dbPath, "SELECT COUNT(*) FROM actions WHERE status = 'applied';"));
 
             // 6. Idempotent second apply skips all already-recorded (actions) and already-labelled messages, making zero store calls.
             var secondRes = await CleanupRunner.ApplyAsync(
@@ -873,11 +915,11 @@ public class CleanupTests
                 _ => { }, _ => throw new InvalidOperationException("Nothing to label; must not prompt."),
                 nowUtc: NowUtc, batchDelay: TimeSpan.Zero);
             Assert.Equal(0, secondRes.LabelledCount);
-            Assert.Equal(7, secondRes.SkippedByReason[CleanupReasons.AlreadyApplied]);
-            Assert.Equal(1, secondRes.SkippedByReason[CleanupReasons.AlreadyLabelled]);
+            Assert.Equal(6, secondRes.SkippedByReason[CleanupReasons.AlreadyApplied]);
+            Assert.Equal(2, secondRes.SkippedByReason[CleanupReasons.AlreadyLabelled]);
             Assert.Single(applyFake.AddedBatches); // still 1 batch from first run
 
-            // Also verify cross-minute idempotency via actions table (new run label timestamp still skips all 7 recorded messages).
+            // Also verify cross-minute idempotency via actions table (new run label timestamp still skips all 6 recorded messages).
             var laterFake = BuildLiveFake();
             laterFake.LiveMessages[8] = laterFake.LiveMessages[8] with { GmailLabels = ["\\Inbox", CleanupRunner.FormatRunLabel(NowUtc.AddMinutes(5))] };
             var thirdRes = await CleanupRunner.ApplyAsync(
@@ -886,43 +928,34 @@ public class CleanupTests
                 _ => { }, _ => throw new InvalidOperationException("Nothing to label; must not prompt."),
                 nowUtc: NowUtc.AddMinutes(5), batchDelay: TimeSpan.Zero);
             Assert.Equal(0, thirdRes.LabelledCount);
-            Assert.Equal(7, thirdRes.SkippedByReason[CleanupReasons.AlreadyApplied]);
+            Assert.Equal(6, thirdRes.SkippedByReason[CleanupReasons.AlreadyApplied]);
             Assert.Empty(laterFake.AddedBatches);
 
-            // 7. Undo verifies UIDVALIDITY (mismatch aborts), verifies message_key (mismatch skipped), requires UNDO <count>, removes label, marks undone.
-            applyFake.LiveUidValidity = 999;
-            await Assert.ThrowsAsync<InvalidOperationException>(() =>
-                CleanupRunner.UndoAsync(
-                    storeOpen, [account], (_, _) => Task.FromResult<IMessageLabeler>(applyFake),
-                    new UndoOptions(applyRes.RunId!, "personal"),
-                    _ => { }, expected => expected,
-                    batchDelay: TimeSpan.Zero));
-            applyFake.LiveUidValidity = 100;
-
-            // Tamper UID 10's live message_key so undo skips it and only undoes 6.
+            // 7. Undo verifies message_key (mismatch skipped), requires UNDO <count>, removes label, marks undone.
+            // Tamper UID 10's live message_key so undo skips it and only undoes 5.
             applyFake.LiveMessages[10] = applyFake.LiveMessages[10] with { GmailMessageId = 777_777UL };
 
             // Wrong undo token aborts without calling RemoveLabelAsync.
             var undoAbort = await CleanupRunner.UndoAsync(
                 storeOpen, [account], (_, _) => Task.FromResult<IMessageLabeler>(applyFake),
                 new UndoOptions(applyRes.RunId!, "personal"),
-                _ => { }, _ => "UNDO 7",
+                _ => { }, _ => "UNDO 6",
                 batchDelay: TimeSpan.Zero);
             Assert.True(undoAbort.AnyAborted);
             Assert.Empty(applyFake.RemovedBatches);
 
-            // Exact token "UNDO 6" succeeds and marks the 6 actions undone.
+            // Exact token "UNDO 5" succeeds and marks the 5 actions undone.
             var undoOk = await CleanupRunner.UndoAsync(
                 storeOpen, [account], (_, _) => Task.FromResult<IMessageLabeler>(applyFake),
                 new UndoOptions(applyRes.RunId!, "personal"),
                 _ => { }, expected => expected,
                 batchDelay: TimeSpan.Zero);
             Assert.False(undoOk.AnyAborted);
-            Assert.Equal(6, undoOk.TotalUndone);
+            Assert.Equal(5, undoOk.TotalUndone);
             Assert.Equal(1, undoOk.Accounts[0].SkippedByReason[CleanupReasons.MessageKeyMismatch]);
             Assert.Single(applyFake.RemovedBatches);
-            Assert.Equal(new uint[] { 11, 12, 13, 14, 15, 16 }, applyFake.RemovedBatches[0].Uids);
-            Assert.Equal(6L, ScalarLong(dbPath, "SELECT COUNT(*) FROM actions WHERE status = 'undone';"));
+            Assert.Equal(new uint[] { 11, 12, 13, 14, 15 }, applyFake.RemovedBatches[0].Uids);
+            Assert.Equal(5L, ScalarLong(dbPath, "SELECT COUNT(*) FROM actions WHERE status = 'undone';"));
             Assert.Equal(1L, ScalarLong(dbPath, "SELECT COUNT(*) FROM actions WHERE status = 'applied';"));
         }
         finally
@@ -950,12 +983,12 @@ public class CleanupTests
                 for (uint u = 1; u <= totalS1; u++)
                 {
                     msgs.Add(MakePromoMessage("personal", "bulk@shop.example", u, gmMsgId: 100_000UL + u, gmThreadId: 200_000UL + u, uidValidity: 42));
-                    fake.LiveMessages[u] = new LiveMessageMetadata(u, 100_000UL + u, 200_000UL + u, "bulk@shop.example", OldDate, MessageFlags.None, ["\\Inbox"]);
+                    fake.LiveMessages[u] = new LiveMessageMetadata(u, 100_000UL + u, 200_000UL + u, "bulk@shop.example", OldDate, MessageFlags.None, ["\\Inbox"], "Weekly deals 50% off");
                 }
                 for (uint u = totalS1 + 1; u <= totalS1 + 10; u++)
                 {
                     msgs.Add(MakePromoMessage("personal", "other@shop.example", u, gmMsgId: 100_000UL + u, gmThreadId: 200_000UL + u, uidValidity: 42));
-                    fake.LiveMessages[u] = new LiveMessageMetadata(u, 100_000UL + u, 200_000UL + u, "other@shop.example", OldDate, MessageFlags.None, ["\\Inbox"]);
+                    fake.LiveMessages[u] = new LiveMessageMetadata(u, 100_000UL + u, 200_000UL + u, "other@shop.example", OldDate, MessageFlags.None, ["\\Inbox"], "Weekly deals 50% off");
                 }
                 store.ApplyUpdates([new PendingStateUpdate("personal", AllFolder, 42, 1, totalS1 + 10, msgs.Count)], msgs);
                 store.SetVerdict("bulk@shop.example", "junk", null, source: "agent");
@@ -1034,7 +1067,7 @@ public class CleanupTests
 
             var fake = new FakeMessageLabeler { LiveUidValidity = 100 };
             for (uint u = 1; u <= 6; u++)
-                fake.LiveMessages[u] = new LiveMessageMetadata(u, 10_000UL + u, 20_000UL + u, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox"]);
+                fake.LiveMessages[u] = new LiveMessageMetadata(u, 10_000UL + u, 20_000UL + u, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox"], "Weekly deals 50% off");
 
             // 1. Stdin redirected -> refused, zero store calls.
             var errStdin = new StringWriter();
@@ -1269,7 +1302,7 @@ public class CleanupTests
                 Assert.False(store.PlanExists("missing"));
             }
 
-            Assert.Equal(5L, ScalarLong(dbPath, "PRAGMA user_version;"));
+            Assert.Equal(StateStore.CurrentSchemaVersion, ScalarLong(dbPath, "PRAGMA user_version;"));
             Assert.Equal(1L, ScalarLong(dbPath, "SELECT COUNT(*) FROM messages;"));
             Assert.Equal(1L, ScalarLong(dbPath, "SELECT COUNT(*) FROM folder_state;"));
             Assert.Equal(1L, ScalarLong(dbPath, "SELECT COUNT(*) FROM verdicts;"));
@@ -1292,6 +1325,65 @@ public class CleanupTests
         }
     }
 
+    private static readonly (string Name, Regex Pattern)[] ForbiddenSourcePatterns =
+    [
+        ("ExpungeAsync/Expunge", new Regex(@"\bExpunge(?:Async)?\b", RegexOptions.Compiled)),
+        ("MoveToAsync/MoveTo", new Regex(@"\bMoveTo(?:Async)?\b", RegexOptions.Compiled)),
+        ("CopyToAsync/CopyTo", new Regex(@"\bCopyTo(?:Async)?\b", RegexOptions.Compiled)),
+        ("DeleteAsync", new Regex(@"\bDeleteAsync\b", RegexOptions.Compiled)),
+        ("Sync Delete", new Regex(@"(?<!_store)(?<!\bFile)(?<!\bDirectory)\.\s*Delete\b", RegexOptions.Compiled)),
+        ("AddFlagsAsync/AddFlags", new Regex(@"\bAddFlags(?:Async)?\b", RegexOptions.Compiled)),
+        ("RemoveFlagsAsync/RemoveFlags", new Regex(@"\bRemoveFlags(?:Async)?\b", RegexOptions.Compiled)),
+        ("SetFlagsAsync/SetFlags", new Regex(@"\bSetFlags(?:Async)?\b", RegexOptions.Compiled)),
+        ("StoreAsync/Store", new Regex(@"(?<=[\w\)\]])\.Store(?:Async)?\b|\.\s*Store(?:Async)?\s*\(", RegexOptions.Compiled)),
+        ("StoreFlagsRequest", new Regex(@"\bStoreFlagsRequest\b", RegexOptions.Compiled)),
+        ("AppendAsync", new Regex(@"\bAppendAsync\b", RegexOptions.Compiled)),
+        ("Sync Append", new Regex(@"\b(?!sb\b)\w+\s*\.\s*Append\b", RegexOptions.Compiled)),
+        ("SmtpClient", new Regex(@"\bSmtpClient\b", RegexOptions.Compiled)),
+        ("Close(true)/CloseAsync(true)", new Regex(@"\bClose(?:Async)?\s*\(\s*(?:expunge\s*:\s*)?true\b", RegexOptions.Compiled)),
+        ("SetLabelsAsync/SetLabels", new Regex(@"\bSetLabels(?:Async)?\b", RegexOptions.Compiled)),
+        ("ReplaceAsync", new Regex(@"\bReplaceAsync\b", RegexOptions.Compiled)),
+        ("Sync Replace", new Regex(@"(?<!password)(?<!Regex)(?<!\))\.\s*Replace\b", RegexOptions.Compiled)),
+        ("RenameAsync/Rename", new Regex(@"\bRename(?:Async)?\b", RegexOptions.Compiled)),
+        ("Numeric FolderAccess cast", new Regex(@"\(\s*FolderAccess\s*\)\s*(?:0x[0-9a-fA-F]+|\d+)", RegexOptions.Compiled)),
+        ("Dynamic FolderAccess conversion", new Regex(@"\bEnum\s*\.\s*(?:ToObject|Parse)\b[^;\n]*\bFolderAccess\b", RegexOptions.Compiled)),
+        ("System.Reflection", new Regex(@"\bSystem\s*\.\s*Reflection\b", RegexOptions.Compiled)),
+        ("Reflection method lookup", new Regex(@"\.\s*(?:GetMethod(?:s)?|InvokeMember)\s*\(", RegexOptions.Compiled))
+    ];
+
+    private static readonly (string Name, Regex Pattern)[] LabelerOnlySourcePatterns =
+    [
+        ("FolderAccess.ReadWrite", new Regex(@"\bFolderAccess\s*\.\s*ReadWrite\b", RegexOptions.Compiled)),
+        ("AddLabelsAsync/AddLabels", new Regex(@"\bAddLabels(?:Async)?\b", RegexOptions.Compiled)),
+        ("RemoveLabelsAsync/RemoveLabels", new Regex(@"\bRemoveLabels(?:Async)?\b", RegexOptions.Compiled)),
+        ("CreateAsync", new Regex(@"\bCreateAsync\b", RegexOptions.Compiled))
+    ];
+
+    private static List<string> ScanSourceText(string fileName, string text, out bool foundReadWrite)
+    {
+        var violations = new List<string>();
+        foundReadWrite = false;
+
+        foreach (var (name, regex) in ForbiddenSourcePatterns)
+        {
+            if (regex.IsMatch(text))
+                violations.Add($"{fileName}: forbidden mailbox/reflection API '{name}' referenced.");
+        }
+
+        foreach (var (name, regex) in LabelerOnlySourcePatterns)
+        {
+            if (regex.IsMatch(text))
+            {
+                if (!string.Equals(fileName, "GmailLabeler.cs", StringComparison.OrdinalIgnoreCase))
+                    violations.Add($"{fileName}: '{name}' is only permitted in GmailLabeler.cs.");
+                else if (name == "FolderAccess.ReadWrite")
+                    foundReadWrite = true;
+            }
+        }
+
+        return violations;
+    }
+
     [Fact]
     public void SourceScan_ForbidsDestructiveMailboxApis_AndIsolatesReadWriteToGmailLabeler()
     {
@@ -1303,29 +1395,6 @@ public class CleanupTests
 
         Assert.NotEmpty(csFiles);
 
-        var forbiddenPatterns = new (string Name, Regex Pattern)[]
-        {
-            ("ExpungeAsync/Expunge", new Regex(@"\bExpunge(?:Async)?\s*\(", RegexOptions.Compiled)),
-            ("MoveToAsync/MoveTo", new Regex(@"\bMoveTo(?:Async)?\s*\(", RegexOptions.Compiled)),
-            ("CopyToAsync/CopyTo", new Regex(@"\bCopyTo(?:Async)?\s*\(", RegexOptions.Compiled)),
-            ("DeleteAsync", new Regex(@"\bDeleteAsync\s*\(", RegexOptions.Compiled)),
-            ("AddFlagsAsync/AddFlags", new Regex(@"\bAddFlags(?:Async)?\s*\(", RegexOptions.Compiled)),
-            ("RemoveFlagsAsync/RemoveFlags", new Regex(@"\bRemoveFlags(?:Async)?\s*\(", RegexOptions.Compiled)),
-            ("SetFlagsAsync/SetFlags", new Regex(@"\bSetFlags(?:Async)?\s*\(", RegexOptions.Compiled)),
-            ("StoreAsync/Store", new Regex(@"\.\s*Store(?:Async)?\s*\(", RegexOptions.Compiled)),
-            ("StoreFlagsRequest", new Regex(@"\bStoreFlagsRequest\b", RegexOptions.Compiled)),
-            ("AppendAsync", new Regex(@"\bAppendAsync\s*\(", RegexOptions.Compiled)),
-            ("SmtpClient", new Regex(@"\bSmtpClient\b", RegexOptions.Compiled))
-        };
-
-        var labelerOnlyPatterns = new (string Name, Regex Pattern)[]
-        {
-            ("FolderAccess.ReadWrite", new Regex(@"\bFolderAccess\s*\.\s*ReadWrite\b", RegexOptions.Compiled)),
-            ("AddLabelsAsync", new Regex(@"\bAddLabelsAsync\s*\(", RegexOptions.Compiled)),
-            ("RemoveLabelsAsync", new Regex(@"\bRemoveLabelsAsync\s*\(", RegexOptions.Compiled)),
-            ("CreateAsync", new Regex(@"\bCreateAsync\s*\(", RegexOptions.Compiled))
-        };
-
         var violations = new List<string>();
         bool foundReadWriteInLabeler = false;
 
@@ -1333,26 +1402,851 @@ public class CleanupTests
         {
             var fileName = Path.GetFileName(file);
             var text = File.ReadAllText(file);
-
-            foreach (var (name, regex) in forbiddenPatterns)
-            {
-                if (regex.IsMatch(text))
-                    violations.Add($"{fileName}: forbidden mailbox API '{name}' referenced.");
-            }
-
-            foreach (var (name, regex) in labelerOnlyPatterns)
-            {
-                if (regex.IsMatch(text))
-                {
-                    if (!string.Equals(fileName, "GmailLabeler.cs", StringComparison.OrdinalIgnoreCase))
-                        violations.Add($"{fileName}: '{name}' is only permitted in GmailLabeler.cs.");
-                    else if (name == "FolderAccess.ReadWrite")
-                        foundReadWriteInLabeler = true;
-                }
-            }
+            violations.AddRange(ScanSourceText(fileName, text, out var hasRw));
+            if (hasRw)
+                foundReadWriteInLabeler = true;
         }
 
         Assert.True(foundReadWriteInLabeler, "Expected FolderAccess.ReadWrite inside GmailLabeler.cs.");
         Assert.True(violations.Count == 0, "Source-scan violations:\n" + string.Join("\n", violations));
+    }
+
+    [Fact]
+    public async Task CredentialStore_RealWindowsStoreOnlyConstructedByEntryPoint_NullStoreNeverFallsBack()
+    {
+        var srcDir = Path.Combine(FindRepoRoot(), "src");
+        var constructions = Directory.GetFiles(srcDir, "*.cs", SearchOption.AllDirectories)
+            .Where(p => !p.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase))
+            .SelectMany(p => Regex.Matches(File.ReadAllText(p), @"\bnew\s+WindowsCredentialStore\s*\(").Select(_ => Path.GetFileName(p)))
+            .ToList();
+        Assert.Equal(["Program.cs"], constructions);
+        var programText = File.ReadAllText(Path.Combine(srcDir, "OttoZampe", "Program.cs"));
+        Assert.Contains("CliDispatcher.RunAsync(args, credentialStore: new WindowsCredentialStore())", programText);
+
+        // Without an injected store, a credential command must fail before any credential lookup or deletion.
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => CliDispatcher.RunAsync(
+            ["--delete-password", "made-up-test-account"], new StringWriter(), new StringWriter(), _ => null,
+            isInputRedirected: false, isOutputRedirected: false));
+        Assert.Contains("No credential store configured", ex.Message);
+    }
+
+    [Theory]
+    [InlineData("await folder.CloseAsync(true, ct);")]
+    [InlineData("folder.Close(true);")]
+    [InlineData("await folder.SetLabelsAsync(uids, new[]{\"x\"}, true, ct);")]
+    [InlineData("folder.SetLabels(uids, labels, true);")]
+    [InlineData("await folder.ReplaceAsync(uid, msg, ct);")]
+    [InlineData("folder.Replace(uid, msg);")]
+    [InlineData("await folder.RenameAsync(parent, \"x\", ct);")]
+    [InlineData("folder.Rename(parent, \"x\");")]
+    [InlineData("folder.Delete();")]
+    [InlineData("folder.Append(msg);")]
+    [InlineData("await folder.OpenAsync((FolderAccess)2, ct);")]
+    [InlineData("Func<IList<UniqueId>,CancellationToken,Task> f = folder.ExpungeAsync;")]
+    [InlineData("using System.Reflection;")]
+    [InlineData("typeof(ImapFolder).GetMethod(\"Expu\" + \"ngeAsync\");")]
+    [InlineData("folder.AddLabels(uids, labels, true);")]
+    [InlineData("folder.RemoveLabels(uids, labels, true);")]
+    public void SourceScan_CatchesBypassSnippetsOutsideGmailLabeler(string snippet)
+    {
+        var violations = ScanSourceText("OtherFile.cs", snippet, out _);
+        Assert.NotEmpty(violations);
+    }
+
+    [Fact]
+    public async Task Apply_RecordBeforeLabel_FailureAfterBatch2Store_UndoRemovesAllAndRerunDoesNotDoubleLabel()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var dbPath = Path.Combine(dir, "state.db");
+            var cfgPath = WriteAccountsConfig(dir, "personal", "me@gmail.com");
+            var account = ConfigLoader.Load(cfgPath)[0];
+            const int total = 1200; // 3 batches: 500, 500, 200
+
+            var fake = new FakeMessageLabeler { LiveUidValidity = 100, FailAfterAddBatchIndex = 1 };
+            using (var store = new StateStore(dbPath, TextWriter.Null))
+            {
+                var msgs = new List<ScannedMessage>(total);
+                for (uint u = 1; u <= total; u++)
+                {
+                    msgs.Add(MakePromoMessage("personal", "bulk@shop.example", u, gmMsgId: 10_000UL + u, gmThreadId: 50_000UL + u));
+                    fake.LiveMessages[u] = new LiveMessageMetadata(u, 10_000UL + u, 50_000UL + u, "bulk@shop.example", OldDate, MessageFlags.None, ["\\Inbox"], "Weekly deals 50% off");
+                }
+                store.ApplyUpdates([new PendingStateUpdate("personal", AllFolder, 100, 1, total, total)], msgs);
+                store.SetVerdict("bulk@shop.example", "junk", null, source: "agent");
+            }
+
+            var plan = CleanupPlanner.CreatePlan(dbPath, CleanupPolicy.Default, new PlanOptions(), NowUtc);
+            using var openStore = new StateStore(dbPath, TextWriter.Null, allowMigrate: false);
+
+            // Failure injected AFTER server applied batch 2 (index 1).
+            await Assert.ThrowsAsync<IOException>(() =>
+                CleanupRunner.ApplyAsync(
+                    openStore, account, fake,
+                    new ApplyOptions(plan.PlanId!, "personal"),
+                    _ => { }, expected => expected,
+                    nowUtc: NowUtc, batchDelay: TimeSpan.Zero));
+
+            // Batches 1 and 2 are both recorded: 500 'applied' + 500 'pending' = 1000 rows, matching the 1000 labelled on server.
+            Assert.Equal(500L, ScalarLong(dbPath, "SELECT COUNT(*) FROM actions WHERE status = 'applied';"));
+            Assert.Equal(500L, ScalarLong(dbPath, "SELECT COUNT(*) FROM actions WHERE status = 'pending';"));
+            var firstRunLabel = CleanupRunner.FormatRunLabel(NowUtc);
+            Assert.Equal(1000, fake.LiveMessages.Values.Count(m => m.GmailLabels.Contains(firstRunLabel)));
+
+            // Find run_id from actions table.
+            string run1Id;
+            using (var conn = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = dbPath, Pooling = false }.ToString()))
+            {
+                conn.Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "SELECT DISTINCT run_id FROM actions;";
+                run1Id = (string)cmd.ExecuteScalar()!;
+            }
+
+            // Rerun 1 minute later must treat all 1000 (applied + pending) as already_applied and label ONLY the remaining 200 without double-labelling.
+            fake.FailAfterAddBatchIndex = -1;
+            var rerunRes = await CleanupRunner.ApplyAsync(
+                openStore, account, fake,
+                new ApplyOptions(plan.PlanId!, "personal"),
+                _ => { }, expected => expected,
+                nowUtc: NowUtc.AddMinutes(1), batchDelay: TimeSpan.Zero);
+            Assert.Equal(200, rerunRes.LabelledCount);
+            Assert.Equal(1000, rerunRes.SkippedByReason[CleanupReasons.AlreadyApplied]);
+            Assert.Equal(0, fake.LiveMessages.Values.Count(m => m.GmailLabels.Count(CleanupGate.IsJunkRunLabel) > 1));
+
+            // Undo of run 1 removes the first run's label from ALL 1000 messages (both 'applied' batch 1 and 'pending' batch 2).
+            var undoRes = await CleanupRunner.UndoAsync(
+                openStore, [account], (_, _) => Task.FromResult<IMessageLabeler>(fake),
+                new UndoOptions(run1Id, "personal"),
+                _ => { }, expected => expected,
+                batchDelay: TimeSpan.Zero);
+            Assert.False(undoRes.AnyAborted);
+            Assert.Equal(1000, undoRes.TotalUndone);
+            Assert.Equal(0, fake.LiveMessages.Values.Count(m => m.GmailLabels.Contains(firstRunLabel)));
+            Assert.Equal(1000L, ScalarLong(dbPath, $"SELECT COUNT(*) FROM actions WHERE run_id = '{run1Id}' AND status = 'undone';"));
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task Apply_LiveThreadSearch_SubsetPasses_SupersetSkipsWholeThread_AndPlanRefusesIncompleteBackfill()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var dbPath = Path.Combine(dir, "state.db");
+            var cfgPath = WriteAccountsConfig(dir, "personal", "me@gmail.com");
+            var account = ConfigLoader.Load(cfgPath)[0];
+
+            // Seed with first_uid = 50 (incomplete backfill!)
+            using (var store = new StateStore(dbPath, TextWriter.Null))
+            {
+                var msgs = new List<ScannedMessage>
+                {
+                    // Safe multi-message thread 7001 (UIDs 50 and 51 both planned)
+                    MakePromoMessage("personal", "promo@shop.example", 50, gmMsgId: 1050, gmThreadId: 7001),
+                    MakePromoMessage("personal", "promo@shop.example", 51, gmMsgId: 1051, gmThreadId: 7001),
+                    // Thread 7002 (UIDs 52 and 53 planned, but live server will have extra reply UID 999 in thread 7002!)
+                    MakePromoMessage("personal", "promo@shop.example", 52, gmMsgId: 1052, gmThreadId: 7002),
+                    MakePromoMessage("personal", "promo@shop.example", 53, gmMsgId: 1053, gmThreadId: 7002),
+                    // Safe single-message thread 7003
+                    MakePromoMessage("personal", "promo@shop.example", 54, gmMsgId: 1054, gmThreadId: 7003)
+                };
+                store.ApplyUpdates([new PendingStateUpdate("personal", AllFolder, 100, 50, 54, 5)], msgs);
+                store.SetVerdict("promo@shop.example", "junk", null, source: "agent");
+            }
+
+            // Default --plan refuses account with incomplete backfill (first_uid > 1).
+            var refusedPlan = CleanupPlanner.CreatePlan(dbPath, CleanupPolicy.Default, new PlanOptions(), NowUtc);
+            Assert.True(refusedPlan.AllAccountsRefused);
+            Assert.False(refusedPlan.Persisted);
+            var refusedAcc = Assert.Single(refusedPlan.Accounts);
+            Assert.Equal(CleanupReasons.IncompleteBackfill, refusedAcc.RefusalCode);
+            Assert.Contains("--backfill", refusedAcc.RefusalReason!, StringComparison.OrdinalIgnoreCase);
+
+            // With --allow-incomplete-backfill, plan succeeds.
+            var allowedPlan = CleanupPlanner.CreatePlan(dbPath, CleanupPolicy.Default, new PlanOptions(AllowIncompleteBackfill: true), NowUtc);
+            Assert.True(allowedPlan.Persisted);
+            Assert.Equal(5, allowedPlan.TotalEligibleMessages);
+
+            var fake = new FakeMessageLabeler { LiveUidValidity = 100 };
+            fake.LiveMessages[50] = new LiveMessageMetadata(50, 1050, 7001, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox"], "Weekly deals 50% off");
+            fake.LiveMessages[51] = new LiveMessageMetadata(51, 1051, 7001, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox"], "Weekly deals 50% off");
+            fake.LiveMessages[52] = new LiveMessageMetadata(52, 1052, 7002, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox"], "Weekly deals 50% off");
+            fake.LiveMessages[53] = new LiveMessageMetadata(53, 1053, 7002, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox"], "Weekly deals 50% off");
+            fake.LiveMessages[54] = new LiveMessageMetadata(54, 1054, 7003, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox"], "Weekly deals 50% off");
+            // Unplanned owner reply on thread 7002!
+            fake.LiveMessages[999] = new LiveMessageMetadata(999, 9999, 7002, "me@gmail.com", NowUtc.AddDays(-1), MessageFlags.None, ["\\Sent"], "Re: Weekly deals");
+
+            using var openStore = new StateStore(dbPath, TextWriter.Null, allowMigrate: false);
+            var res = await CleanupRunner.ApplyAsync(
+                openStore, account, fake,
+                new ApplyOptions(allowedPlan.PlanId!, "personal"),
+                _ => { }, expected => expected,
+                nowUtc: NowUtc, batchDelay: TimeSpan.Zero);
+
+            // Thread 7001 (UIDs 50, 51) and thread 7003 (UID 54) pass; whole thread 7002 (UIDs 52, 53) skipped as thread_unsafe!
+            Assert.Equal(3, res.LabelledCount);
+            Assert.Equal(2, res.SkippedByReason[CleanupReasons.ThreadUnsafe]);
+            Assert.Equal(new uint[] { 50, 51, 54 }, fake.AddedBatches[0].Uids);
+            // Distinct thread search cached: 3 distinct threads searched (7001, 7002, 7003), not 5!
+            Assert.Equal(3, fake.ThreadSearchCount);
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task Apply_RechecksProtectedDomainsTransactionalLiveSubjectAndSubjectHashMismatch()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var dbPath = Path.Combine(dir, "state.db");
+            var cfgPath = WriteAccountsConfig(dir, "personal", "me@gmail.com");
+            var account = ConfigLoader.Load(cfgPath)[0];
+
+            using (var store = new StateStore(dbPath, TextWriter.Null))
+            {
+                // Manually save a plan containing:
+                // UID 1: protected domain (paypal.it) even though stored plan says eligible
+                // UID 2: sender newly protected by CURRENT policy (not in plan policy)
+                // UID 3: live subject is transactional ("Your invoice #99999")
+                // UID 4: live subject differs from plan_messages.subject_hash (still promo, but tampered/changed)
+                // UID 5: clean passing promo message
+                var msgs = new List<PlanMessageRecord>
+                {
+                    new("plan-recheck", "personal", AllFolder, 100, 1, "gm:2001", "service@paypal.it", CleanupPlanner.ComputeSubjectHash("Promo deal"), "9001"),
+                    new("plan-recheck", "personal", AllFolder, 100, 2, "gm:2002", "alerts@newbank.example", CleanupPlanner.ComputeSubjectHash("Promo deal"), "9002"),
+                    new("plan-recheck", "personal", AllFolder, 100, 3, "gm:2003", "promo@shop.example", CleanupPlanner.ComputeSubjectHash("Your invoice #99999"), "9003"),
+                    new("plan-recheck", "personal", AllFolder, 100, 4, "gm:2004", "promo@shop.example", CleanupPlanner.ComputeSubjectHash("Original promo"), "9004"),
+                    new("plan-recheck", "personal", AllFolder, 100, 5, "gm:2005", "promo@shop.example", CleanupPlanner.ComputeSubjectHash("Clean promo 50% off"), "9005")
+                };
+                var lenientPlanPolicy = CleanupPolicy.Default with { ProtectedDomains = ["paypal.it"] };
+                store.SavePlan(new StoredPlanRecord(
+                    "plan-recheck",
+                    NowUtc.AddHours(-1).ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture),
+                    "{}",
+                    JsonSerializer.Serialize(lenientPlanPolicy),
+                    "[]",
+                    msgs));
+            }
+
+            var fake = new FakeMessageLabeler { LiveUidValidity = 100 };
+            fake.LiveMessages[1] = new LiveMessageMetadata(1, 2001, 9001, "service@paypal.it", OldDate, MessageFlags.None, ["\\Inbox"], "Promo deal");
+            fake.LiveMessages[2] = new LiveMessageMetadata(2, 2002, 9002, "alerts@newbank.example", OldDate, MessageFlags.None, ["\\Inbox"], "Promo deal");
+            fake.LiveMessages[3] = new LiveMessageMetadata(3, 2003, 9003, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox"], "Your invoice #99999");
+            fake.LiveMessages[4] = new LiveMessageMetadata(4, 2004, 9004, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox"], "Different promo 50% off");
+            fake.LiveMessages[5] = new LiveMessageMetadata(5, 2005, 9005, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox"], "Clean promo 50% off");
+
+            var currentPolicy = CleanupPolicy.Default with { ProtectedSenders = ["alerts@newbank.example"] };
+            using var openStore = new StateStore(dbPath, TextWriter.Null, allowMigrate: false);
+            var res = await CleanupRunner.ApplyAsync(
+                openStore, account, fake,
+                new ApplyOptions("plan-recheck", "personal"),
+                _ => { }, expected => expected,
+                nowUtc: NowUtc, batchDelay: TimeSpan.Zero,
+                currentPolicy: currentPolicy);
+
+            Assert.Equal(1, res.LabelledCount);
+            Assert.Equal(new uint[] { 5 }, fake.AddedBatches[0].Uids);
+            Assert.Equal(2, res.SkippedByReason[CleanupReasons.Protected]);
+            Assert.Equal(1, res.SkippedByReason[CleanupReasons.TransactionalLive]);
+            Assert.Equal(1, res.SkippedByReason[CleanupReasons.SubjectMismatch]);
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task Apply_SkipsMessagesCarryingAnyJunkLabelAcrossPlans()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var dbPath = Path.Combine(dir, "state.db");
+            var cfgPath = WriteAccountsConfig(dir, "personal", "me@gmail.com");
+            var account = ConfigLoader.Load(cfgPath)[0];
+            var fake = new FakeMessageLabeler { LiveUidValidity = 100 };
+
+            using (var store = new StateStore(dbPath, TextWriter.Null))
+            {
+                var msgs = Enumerable.Range(1, 5)
+                    .Select(i => MakePromoMessage("personal", "promo@shop.example", (uint)i, gmMsgId: 3000UL + (uint)i, gmThreadId: 6000UL + (uint)i))
+                    .ToList();
+                for (uint u = 1; u <= 5; u++)
+                    fake.LiveMessages[u] = new LiveMessageMetadata(u, 3000UL + u, 6000UL + u, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox"], "Weekly deals 50% off");
+                store.ApplyUpdates([new PendingStateUpdate("personal", AllFolder, 100, 1, 5, 5)], msgs);
+                store.SetVerdict("promo@shop.example", "junk", null, source: "agent");
+            }
+
+            var plan1 = CleanupPlanner.CreatePlan(dbPath, CleanupPolicy.Default, new PlanOptions(), NowUtc);
+            var plan2 = CleanupPlanner.CreatePlan(dbPath, CleanupPolicy.Default, new PlanOptions(), NowUtc.AddMinutes(10));
+            using var openStore = new StateStore(dbPath, TextWriter.Null, allowMigrate: false);
+
+            var r1 = await CleanupRunner.ApplyAsync(
+                openStore, account, fake, new ApplyOptions(plan1.PlanId!, "personal"),
+                _ => { }, expected => expected, nowUtc: NowUtc, batchDelay: TimeSpan.Zero);
+            Assert.Equal(5, r1.LabelledCount);
+
+            // Second plan at a different timestamp must skip all 5 as already_labelled (no double labelling across plans).
+            var r2 = await CleanupRunner.ApplyAsync(
+                openStore, account, fake, new ApplyOptions(plan2.PlanId!, "personal"),
+                _ => { }, _ => throw new InvalidOperationException("Must not prompt when nothing to label."),
+                nowUtc: NowUtc.AddMinutes(15), batchDelay: TimeSpan.Zero);
+            Assert.Equal(0, r2.LabelledCount);
+            Assert.Equal(5, r2.SkippedByReason[CleanupReasons.AlreadyLabelled]);
+            Assert.Single(fake.AddedBatches);
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task ApplyAndUndo_PreviewOutputsPlanAgeSenderBreakdownHumanTagAndSkipReasons_AndUndoHandlesUidValidityChange()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var dbPath = Path.Combine(dir, "state.db");
+            var cfgPath = WriteAccountsConfig(dir, "personal", "me@gmail.com");
+            var account = ConfigLoader.Load(cfgPath)[0];
+            var fake = new FakeMessageLabeler { LiveUidValidity = 100 };
+
+            using (var store = new StateStore(dbPath, TextWriter.Null))
+            {
+                var msgs = new List<ScannedMessage>();
+                // 5 messages from normal passing agent junk sender
+                for (uint u = 1; u <= 5; u++)
+                {
+                    msgs.Add(MakePromoMessage("personal", "normal@shop.example", u, gmMsgId: 4000UL + u, gmThreadId: 8000UL + u));
+                    fake.LiveMessages[u] = new LiveMessageMetadata(u, 4000UL + u, 8000UL + u, "normal@shop.example", OldDate, MessageFlags.None, ["\\Inbox"], "Weekly deals 50% off");
+                }
+                // 2 messages from human-override sender (< 5 messages, no unsub)
+                for (uint u = 6; u <= 7; u++)
+                {
+                    msgs.Add(MakePromoMessage("personal", "override@shop.example", u, gmMsgId: 4000UL + u, gmThreadId: 8000UL + u, listUnsub: null));
+                    fake.LiveMessages[u] = new LiveMessageMetadata(u, 4000UL + u, 8000UL + u, "override@shop.example", OldDate, MessageFlags.None, ["\\Inbox"], "Weekly deals 50% off");
+                }
+                store.ApplyUpdates([new PendingStateUpdate("personal", AllFolder, 100, 1, 7, 7)], msgs);
+                store.SetVerdict("normal@shop.example", "junk", null, source: "agent");
+                store.SetVerdict("override@shop.example", "junk", "human approved", source: "cli");
+            }
+
+            var plan = CleanupPlanner.CreatePlan(dbPath, CleanupPolicy.Default, new PlanOptions(), NowUtc);
+            using var openStore = new StateStore(dbPath, TextWriter.Null, allowMigrate: false);
+
+            // Make UID 5 starred so we have a skip reason in preview.
+            fake.LiveMessages[5] = fake.LiveMessages[5] with { Flags = MessageFlags.Flagged };
+
+            ApplyPreview? capturedApplyPreview = null;
+            var applyRes = await CleanupRunner.ApplyAsync(
+                openStore, account, fake,
+                new ApplyOptions(plan.PlanId!, "personal"),
+                p => capturedApplyPreview = p,
+                expected => expected,
+                nowUtc: NowUtc.AddHours(2).AddMinutes(15),
+                batchDelay: TimeSpan.Zero);
+
+            Assert.NotNull(capturedApplyPreview);
+            Assert.Equal(6, applyRes.LabelledCount);
+
+            // Render apply preview in plain and rich modes.
+            var plainOut = new StringWriter();
+            var dummyConsole = AnsiConsole.Create(new AnsiConsoleSettings { Ansi = AnsiSupport.No, Out = new AnsiConsoleOutput(plainOut) });
+            var plainUi = new ConsoleUi(dummyConsole, dummyConsole, plain: true, plainOut: plainOut, plainErr: new StringWriter());
+            plainUi.WriteApplyPreview(capturedApplyPreview!);
+            var plainText = plainOut.ToString();
+            Assert.Contains("Plan age: 2h 15m ago", plainText);
+            Assert.Contains("Account:  personal", plainText);
+            Assert.Contains($"Label:    {applyRes.Label}", plainText);
+            Assert.Contains("normal@shop.example | 4", plainText);
+            Assert.Contains("override@shop.example (human) | 2", plainText);
+            Assert.Contains("starred=1", plainText);
+
+            var richOut = new StringWriter();
+            var richConsole = AnsiConsole.Create(new AnsiConsoleSettings { Ansi = AnsiSupport.No, ColorSystem = ColorSystemSupport.NoColors, Interactive = InteractionSupport.No, Out = new AnsiConsoleOutput(richOut) });
+            richConsole.Profile.Width = 200;
+            new ConsoleUi(richConsole, richConsole, plain: false).WriteApplyPreview(capturedApplyPreview!);
+            var richText = richOut.ToString();
+            Assert.Contains("2h 15m ago", richText);
+            Assert.Contains("override@shop.example (human)", richText);
+            Assert.Contains("normal@shop.example", richText);
+
+            // Now simulate UIDVALIDITY change (100 -> 200) and shifted server UIDs (1..7 -> 501..507)!
+            var shifted = new FakeMessageLabeler { LiveUidValidity = 200 };
+            foreach (var kv in fake.LiveMessages)
+            {
+                var newUid = kv.Key + 500u;
+                shifted.LiveMessages[newUid] = kv.Value with { Uid = newUid };
+            }
+
+            UndoPreview? capturedUndoPreview = null;
+            var undoRes = await CleanupRunner.UndoAsync(
+                openStore, [account], (_, _) => Task.FromResult<IMessageLabeler>(shifted),
+                new UndoOptions(applyRes.RunId!, "personal"),
+                p => capturedUndoPreview = p,
+                expected => expected,
+                batchDelay: TimeSpan.Zero);
+
+            Assert.False(undoRes.AnyAborted);
+            Assert.Equal(6, undoRes.TotalUndone);
+            Assert.True(shifted.MessageIdSearchCount == 6);
+            Assert.NotNull(capturedUndoPreview);
+            Assert.True(capturedUndoPreview!.UidValidityChanged);
+            Assert.Single(shifted.RemovedBatches);
+            Assert.Equal(new uint[] { 501, 502, 503, 504, 506, 507 }, shifted.RemovedBatches[0].Uids);
+            Assert.Equal(6L, ScalarLong(dbPath, "SELECT COUNT(*) FROM actions WHERE status = 'undone';"));
+
+            // Render undo preview and verify sender breakdown & UIDVALIDITY note.
+            var undoPlainOut = new StringWriter();
+            var undoUi = new ConsoleUi(dummyConsole, dummyConsole, plain: true, plainOut: undoPlainOut, plainErr: new StringWriter());
+            undoUi.WriteUndoPreview(capturedUndoPreview);
+            var undoPlainText = undoPlainOut.ToString();
+            Assert.Contains("UIDVALIDITY changed", undoPlainText);
+            Assert.Contains("normal@shop.example | 4", undoPlainText);
+            Assert.Contains("override@shop.example | 2", undoPlainText);
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task SchemaMigration_V5ToV6_PreservesAllTables_AddsIndexAndPendingStatus_AndPropagatesScopedThreads()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var dbPath = Path.Combine(dir, "state.db");
+            using (var raw = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = dbPath, Pooling = false }.ToString()))
+            {
+                raw.Open();
+                using var cmd = raw.CreateCommand();
+                cmd.CommandText = """
+                    CREATE TABLE folder_state (
+                        account TEXT NOT NULL, folder TEXT NOT NULL, uid_validity INTEGER NOT NULL,
+                        first_uid INTEGER NOT NULL, last_uid INTEGER NOT NULL, scanned_count INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY (account, folder)
+                    );
+                    CREATE TABLE messages (
+                        account TEXT NOT NULL, folder TEXT NOT NULL, uidvalidity INTEGER NOT NULL, uid INTEGER NOT NULL,
+                        message_key TEXT, sender_address TEXT NOT NULL, sender_display TEXT, subject TEXT NOT NULL,
+                        date TEXT, has_list_unsubscribe INTEGER NOT NULL, list_id TEXT, has_in_reply_to INTEGER NOT NULL DEFAULT 0,
+                        gm_thread_id TEXT, is_conversation INTEGER NOT NULL, labels TEXT,
+                        PRIMARY KEY (account, folder, uidvalidity, uid)
+                    );
+                    CREATE INDEX idx_messages_sender_address ON messages (sender_address);
+                    CREATE VIEW messages_unique AS SELECT * FROM messages;
+                    CREATE TABLE verdicts (
+                        sender_address TEXT PRIMARY KEY,
+                        verdict TEXT NOT NULL CHECK (verdict IN ('keep', 'junk', 'unsure', 'mixed')),
+                        note TEXT, decided_at TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'cli',
+                        approved_by TEXT NULL, approved_at TEXT NULL
+                    );
+                    CREATE TABLE plans (
+                        plan_id TEXT PRIMARY KEY, created_at TEXT NOT NULL, params TEXT NOT NULL, policy TEXT NOT NULL, account_totals TEXT NOT NULL
+                    );
+                    CREATE TABLE plan_messages (
+                        plan_id TEXT NOT NULL, account TEXT NOT NULL, folder TEXT NOT NULL, uidvalidity INTEGER NOT NULL, uid INTEGER NOT NULL,
+                        message_key TEXT NOT NULL, sender_address TEXT NOT NULL, subject_hash TEXT NOT NULL, gm_thread_id TEXT,
+                        PRIMARY KEY (plan_id, account, folder, uidvalidity, uid)
+                    );
+                    CREATE TABLE actions (
+                        run_id TEXT NOT NULL, plan_id TEXT NOT NULL, account TEXT NOT NULL, folder TEXT NOT NULL, uidvalidity INTEGER NOT NULL, uid INTEGER NOT NULL,
+                        message_key TEXT NOT NULL, label TEXT NOT NULL, applied_at TEXT NOT NULL,
+                        status TEXT NOT NULL CHECK (status IN ('applied', 'undone')),
+                        PRIMARY KEY (run_id, account, folder, uidvalidity, uid)
+                    );
+                    INSERT INTO folder_state VALUES ('personal', '[Gmail]/All Mail', 55, 1, 5, 5);
+                    INSERT INTO messages VALUES ('personal', '[Gmail]/All Mail', 55, 1, '1001', 'promo@shop.example', 'Shop', 'Promo', '2026-09-01T00:00:00Z', 1, NULL, 0, '9001', 0, '["\\Inbox"]');
+                    INSERT INTO verdicts VALUES ('promo@shop.example', 'junk', 'bulk', '2026-11-01T00:00:00Z', 'cli', 'human', '2026-11-01T00:00:00Z');
+                    INSERT INTO plans VALUES ('p-old', '2026-11-20T00:00:00Z', '{}', '{}', '[]');
+                    INSERT INTO plan_messages VALUES ('p-old', 'personal', '[Gmail]/All Mail', 55, 1, 'gm:1001', 'promo@shop.example', 'abc', '9001');
+                    INSERT INTO actions VALUES ('r-old', 'p-old', 'personal', '[Gmail]/All Mail', 55, 1, 'gm:1001', 'OttoZampe/junk-20261120-0000', '2026-11-20T00:00:00Z', 'applied');
+                    PRAGMA user_version = 5;
+                    """;
+                cmd.ExecuteNonQuery();
+            }
+
+            SqliteConnection.ClearAllPools();
+            var bytesBefore = File.ReadAllBytes(dbPath);
+
+            // Read-only / no-migrate path refuses v5 DB without changing bytes, and migrate hint lists --plan, --apply, --undo.
+            var exRo = Assert.Throws<InvalidOperationException>(() => DatabaseQuery.LoadSummary(dbPath, new SummaryOptions()));
+            Assert.Contains("--plan", exRo.Message);
+            Assert.Contains("--apply", exRo.Message);
+            Assert.Contains("--undo", exRo.Message);
+            SqliteConnection.ClearAllPools();
+            Assert.Equal(bytesBefore, File.ReadAllBytes(dbPath));
+
+            // Write path migrates v5 -> v6 additively while keeping all 6 tables intact.
+            var log = new StringWriter();
+            using (var store = new StateStore(dbPath, log, allowMigrate: true))
+            {
+                // Verify actions now accepts 'pending' status.
+                store.RecordAppliedActions([new CleanupActionRecord("r-new", "p-old", "personal", AllFolder, 55, 2, "gm:1002", "OttoZampe/junk-20261127-1200", "2026-11-27T12:00:00Z", "pending")]);
+
+                // Verify scoped PropagateConversationThreads works in both directions across batches.
+                store.ApplyUpdates(
+                    [new PendingStateUpdate("personal", AllFolder, 55, 10, 12, 3)],
+                    [
+                        MakePromoMessage("personal", "friend@ex.com", 10, gmMsgId: 2010, gmThreadId: 7771, listUnsub: null, uidValidity: 55, isConversation: false),
+                        MakePromoMessage("personal", "friend@ex.com", 11, gmMsgId: 2011, gmThreadId: 7772, listUnsub: null, uidValidity: 55, isConversation: true),
+                        MakePromoMessage("personal", "promo@ex.com", 12, gmMsgId: 2012, gmThreadId: 7773, listUnsub: "<mailto:u@ex.com>", uidValidity: 55, isConversation: false)
+                    ]);
+                store.ApplyUpdates(
+                    [new PendingStateUpdate("personal", AllFolder, 55, 13, 14, 2)],
+                    [
+                        MakePromoMessage("personal", "me@gmail.com", 13, gmMsgId: 2013, gmThreadId: 7771, listUnsub: null, uidValidity: 55, isConversation: true),
+                        MakePromoMessage("personal", "friend@ex.com", 14, gmMsgId: 2014, gmThreadId: 7772, listUnsub: null, uidValidity: 55, isConversation: false)
+                    ]);
+            }
+
+            Assert.Equal(6L, ScalarLong(dbPath, "PRAGMA user_version;"));
+            Assert.Equal(1L, ScalarLong(dbPath, "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_messages_account_thread';"));
+            Assert.Equal(1L, ScalarLong(dbPath, "SELECT COUNT(*) FROM folder_state;"));
+            Assert.Equal(1L, ScalarLong(dbPath, "SELECT COUNT(*) FROM verdicts;"));
+            Assert.Equal(1L, ScalarLong(dbPath, "SELECT COUNT(*) FROM plans;"));
+            Assert.Equal(1L, ScalarLong(dbPath, "SELECT COUNT(*) FROM plan_messages;"));
+            Assert.Equal(1L, ScalarLong(dbPath, "SELECT COUNT(*) FROM actions WHERE run_id='r-old' AND status='applied';"));
+            Assert.Equal(1L, ScalarLong(dbPath, "SELECT COUNT(*) FROM actions WHERE run_id='r-new' AND status='pending';"));
+            Assert.Contains("v5 -> v6", log.ToString());
+
+            // Both thread 7771 (reply in batch 2) and thread 7772 (older msg in batch 2) propagated is_conversation=1; thread 7773 stayed 0.
+            Assert.Equal(1L, ScalarLong(dbPath, "SELECT is_conversation FROM messages WHERE uid = 10;"));
+            Assert.Equal(1L, ScalarLong(dbPath, "SELECT is_conversation FROM messages WHERE uid = 14;"));
+            Assert.Equal(0L, ScalarLong(dbPath, "SELECT is_conversation FROM messages WHERE uid = 12;"));
+
+            var schemaOut = new StringWriter();
+            Assert.Equal(0, await CliDispatcher.RunAsync(["--schema"], schemaOut, new StringWriter(), _ => null, isInputRedirected: true));
+            Assert.Contains("idx_messages_account_thread", schemaOut.ToString());
+            Assert.Contains("special_use", schemaOut.ToString());
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
+    public void Plan_SingleReadSnapshot_AllMailDetection_AndDoesNotPersistEmptyPlan()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var dbPath = Path.Combine(dir, "state.db");
+            using (var store = new StateStore(dbPath, TextWriter.Null))
+            {
+                // 1. Account with ONLY a localized non-All Gmail folder ([Gmail]/Posta indesiderata = Italian Spam) -> MUST NOT be treated as All!
+                var spamMsgs = Enumerable.Range(1, 5)
+                    .Select(i => MakePromoMessage("itspam", "promo@shop.example", (uint)i, folder: "[Gmail]/Posta indesiderata", gmThreadId: 3000UL + (uint)i))
+                    .ToList();
+                store.ApplyUpdates([new PendingStateUpdate("itspam", "[Gmail]/Posta indesiderata", 100, 1, 5, 5)], spamMsgs);
+
+                // 2. Account with exotic localized All Mail folder tagged with SPECIAL-USE 'All' -> MUST be accepted!
+                var greekAll = "[Gmail]/\u038C\u03BB\u03B1 \u03C4\u03B1 \u03BC\u03B7\u03BD\u03CD\u03BC\u03B1\u03C4\u03B1";
+                var greekMsgs = Enumerable.Range(1, 5)
+                    .Select(i => MakePromoMessage("greek", "promo@shop.example", (uint)i, folder: greekAll, gmThreadId: 4000UL + (uint)i))
+                    .ToList();
+                store.ApplyUpdates([new PendingStateUpdate("greek", greekAll, 100, 1, 5, 5, SpecialUse: "All")], greekMsgs);
+
+                // 3. Account whose [Gmail]/All Mail has explicit non-All special_use ('Junk') -> stored role overrides name heuristic!
+                var misnamedMsgs = Enumerable.Range(1, 5)
+                    .Select(i => MakePromoMessage("misnamed", "promo@shop.example", (uint)i, folder: "[Gmail]/All Mail", gmThreadId: 5000UL + (uint)i))
+                    .ToList();
+                store.ApplyUpdates([new PendingStateUpdate("misnamed", "[Gmail]/All Mail", 100, 1, 5, 5, SpecialUse: "Junk")], misnamedMsgs);
+
+                // 4. Valid account with 0 junk verdicts -> 0 eligible messages -> empty plan must NOT be persisted!
+                var cleanMsgs = Enumerable.Range(1, 5)
+                    .Select(i => MakePromoMessage("zeroeligible", "kept@shop.example", (uint)i, folder: AllFolder, gmThreadId: 6000UL + (uint)i))
+                    .ToList();
+                store.ApplyUpdates([new PendingStateUpdate("zeroeligible", AllFolder, 100, 1, 5, 5, SpecialUse: "All")], cleanMsgs);
+
+                store.SetVerdict("promo@shop.example", "junk", null, source: "agent");
+            }
+
+            Assert.False(CleanupPlanner.IsGmailAllFolderName("[Gmail]/Posta indesiderata"));
+            Assert.False(CleanupPlanner.IsGmailAllFolderName("[Gmail]/Courrier ind\u00E9sirable"));
+            Assert.True(CleanupPlanner.IsGmailAllFolderName("[Gmail]/All Mail"));
+            Assert.True(CleanupPlanner.IsGmailAllFolderName("[Gmail]/Tutti i messaggi"));
+
+            // Localized non-All Gmail folder refused with no_all_folder.
+            var spamPlan = CleanupPlanner.CreatePlan(dbPath, CleanupPolicy.Default, new PlanOptions(AccountFilter: "itspam"), NowUtc);
+            Assert.True(spamPlan.AllAccountsRefused);
+            Assert.False(spamPlan.Persisted);
+            Assert.Equal(CleanupReasons.NoAllFolder, spamPlan.Accounts[0].RefusalCode);
+
+            // Explicit non-All special_use overrides folder name heuristic.
+            var misnamedPlan = CleanupPlanner.CreatePlan(dbPath, CleanupPolicy.Default, new PlanOptions(AccountFilter: "misnamed"), NowUtc);
+            Assert.True(misnamedPlan.AllAccountsRefused);
+            Assert.False(misnamedPlan.Persisted);
+
+            // Exotic localized All Mail folder with stored SPECIAL-USE 'All' succeeds.
+            var greekPlan = CleanupPlanner.CreatePlan(dbPath, CleanupPolicy.Default, new PlanOptions(AccountFilter: "greek"), NowUtc);
+            Assert.True(greekPlan.Persisted);
+            Assert.Equal(5, greekPlan.TotalEligibleMessages);
+
+            // Empty plans (no matching accounts OR zero eligible rows) are NOT persisted!
+            var plansBeforeEmpty = ScalarLong(dbPath, "SELECT COUNT(*) FROM plans;");
+            var noAccPlan = CleanupPlanner.CreatePlan(dbPath, CleanupPolicy.Default, new PlanOptions(AccountFilter: "nonexistent"), NowUtc);
+            Assert.False(noAccPlan.Persisted);
+            Assert.Null(noAccPlan.PlanId);
+            Assert.Contains("no matching accounts", CleanupPlanner.FormatPlanCompact(noAccPlan));
+
+            var zeroEligiblePlan = CleanupPlanner.CreatePlan(dbPath, CleanupPolicy.Default, new PlanOptions(AccountFilter: "zeroeligible"), NowUtc);
+            Assert.False(zeroEligiblePlan.Persisted);
+            Assert.Null(zeroEligiblePlan.PlanId);
+            Assert.Contains("0 eligible messages", CleanupPlanner.FormatPlanCompact(zeroEligiblePlan));
+            Assert.Equal(plansBeforeEmpty, ScalarLong(dbPath, "SELECT COUNT(*) FROM plans;"));
+
+            // Verify read-only snapshot transaction isolates concurrent WAL commits (Item 9), while ExecuteReadOnlyQuery still denies BEGIN.
+            using (var snapConn = DatabaseQuery.OpenReadOnlyConnection(dbPath, allowReadTransaction: true))
+            using (var snapTx = snapConn.BeginTransaction(deferred: true))
+            {
+                using var c1 = snapConn.CreateCommand();
+                c1.Transaction = snapTx;
+                c1.CommandText = "SELECT COUNT(*) FROM verdicts;";
+                var beforeCount = Convert.ToInt64(c1.ExecuteScalar(), CultureInfo.InvariantCulture);
+
+                // Concurrent writer commits a new verdict while snapshot transaction is open.
+                using (var writer = new StateStore(dbPath, TextWriter.Null, allowMigrate: false))
+                    writer.SetVerdict("concurrent@shop.example", "keep", null, source: "cli", force: true);
+
+                // Same read transaction still sees the pre-commit snapshot!
+                using var c2 = snapConn.CreateCommand();
+                c2.Transaction = snapTx;
+                c2.CommandText = "SELECT COUNT(*) FROM verdicts;";
+                var duringCount = Convert.ToInt64(c2.ExecuteScalar(), CultureInfo.InvariantCulture);
+                Assert.Equal(beforeCount, duringCount);
+                snapTx.Commit();
+            }
+
+            Assert.Throws<ArgumentException>(() => DatabaseQuery.ExecuteReadOnlyQuery(dbPath, "BEGIN; SELECT 1;"));
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task Hints_IgnoredFlagWarnings_AndLauncherMissingDistExitCode3()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var dbPath = Path.Combine(dir, "state.db");
+            var cfgPath = WriteAccountsConfig(dir, "my account", "me@gmail.com");
+
+            using (var store = new StateStore(dbPath, TextWriter.Null))
+            {
+                var msgs = Enumerable.Range(1, 5)
+                    .Select(i => MakePromoMessage("my account", "promo@shop.example", (uint)i))
+                    .ToList();
+                store.ApplyUpdates([new PendingStateUpdate("my account", AllFolder, 100, 1, 5, 5)], msgs);
+                store.SetVerdict("promo@shop.example", "junk", null, source: "agent");
+            }
+
+            // --help uses 'dotnet run --project src/OttoZampe --' everywhere and clarifies flag scopes.
+            var helpOut = new StringWriter();
+            Assert.Equal(0, await CliDispatcher.RunAsync(["--help"], helpOut, new StringWriter(), _ => null, isInputRedirected: true));
+            var helpText = helpOut.ToString();
+            Assert.Contains("dotnet run --project src/OttoZampe --", helpText);
+            Assert.DoesNotContain("dotnet run -- ", helpText);
+            Assert.Contains("--sender applies only to --apply", helpText);
+            Assert.Contains("--apply --dry-run still requires an interactive terminal", helpText);
+
+            // Credentials error hints use 'dotnet run --project src/OttoZampe --'.
+            var resolver = new PasswordResolver(new FakeCredentialStore(isAvailable: true), _ => null);
+            var missingRes = resolver.Resolve("personal", "gmail", "imap.gmail.com|993|me@gmail.com");
+            Assert.Contains("dotnet run --project src/OttoZampe -- --set-password", missingRes.ErrorMessage!);
+
+            // Ignored flags warn clearly (e.g. --sender, --approve, --overwrite-human, --dry-run on --plan).
+            var planOut = new StringWriter();
+            var planErr = new StringWriter();
+            var planCode = await CliDispatcher.RunAsync(
+                ["--plan", "--sender", "x@y.com", "--approve", "--overwrite-human", "--dry-run", "--format", "json", "--config", cfgPath],
+                planOut, planErr, _ => null, isInputRedirected: true, isOutputRedirected: true, clock: () => NowUtc);
+            Assert.Equal(0, planCode);
+            Assert.Contains("Warning: --sender is ignored", planOut.ToString());
+            Assert.Contains("Warning: --approve is ignored", planOut.ToString());
+            Assert.Contains("Warning: --overwrite-human is ignored", planOut.ToString());
+            Assert.Contains("Warning: --dry-run is ignored", planOut.ToString());
+
+            // Apply undo hint quotes account name with spaces and uses --project src/OttoZampe.
+            var plan = CleanupPlanner.CreatePlan(dbPath, CleanupPolicy.Default, new PlanOptions(), NowUtc);
+            var creds = new FakeCredentialStore(isAvailable: true);
+            creds.Set("my account", "app-pw", "imap.gmail.com|993|me@gmail.com");
+            var fake = new FakeMessageLabeler { LiveUidValidity = 100 };
+            for (uint u = 1; u <= 5; u++)
+                fake.LiveMessages[u] = new LiveMessageMetadata(u, 10_000UL + u, 20_000UL + u, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox"], "Weekly deals 50% off");
+
+            var applyOut = new StringWriter();
+            var applyCode = await CliDispatcher.RunAsync(
+                ["--apply", plan.PlanId!, "--account", "my account", "--config", cfgPath],
+                applyOut, new StringWriter(), _ => null,
+                isInputRedirected: false, isOutputRedirected: false,
+                credentialStore: creds, clock: () => NowUtc,
+                stdin: new StringReader("LABEL 5\n"),
+                labelerFactory: (_, _) => fake, batchDelay: TimeSpan.Zero);
+            Assert.Equal(0, applyCode);
+            Assert.Contains("dotnet run --project src/OttoZampe -- --undo", applyOut.ToString());
+            Assert.Contains("--account \"my account\"", applyOut.ToString());
+
+            // Launcher exits with distinct code 3 when dist\OttoZampe.dll is missing (tested in isolated temp copy).
+            if (OperatingSystem.IsWindows())
+            {
+                var fakeRepo = Path.Combine(dir, "launcher-test");
+                var fakeScripts = Path.Combine(fakeRepo, "scripts");
+                Directory.CreateDirectory(fakeScripts);
+                var cmdDest = Path.Combine(fakeScripts, "ottozampe-agent.cmd");
+                File.Copy(Path.Combine(FindRepoRoot(), "scripts", "ottozampe-agent.cmd"), cmdDest);
+
+                using var proc = new System.Diagnostics.Process();
+                proc.StartInfo = new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = "cmd.exe",
+                    Arguments = $"/c \"\"{cmdDest}\" --schema\"",
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+                proc.Start();
+                var stderr = await proc.StandardError.ReadToEndAsync();
+                await proc.WaitForExitAsync();
+                Assert.Equal(3, proc.ExitCode);
+                Assert.Contains("OttoZampe.dll", stderr);
+            }
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task Backfill_FullyCoveredWithDeletedLowestUids_RecordsFirstUid1_SoPlanAccepts_AndPartialFirstRunStaysIncomplete()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var dbPath = Path.Combine(dir, "state.db");
+            var liveUids = Enumerable.Range(50, 5).Select(i => (uint)i).ToList(); // UIDs 1-49 deleted on the server
+            Task<IReadOnlyList<uint>> Search(uint min, uint max, CancellationToken _) =>
+                Task.FromResult<IReadOnlyList<uint>>(liveUids.Where(u => u >= min && u <= max).ToList());
+            Task<IReadOnlyList<ScannedMessage>> Fetch(IReadOnlyList<uint> batch, CancellationToken _) =>
+                Task.FromResult<IReadOnlyList<ScannedMessage>>(batch
+                    .Select(u => MakePromoMessage("personal", "promo@shop.example", u, gmMsgId: 1000UL + u, gmThreadId: 7000UL + u))
+                    .ToList());
+
+            using (var store = new StateStore(dbPath, TextWriter.Null))
+            {
+                // Legacy state from before the fix: fully scanned, but first_uid stuck at the lowest live UID.
+                store.ApplyUpdates(
+                    [new PendingStateUpdate("personal", AllFolder, 100, 50, 54, 5, SpecialUse: "All")],
+                    liveUids.Select(u => MakePromoMessage("personal", "promo@shop.example", u, gmMsgId: 1000UL + u, gmThreadId: 7000UL + u)).ToList());
+                store.SetVerdict("promo@shop.example", "junk", null, source: "agent");
+            }
+
+            Assert.Equal(CleanupReasons.IncompleteBackfill,
+                Assert.Single(CleanupPlanner.CreatePlan(dbPath, CleanupPolicy.Default, new PlanOptions(), NowUtc).Accounts).RefusalCode);
+
+            using (var store = new StateStore(dbPath, TextWriter.Null))
+            {
+                var bf = await ImapScanner.ScanFolderAsync("personal", AllFolder, 100, liveUids.Count, Search, Fetch, store,
+                    new ScanOptions(Backfill: true, BackfillSize: 10), TextWriter.Null, specialUse: "All");
+                Assert.Empty(bf.Messages);
+                store.ApplyUpdates([bf.PendingUpdate!]);
+                Assert.Equal(1u, store.Get("personal", AllFolder)!.FirstUid);
+                Assert.Equal(54u, store.Get("personal", AllFolder)!.LastUid);
+            }
+
+            var plan = CleanupPlanner.CreatePlan(dbPath, CleanupPolicy.Default, new PlanOptions(), NowUtc);
+            Assert.True(plan.Persisted);
+            Assert.Equal(5, plan.TotalEligibleMessages);
+
+            // A missing folder_state row for the All folder fails closed.
+            using (var conn = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = dbPath, Pooling = false }.ToString()))
+            {
+                conn.Open();
+                using var del = conn.CreateCommand();
+                del.CommandText = "DELETE FROM folder_state;";
+                del.ExecuteNonQuery();
+            }
+            Assert.Equal(CleanupReasons.IncompleteBackfill,
+                Assert.Single(CleanupPlanner.CreatePlan(dbPath, CleanupPolicy.Default, new PlanOptions(), NowUtc).Accounts).RefusalCode);
+
+            // First run that fetches every UID records 1; a first run capped by --limit keeps the lowest fetched UID.
+            using var mem = new StateStore(":memory:", TextWriter.Null);
+            var full = await ImapScanner.ScanFolderAsync("personal", "F1", 100, liveUids.Count, Search, Fetch, mem, new ScanOptions(Limit: 10), TextWriter.Null);
+            Assert.Equal(1u, full.PendingUpdate!.MinUid);
+            var capped = await ImapScanner.ScanFolderAsync("personal", "F2", 100, liveUids.Count, Search, Fetch, mem, new ScanOptions(Limit: 3), TextWriter.Null);
+            Assert.Equal(52u, capped.PendingUpdate!.MinUid);
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task Launcher_CopyOfScript_PrependsAgentFlag_SetsAgentEnv_PassesQuotedArgs_AndPropagatesExitCode()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        var dir = CreateTempDir();
+        try
+        {
+            // Isolated tree: copy of the launcher, empty dist\OttoZampe.dll, and a fake dotnet.cmd first on PATH (no publish, no real dist).
+            var scripts = Path.Combine(dir, "scripts");
+            var dist = Path.Combine(dir, "dist");
+            var fakeBin = Path.Combine(dir, "fakebin");
+            Directory.CreateDirectory(scripts);
+            Directory.CreateDirectory(dist);
+            Directory.CreateDirectory(fakeBin);
+            var cmdDest = Path.Combine(scripts, "ottozampe-agent.cmd");
+            File.Copy(Path.Combine(FindRepoRoot(), "scripts", "ottozampe-agent.cmd"), cmdDest);
+            File.WriteAllBytes(Path.Combine(dist, "OttoZampe.dll"), []);
+            File.WriteAllText(Path.Combine(fakeBin, "dotnet.cmd"), "@echo off\r\necho ARGS:%*\r\necho AGENT:%OTTOZAMPE_AGENT%\r\nexit /b 7\r\n");
+
+            using var proc = new System.Diagnostics.Process();
+            proc.StartInfo = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "cmd.exe",
+                Arguments = $"/s /c \"\"{cmdDest}\" --query \"SELECT 'a b' AS c\" --format json\"",
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                WorkingDirectory = dir
+            };
+            proc.StartInfo.Environment["PATH"] = fakeBin + Path.PathSeparator + Environment.GetEnvironmentVariable("PATH");
+            proc.StartInfo.Environment["OTTOZAMPE_AGENT"] = "0";
+            proc.Start();
+            var stdout = await proc.StandardOutput.ReadToEndAsync();
+            await proc.WaitForExitAsync();
+
+            Assert.Equal(7, proc.ExitCode);
+            Assert.Contains($"ARGS:\"{Path.Combine(dist, "OttoZampe.dll")}\" --agent --query \"SELECT 'a b' AS c\" --format json", stdout);
+            Assert.Contains("AGENT:1", stdout);
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
     }
 }

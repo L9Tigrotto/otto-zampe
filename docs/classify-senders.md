@@ -34,8 +34,9 @@ If your agent UI supports command permission settings, allow only the launcher c
    continues where the import left off.
 
    Adjust `--min-count` only when explicitly requested (default is `3`). Use `--summary` or a
-   narrow `--query "SELECT ..."` only when an ambiguous sender needs a closer look. Stop when
-   `--evidence --unverdicted` returns 0 senders.
+   narrow `--query "SELECT ..."` only when an ambiguous sender needs a closer look. Because
+   Windows `cmd.exe` expands `%name%` inside launcher arguments, avoid `%` in `--query` (use
+   `instr(col, 'x') > 0` instead of `LIKE '%x%'`). Stop when `--evidence --unverdicted` returns 0 senders.
 
 3. Decide one verdict per sender using the computed counts, shares, and sample subjects:
 
@@ -70,7 +71,9 @@ dotnet run --project src/OttoZampe -- --import-verdicts verdicts.csv
 
 By default, `--import-verdicts` records rows as assistant proposals (`source='agent'`,
 `approved_by=NULL`) and skips any sender that already has a human-approved verdict. Pass
-`--approve` to record imported rows directly as human-approved (`source='cli'`,
-`approved_by='human'`), and pass `--overwrite-human` only if you want to overwrite existing
+`--approve` in an interactive terminal to record imported rows directly as human-approved
+(`source='cli'`, `approved_by='human'`; any `junk` rows list up to 40 senders and require typing
+`APPROVE <n>`), and pass `--overwrite-human` only if you want to overwrite existing
 human-approved verdicts. Once imported, starting a fresh agent session at `--offset 0` picks up
-from the remaining unverdicted senders.
+from the remaining unverdicted senders. Remember to rebuild `dist` (`dotnet publish src/OttoZampe -c Release -o dist`)
+after code changes (missing `dist\OttoZampe.dll` exits with code `3`).

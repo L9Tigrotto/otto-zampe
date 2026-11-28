@@ -2,124 +2,327 @@ using System.Text.RegularExpressions;
 
 namespace OttoZampe;
 
+/// <summary>
+/// Italian/English transactional vs. promotional subject matcher.
+/// Rule: IsTransactional(s) = sanitized(s) is empty || STRONG.IsMatch(s) || (WEAK.IsMatch(s) &amp;&amp; !PROMO.IsMatch(s)).
+/// STRONG terms are never vetoed by promotional terms; PROMO only vetoes WEAK terms.
+/// Known limits: subjects with no matching keyword, obfuscated spellings (e.g. "p@ssw0rd" or spaced letters),
+/// or Unicode homoglyphs (e.g. Cyrillic lookalikes) are not detected; a few safe-side false positives
+/// (such as security-product promos) are intentionally accepted to avoid misclassifying real security mail.
+/// </summary>
 public static class TransactionalSubjectMatcher
 {
     private static readonly TimeSpan MatchTimeout = TimeSpan.FromSeconds(1);
 
-    // Keyword lists live in one place; word terms are wrapped in word boundaries automatically.
-    public static readonly IReadOnlyList<string> TransactionalWordPatterns =
+    // All term lists live here so they are easy to audit and extend.
+    public static readonly IReadOnlyList<string> StrongPatterns =
     [
+        // access / credentials / codes
         @"password",
-        @"reimpost(?:a|azione|are)",
-        @"codice\s+di\s+(?:verifica|sicurezza|accesso)",
-        @"(?:verification|security)\s+code",
+        @"passcode",
+        @"credenziali",
+        @"reimpost\w*",
+        @"recuper\w*\s+(?:account|password|credenziali)",
+        @"(?:account|password)\s+recovery",
+        @"reset\s+(?:your\s+)?password",
+        @"codic[ei]\s+(?:di\s+)?(?:verifica|sicurezza|accesso|conferma|autorizzazione|monouso|otp)",
+        @"(?:verification|security|login|sign[- ]?in|confirmation|one[- ]time|access|authentication)\s+code",
+        @"(?:codice|code)\W{0,3}(?:\w+\W{1,3}){0,3}\d{4,8}",
+        @"\d{4,8}\s+(?:è il tuo|is your)",
         @"one[- ]time",
         @"otp",
-        @"verific(?:a|are|ato|ata)",
-        @"verify",
-        @"conferm(?:a|ato|ata|are|azione)",
-        @"confirm(?:ed|ation|ing)?",
-        @"ricevut[ae]",
-        @"receipts?",
+        @"2fa",
+        @"mfa",
+        @"two[- ]factor",
+        @"2[- ]step",
+        @"autenticazione",
+        @"verifica\s+in\s+due\s+passaggi",
+        // logins / devices
+        @"accesso\s+(?:effettuato|completato|eseguito|rilevato|riuscito|non\s+autorizzato|bloccato|sospetto|negato)",
+        @"nuovo\s+accesso",
+        @"tentativ[oi]\s+di\s+accesso",
+        @"(?:hai|ha)\s+effettuato\s+l['’]accesso",
+        @"(?:new|unusual|suspicious|unrecognized|unknown)\s+(?:sign[- ]?in|login|log[- ]?in|device|activity|location)",
+        @"(?:signed|logged)\s+in",
+        @"sign[- ]?in\s+(?:attempt|alert|notification|detected)",
+        @"login\s+(?:alert|attempt|detected|notification)",
+        @"nuovo\s+dispositivo",
+        @"dispositivo\s+(?:sconosciuto|non\s+riconosciuto)",
+        @"attivit[aà]\s+(?:sospett[ae]|insolit[ae])",
+        // account status / security
+        @"sospes[oaie]",
+        @"sospension[ei]",
+        @"suspend(?:ed|ion)?",
+        @"bloccat[oaie]",
+        @"blocked",
+        @"locked",
+        @"disattivat[oaie]",
+        @"disabilitat[oaie]",
+        @"deactivated",
+        @"disabled",
+        @"banned",
+        @"bannat[oaie]",
+        @"terminated",
+        @"chiusura\s+(?:del(?:l['’])?\s*)?(?:conto|account)",
+        @"(?:account|conto)\s+(?:chiuso|limitato|compromesso|in\s+sospeso)",
+        @"account\s+(?:closed|limited|compromised|on\s+hold|restricted|review)",
+        @"limitazion[ei]",
+        @"restricted",
+        @"sicurezza",
+        @"security",
+        @"avviso\s+importante",
+        @"important\s+notice",
+        @"unauthori[sz]ed",
+        @"non\s+autorizzat[oaie]",
+        @"fraud\w*",
+        @"frode",
+        @"truffa",
+        @"phishing",
+        @"data\s+breach",
+        @"violazione\s+(?:dei\s+)?dati",
+        // verification / confirmation of identity or address
+        @"verific\w*\s+(?:il\s+tuo|la\s+tua|l['’]|dell['’]|del|della|indirizzo|email|e-mail|identit[aà]|account|numero)",
+        @"verify\s+(?:your|email|e-mail|account|identity|address|phone|number)",
+        @"conferm\w*\s+(?:il\s+tuo|la\s+tua|l['’]|indirizzo|email|e-mail|registrazione|iscrizione|account|identit[aà])",
+        @"confirm\s+(?:your|email|e-mail|account|identity|address|registration|subscription|sign[- ]?up)",
+        @"identit[aà]",
+        @"identity",
+        @"(?:indirizzo|email|e-mail|numero\s+di\s+telefono)\s+(?:modificat|aggiornat|cambiat)\w*",
+        @"(?:email|e-mail|phone\s+number|password)\s+(?:changed|updated)",
+        @"cambio\s+(?:password|email|e-mail|indirizzo)",
+        // money / billing / contracts
+        @"pagament\w*\s+(?:non\s+riuscit|rifiutat|fallit|in\s+sospeso|ricevut|effettuat|confermat|scadut|in\s+scadenza|completat|respint|annullat)\w*",
+        @"payment\s+(?:failed|declined|received|confirmation|confirmed|due|overdue|reminder|successful|processed|pending|method|issue|problem)",
+        @"(?:failed|declined|unsuccessful)\s+payment",
+        @"addebit\w*",
+        @"bonific\w*",
+        @"charged?",
+        @"billing",
+        @"fatturazione",
         @"fattur[ae]",
         @"invoices?",
-        @"pagament[oi]",
-        @"payments?",
-        @"rimbors[oi]",
-        @"refunds?",
-        @"ordine\s+confermato",
+        @"ricevut[ae]",
+        @"receipts?",
+        @"rimbors\w*",
+        @"refund\w*",
+        @"estratto\s+conto",
+        @"statement",
+        @"direct\s+debit",
+        @"past\s+due",
+        @"overdue",
+        @"insolut\w*",
+        @"sollecito",
+        @"mora",
+        @"avviso\s+di\s+pagamento",
+        @"pagopa",
+        @"rinnovat[oa]",
+        @"renewed",
+        @"(?:subscription|abbonamento)\s+(?:renewal|rinnovo|scadut|expired|cancel)\w*",
+        @"rinnovo\s+automatico",
+        @"ricarica\s+(?:effettuata|completata|riuscita)",
+        @"saldo\s+(?:insufficiente|disponibile)",
+        @"carta\s+(?:scaduta|in\s+scadenza|bloccata)",
+        @"card\s+(?:expired|expiring|declined)",
+        @"tax(?:es)?",
+        @"tasse",
+        @"imposte",
+        @"f24",
+        @"730",
+        @"cud",
+        @"polizza",
+        @"sinistro",
+        @"contratto",
+        @"contract",
+        // orders / shipments / travel
+        @"(?:order|ordine|ord\.)\s*(?:n\.?|no\.?|nr\.?|number|numero)?\s*#?\s*[a-z]{0,4}[-\d]{5,}",
+        @"#\s*\d{5,}",
+        @"ordine\s+(?:confermato|ricevuto|spedito|consegnato|annullato|effettuato)",
+        @"order\s+(?:confirmed|received|shipped|delivered|cancel+ed|placed)",
         @"order\s+confirmation",
-        @"il\s+tuo\s+ordine",
-        @"your\s+order",
-        @"spedizion[ei]",
+        @"(?:è\s+stat[oa]|has\s+been|have\s+been|was)\s+(?:spedit|consegnat|shipped|delivered|dispatched)\w*",
+        @"has\s+shipped",
         @"shipped",
-        @"shipment",
+        @"dispatched",
+        @"spedit[oaie]",
+        @"consegnat[oaie]",
+        @"in\s+consegna",
+        @"out\s+for\s+delivery",
+        @"delivered",
+        @"il\s+tuo\s+pacco",
+        @"your\s+(?:package|parcel)",
         @"tracking",
+        @"carta\s+d['’]imbarco",
+        @"boarding\s+pass",
+        @"check-in",
+        // legal / terms / storage / trials / institutions
+        @"termini\s+(?:di\s+servizio|e\s+condizioni|d['’]uso)",
+        @"terms\s+(?:of\s+(?:service|use)|and\s+conditions)",
+        @"privacy\s+policy",
+        @"informativa",
+        @"condizioni\s+(?:generali|d['’]uso|contrattuali)",
+        @"policy\s+update",
+        @"legal",
+        @"gdpr",
+        @"spid",
+        @"pec",
+        @"(?:free\s+)?trial\s+(?:ends|ending|expires|expiring|expired|is\s+over|period)",
+        @"prova\s+gratuita\s+(?:scade|termina|terminat|scadut|in\s+scadenza)\w*",
+        @"spazio\s+(?:di\s+archiviazione|esaurito|quasi\s+esaurito)",
+        @"archiviazione",
+        @"storage\s+(?:is\s+)?(?:full|almost\s+full|limit|quota)",
+        @"multa",
+        @"sanzion\w*",
+        @"verbale",
+        @"scadenza\s+(?:del(?:la)?\s+)?(?:documento|patente|passaporto|carta|pagamento|abbonamento|contratto)"
+    ];
+
+    public static readonly IReadOnlyList<string> WeakPatterns =
+    [
+        @"account",
+        @"conto",
+        @"profilo",
+        @"profile",
+        @"ordin[ei]",
+        @"orders?",
+        @"spedizion[ei]",
+        @"shipping",
+        @"shipment",
         @"consegna",
-        @"deliver(?:ed|y)",
+        @"delivery",
+        @"pacc(?:o|hi|hetto)",
+        @"package",
+        @"parcel",
         @"bigliett[oi]",
         @"tickets?",
         @"prenotazion[ei]",
         @"bookings?",
+        @"reservation",
         @"itinerar(?:y|io)",
-        @"scadenza",
-        @"expir(?:es|ing|ed|ation)",
-        @"sicurezza\s+(?:dell['’])?account",
-        @"account\s+security",
-        @"security\s+alert",
-        @"avviso\s+di\s+sicurezza",
-        @"nuovo\s+accesso",
-        @"new\s+(?:login|sign-in|device)",
-        @"sign-in",
-        @"login\s+alert",
-        @"aggiornamento\s+(?:dell['’])?account",
-        @"account\s+update",
+        @"volo",
+        @"flight",
         @"abbonament[oi]",
-        @"subscription\s+renewal",
-        @"estratto\s+conto"
+        @"subscription",
+        @"rinnov\w*",
+        @"renewal",
+        @"scadenza",
+        @"expir\w*",
+        @"conferm\w*",
+        @"confirm\w*",
+        @"verific\w*",
+        @"verif(?:y|ied|ication)",
+        @"codice",
+        @"code",
+        @"accesso",
+        @"login",
+        @"sign[- ]?in",
+        @"pagament[oi]",
+        @"payments?",
+        @"benvenut[oaie]",
+        @"welcome",
+        @"registrazione",
+        @"iscrizione",
+        @"registration",
+        @"aggiornament\w*",
+        @"update[ds]?",
+        @"avviso",
+        @"notice",
+        @"alert",
+        @"importante",
+        @"important",
+        @"azione\s+richiesta",
+        @"action\s+required",
+        @"richiesta",
+        @"request",
+        @"modific\w*",
+        @"change[ds]?",
+        @"wallet",
+        @"portafoglio",
+        @"saldo",
+        @"balance",
+        @"ricarica",
+        @"top[- ]?up"
     ];
 
-    public static readonly IReadOnlyList<string> PromotionalWordPatterns =
+    public static readonly IReadOnlyList<string> PromotionalPatterns =
     [
         @"scont[oi]",
         @"offert[ae]",
-        @"risparmi(?:a|are|o|ate)?",
+        @"risparmi\w*",
         @"coupons?",
-        @"promo(?:zion[ei])?",
+        @"voucher",
+        @"promo\w*",
         @"deals?",
         @"saldi",
+        @"sales?",
         @"gratis",
-        @"gratuit[oaei]?",
-        @"nuov[oaei]\s+collezion[ei]",
+        @"gratuit[oaei]",
+        @"free",
+        @"nuov[oaei]\s+(?:collezion[ei]|arriv\w*)",
+        @"new\s+(?:collection|arrivals?)",
         @"scopri",
+        @"discover",
         @"vinci",
+        @"win",
         @"concors[oi]",
-        @"prem(?:i|io)",
+        @"giveaway",
         @"webinars?",
         @"newsletters?",
         @"novit[aà]",
-        @"ultim[ei]\s+(?:ore|giorni)",
-        @"last\s+(?:days|chance|hours)",
+        @"ultim[ei]\s+(?:ore|giorni|pezzi)",
+        @"last\s+(?:days?|chance|hours?)",
         @"sbrigati",
         @"affrettati",
         @"hurry",
         @"carrello",
+        @"cart",
         @"cashback",
         @"black\s+friday",
+        @"cyber\s+monday",
         @"flash\s+sale",
         @"save",
-        @"off",
-        @"free",
-        @"win"
+        @"esclusiv\w*",
+        @"exclusive",
+        @"regal\w*",
+        @"gift",
+        @"solo\s+per\s+(?:oggi|te)",
+        @"only\s+today",
+        @"up\s+to",
+        @"fino\s+(?:al|a)\s+\d",
+        @"bonus",
+        @"punti",
+        @"points",
+        @"rewards?",
+        @"\d+\s*%",
+        @"\d+\s*€",
+        @"€\s*\d+",
+        @"\d+\s*(?:eur|euro)",
+        @"off\s+(?:on|su|sul|your)",
+        @"\d+\s*off"
     ];
 
-    public static readonly IReadOnlyList<string> PromotionalRawPatterns =
-    [
-        @"%",
-        @"\b0\s*(?:€|eur\b)"
-    ];
+    private static readonly Regex StrongRegex = BuildRegex(StrongPatterns);
+    private static readonly Regex WeakRegex = BuildRegex(WeakPatterns);
+    private static readonly Regex PromotionalRegex = BuildRegex(PromotionalPatterns);
 
-    private static readonly Regex TransactionalRegex = BuildRegex(TransactionalWordPatterns, []);
-    private static readonly Regex PromotionalRegex = BuildRegex(PromotionalWordPatterns, PromotionalRawPatterns);
-
-    public static bool IsPromotional(string subject) =>
-        !string.IsNullOrWhiteSpace(subject) && PromotionalRegex.IsMatch(subject);
-
-    public static bool IsTransactional(string subject) =>
-        !string.IsNullOrWhiteSpace(subject)
-        && !PromotionalRegex.IsMatch(subject)
-        && TransactionalRegex.IsMatch(subject);
-
-    private static Regex BuildRegex(IReadOnlyList<string> wordPatterns, IReadOnlyList<string> rawPatterns)
+    public static bool IsPromotional(string? subject)
     {
-        var parts = new List<string>(rawPatterns.Count + 1);
-        if (wordPatterns.Count > 0)
-            parts.Add($@"\b(?:{string.Join("|", wordPatterns)})\b");
-        parts.AddRange(rawPatterns);
+        var clean = ConsoleUi.SanitizeForTerminal(subject);
+        return clean.Length > 0 && PromotionalRegex.IsMatch(clean);
+    }
 
-        return new Regex(
-            string.Join("|", parts),
+    public static bool IsTransactional(string? subject)
+    {
+        var clean = ConsoleUi.SanitizeForTerminal(subject);
+        if (clean.Length == 0)
+            return true; // empty subject: fail safe
+
+        return StrongRegex.IsMatch(clean)
+            || (WeakRegex.IsMatch(clean) && !PromotionalRegex.IsMatch(clean));
+    }
+
+    private static Regex BuildRegex(IReadOnlyList<string> patterns) =>
+        new(
+            $@"(?<![\p{{L}}\p{{N}}])(?:{string.Join("|", patterns)})(?![\p{{L}}\p{{N}}])",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled,
             MatchTimeout);
-    }
 }

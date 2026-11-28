@@ -62,24 +62,23 @@ public class EvidenceAndMatcherTests
     [InlineData("Spedizione gratuita con eBay Spedizioni!")]
     [InlineData("Last days! 50\u20AC on Bags & Accessories")]
     [InlineData("FREE Webinar: Creating stylized Character Design")]
-    [InlineData("Sbrigati! Ottieni un rimborso del tuo carrello durante questo weekend!")]
     [InlineData("Sconto 30% sulla nuova collezione")]
-    [InlineData("Win a coupon for your next order confirmation")]
     [InlineData("Offerta speciale: spedizione gratis oggi")]
-    public void TransactionalMatcher_RejectsPromotionalAndMixedSubjectsAsNotTransactional(string subject)
+    [InlineData("Il tuo codice sconto personale")]
+    [InlineData("Up to 60% off everything")]
+    public void TransactionalMatcher_RejectsPromotionalAndWeakPromoMixedSubjectsAsNotTransactional(string subject)
     {
         Assert.False(TransactionalSubjectMatcher.IsTransactional(subject), $"Expected NOT transactional: {subject}");
         Assert.True(TransactionalSubjectMatcher.IsPromotional(subject), $"Expected promotional: {subject}");
     }
 
     [Fact]
-    public void TransactionalMatcher_WordBoundariesAvoidSubstringFalsePositives()
+    public void TransactionalMatcher_WordBoundariesAvoidSubstringFalsePositives_AndEmptyFailsSafe()
     {
-        // 'win' inside Windows/twin/winter, 'off' inside office/official, 'free' inside freedom, 'save' inside saved, '0€' inside 50€
+        // 'win' inside Windows/twin/winter, 'free' inside freedom, 'save' inside saved, bare 'off'/'premio' dropped from promo
         Assert.False(TransactionalSubjectMatcher.IsPromotional("Windows security alert"));
         Assert.True(TransactionalSubjectMatcher.IsTransactional("Windows security alert"));
 
-        Assert.False(TransactionalSubjectMatcher.IsPromotional("Official office receipt for 50\u20AC"));
         Assert.True(TransactionalSubjectMatcher.IsTransactional("Official office receipt for 50\u20AC"));
 
         Assert.False(TransactionalSubjectMatcher.IsPromotional("Freedom ticket booking confirmed"));
@@ -88,11 +87,128 @@ public class EvidenceAndMatcherTests
         Assert.False(TransactionalSubjectMatcher.IsPromotional("Twin invoice saved"));
         Assert.True(TransactionalSubjectMatcher.IsTransactional("Twin invoice saved"));
 
+        // Strong terms are NEVER vetoed by promo words
+        Assert.True(TransactionalSubjectMatcher.IsTransactional("Win a coupon for your next order confirmation"));
+        Assert.True(TransactionalSubjectMatcher.IsTransactional("Sbrigati! Ottieni un rimborso del tuo carrello durante questo weekend!"));
+
         // Neutral subjects match neither
         Assert.False(TransactionalSubjectMatcher.IsTransactional("Hello from Leonardo"));
         Assert.False(TransactionalSubjectMatcher.IsPromotional("Hello from Leonardo"));
-        Assert.False(TransactionalSubjectMatcher.IsTransactional(""));
+
+        // Empty / whitespace / invisible-only subjects fail safe as transactional
+        Assert.True(TransactionalSubjectMatcher.IsTransactional(""));
+        Assert.True(TransactionalSubjectMatcher.IsTransactional("   "));
+        Assert.True(TransactionalSubjectMatcher.IsTransactional("\u200B\u202E"));
+        Assert.False(TransactionalSubjectMatcher.IsPromotional(""));
         Assert.False(TransactionalSubjectMatcher.IsPromotional("   "));
+    }
+
+    [Theory]
+    // 75-subject audit set (Italian & English)
+    [InlineData("Il tuo account Twitch kaiserbot \u00E8 stato sospeso a tempo indeterminato", true)]
+    [InlineData("Il tuo account Twitch - Accesso completato correttamente", true)]
+    [InlineData("Codice di verifica: 482913", true)]
+    [InlineData("482913 \u00E8 il tuo codice Instagram", true)]
+    [InlineData("Reimposta la password del tuo account", true)]
+    [InlineData("Nuovo accesso al tuo account Google da Windows", true)]
+    [InlineData("Avviso di sicurezza: attivit\u00E0 sospetta rilevata", true)]
+    [InlineData("Il tuo pagamento non \u00E8 riuscito", true)]
+    [InlineData("Pagamento ricevuto - grazie!", true)]
+    [InlineData("La tua fattura di novembre \u00E8 disponibile", true)]
+    [InlineData("Ricevuta del tuo ordine #112-5567788-1234567", true)]
+    [InlineData("Il tuo ordine \u00E8 stato spedito", true)]
+    [InlineData("Il tuo pacco \u00E8 in consegna oggi", true)]
+    [InlineData("Conferma il tuo indirizzo email", true)]
+    [InlineData("Il tuo abbonamento \u00E8 stato rinnovato", true)]
+    [InlineData("Aggiornamento dei Termini di servizio", true)]
+    [InlineData("Rimborso emesso per il reso", true)]
+    [InlineData("Carta d'imbarco per il volo FR1234", true)]
+    [InlineData("Your account has been suspended", true)]
+    [InlineData("Sign-in attempt blocked", true)]
+    [InlineData("New login to Steam from Firefox", true)]
+    [InlineData("Your verification code is 123456", true)]
+    [InlineData("Reset your password", true)]
+    [InlineData("Your order has shipped", true)]
+    [InlineData("Your Amazon.it order of \"USB cable\" has been dispatched", true)]
+    [InlineData("Payment declined: update your card", true)]
+    [InlineData("Your receipt from Apple", true)]
+    [InlineData("Two-factor authentication turned off", true)]
+    [InlineData("Your free trial expires tomorrow", true)]
+    [InlineData("Action required: verify your identity", true)]
+    [InlineData("Important changes to our privacy policy", true)]
+    [InlineData("Welcome to Netflix", true)]
+    [InlineData("Hai utilizzato il 90% dello spazio di archiviazione", true)]
+    [InlineData("Your order has shipped - save 10% on your next order", true)]
+    [InlineData("Black Friday: il tuo ordine n. 4455667 \u00E8 confermato", true)]
+    [InlineData("risparmia 4\u20AC sul prossimo ordine", false)]
+    [InlineData("Spedizione gratuita con eBay Spedizioni!", false)]
+    [InlineData("Last days! 50\u20AC on Bags", false)]
+    [InlineData("FREE Webinar: grow your business with AI", false)]
+    [InlineData("Black Friday: fino al 70% di sconto", false)]
+    [InlineData("Scopri la nuova collezione autunno", false)]
+    [InlineData("Hai dimenticato qualcosa nel carrello?", false)]
+    [InlineData("Solo per oggi: coupon da 10\u20AC", false)]
+    [InlineData("Flash sale: 24 hours only", false)]
+    [InlineData("Ultimi giorni per approfittare dei saldi", false)]
+    [InlineData("Newsletter di novembre", false)]
+    [InlineData("Win a trip to Tokyo!", false)]
+    [InlineData("Le offerte della settimana", false)]
+    [InlineData("New arrivals you'll love", false)]
+    [InlineData("Up to 60% off everything", false)]
+    [InlineData("Il meglio della settimana su Medium", false)]
+    [InlineData("5 consigli per lavorare meglio", false)]
+    [InlineData("Questa settimana su Twitch: i nuovi streamer", false)]
+    [InlineData("Your weekly digest", false)]
+    [InlineData("Ti aspettiamo al nostro evento!", false)]
+    [InlineData("Nuovi arrivi: spedizione gratuita sul tuo primo ordine", false)]
+    [InlineData("Il tuo carrello ti aspetta", false)]
+    [InlineData("Benvenuto! Ecco il tuo coupon del 10%", false)]
+    [InlineData("Rinnova ora e risparmia il 30%", false)]
+    [InlineData("Your exclusive offer expires tonight", false)]
+    [InlineData("Ultima chance: la tua offerta scade a mezzanotte", false)]
+    [InlineData("Use code SAVE2024 for 20% off", false)]
+    [InlineData("Biglietti in offerta per i concerti di dicembre", false)]
+    [InlineData("Prenota ora: sconti sulle vacanze", false)]
+    // Accepted safe-side false positives: STRONG security/sicurezza terms are never vetoed by promo words
+    [InlineData("Black Friday: 50% off Norton Security", true)]
+    [InlineData("Sistemi di sicurezza per la casa in offerta", true)]
+    [InlineData("Conferma la tua iscrizione alla newsletter", true)]
+    [InlineData("Il tuo codice sconto personale", false)]
+    [InlineData("Rinnovo automatico del tuo abbonamento il 3 dicembre", true)]
+    [InlineData("Il tuo estratto conto di ottobre", true)]
+    [InlineData("Accesso a Twitch da un nuovo dispositivo", true)]
+    [InlineData("Your Steam account: Access from new device", true)]
+    [InlineData("Account Twitch: modifica dell'indirizzo email", true)]
+    [InlineData("Hai ricevuto un pagamento", true)]
+    [InlineData("Your Uber trip receipt", true)]
+    // 24 additional Italian & English cases (credentials, institutions, finance, travel, sanitization, promos)
+    [InlineData("Attivazione credenziali SPID completata", true)]
+    [InlineData("Notifica PEC: accettazione messaggio", true)]
+    [InlineData("Avviso di pagamento PagoPA - verbale multa", true)]
+    [InlineData("La tua polizza auto \u00E8 stata emessa", true)]
+    [InlineData("Copia del contratto firmato", true)]
+    [InlineData("Ricevuta modello F24 e dichiarazione 730", true)]
+    [InlineData("Addebito diretto SEPA effettuato sul conto", true)]
+    [InlineData("Bonifico disposto verso IBAN indicato", true)]
+    [InlineData("Carta in scadenza: aggiorna il metodo di pagamento", true)]
+    [InlineData("Online check-in is now open for your flight", true)]
+    [InlineData("Your boarding pass for flight AZ610", true)]
+    [InlineData("Your parcel is out for delivery today", true)]
+    [InlineData("Important notice: data breach investigation", true)]
+    [InlineData("MFA one-time passcode: 918273", true)]
+    [InlineData("Your storage is almost full (95% used)", true)]
+    [InlineData("Zero-width obfuscated pass\u200Bword reset", true)]
+    [InlineData("Informativa privacy aggiornata ai sensi del GDPR", true)]
+    [InlineData("Leonardo, risparmia 4\u20AC sul prossimo ordine", false)]
+    [InlineData("Last days! 50\u20AC on Bags & Accessories", false)]
+    [InlineData("FREE Webinar: Creating stylized Character Design", false)]
+    [InlineData("Cyber Monday: voucher da 25 EUR per te", false)]
+    [InlineData("Ottieni 15% cashback sui tuoi acquisti", false)]
+    [InlineData("Giveaway esclusivo: scopri i premi in palio", false)]
+    [InlineData("Solo per te: punti bonus sul tuo profilo", false)]
+    public void TransactionalMatcher_AuditAndExtendedSubjects(string subject, bool expectedTransactional)
+    {
+        Assert.Equal(expectedTransactional, TransactionalSubjectMatcher.IsTransactional(subject));
     }
 
     [Fact]
@@ -120,7 +236,7 @@ public class EvidenceAndMatcherTests
                         new ScannedMessage("personal", "INBOX", 2, "mixed@shop.com", "La tua password \u00E8 stata modificata", t0.AddDays(1), null, null, GmailMessageId: 1002, UidValidity: 1, GmailLabels: ["\\Important"]),
                         new ScannedMessage("personal", "INBOX", 3, "mixed@shop.com", "Offerta weekend", t0.AddDays(2), "<mailto:u@shop.com>", null, GmailMessageId: 1003, UidValidity: 1, GmailLabels: ["CATEGORY_PROMOTIONS"]),
                         new ScannedMessage("personal", "INBOX", 4, "mixed@shop.com", "I tuoi dati di pagamento sono stati aggiornati", t0.AddDays(3), null, null, GmailMessageId: 1004, UidValidity: 1, GmailLabels: null),
-                        new ScannedMessage("work", "INBOX", 1, "mixed@shop.com", "Aggiornamento del servizio", t0.AddDays(4), "<mailto:u@shop.com>", null, GmailMessageId: 1005, UidValidity: 3, GmailLabels: null),
+                        new ScannedMessage("work", "INBOX", 1, "mixed@shop.com", "Notizie dalla redazione", t0.AddDays(4), "<mailto:u@shop.com>", null, GmailMessageId: 1005, UidValidity: 3, GmailLabels: null),
 
                         // alpha@tie.com: 4 msgs (ties with beta@tie.com -> alpha must sort before beta)
                         // Templated subjects with varying digits/spaces collapse to 1 distinct subject!

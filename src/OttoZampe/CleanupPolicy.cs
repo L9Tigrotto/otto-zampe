@@ -329,6 +329,7 @@ public static class CleanupReasons
     public const string Protected = "protected";
     public const string HumanVerdict = "human_verdict";
     public const string NoAllFolder = "no_all_folder";
+    public const string IncompleteBackfill = "incomplete_backfill";
     public const string ThreadUnsafe = "thread_unsafe";
 
     // Message gate / live re-check reason codes
@@ -340,6 +341,8 @@ public static class CleanupReasons
     public const string Deleted = "deleted";
     public const string Conversation = "conversation";
     public const string TransactionalSubject = "transactional";
+    public const string TransactionalLive = "transactional_live";
+    public const string SubjectMismatch = "subject_mismatch";
     public const string NotInAllFolder = "not_in_all_folder";
     public const string MissingMessageKey = "missing_message_key";
     public const string AlreadyApplied = "already_applied";
@@ -451,9 +454,14 @@ public static class CleanupGate
     public static bool IsImportantLabel(string label) =>
         string.Equals(label, "\\Important", StringComparison.OrdinalIgnoreCase);
 
+    public const string JunkLabelPrefix = "OttoZampe/junk-";
+
     public static bool IsToolLabel(string label) =>
         string.Equals(label, "OttoZampe", StringComparison.OrdinalIgnoreCase)
         || label.StartsWith("OttoZampe/", StringComparison.OrdinalIgnoreCase);
+
+    public static bool IsJunkRunLabel(string label) =>
+        label.StartsWith(JunkLabelPrefix, StringComparison.OrdinalIgnoreCase);
 
     public static bool IsNonToolUserLabel(string label) =>
         !string.IsNullOrWhiteSpace(label)
@@ -523,4 +531,19 @@ public static class CleanupGate
         gmailMessageId is ulong id && id != 0
             ? $"gm:{id.ToString(CultureInfo.InvariantCulture)}"
             : null;
+
+    public static bool TryParseGmailMessageKey(string? key, out ulong gmailMessageId)
+    {
+        gmailMessageId = 0;
+        if (string.IsNullOrWhiteSpace(key))
+            return false;
+
+        var trimmed = key.Trim();
+        var raw = trimmed.StartsWith("gm:", StringComparison.OrdinalIgnoreCase)
+            ? trimmed[3..]
+            : trimmed;
+
+        return ulong.TryParse(raw, NumberStyles.None, CultureInfo.InvariantCulture, out gmailMessageId)
+            && gmailMessageId != 0;
+    }
 }

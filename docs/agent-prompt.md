@@ -45,8 +45,13 @@ Procedure:
 Notes for the human:
 - The launcher enforces read-only agent mode: it refuses every write command (including
   `--set-verdict` and `--import-verdicts`), cannot scan a mailbox, and cannot read stored passwords.
-  It is still only a guardrail: restricting the agent's permission settings to only the launcher
-  command pattern (or approving every command by hand) is the real control.
+  Rebuild `dist` (`dotnet publish src/OttoZampe -c Release -o dist`) after code changes (missing
+  `dist\OttoZampe.dll` exits with code `3`). Because Windows `cmd.exe` expands `%name%` inside
+  arguments, tell the agent to use `instr()` instead of `LIKE '%x%'` in `--query`.
+  Agent mode and TTY confirmations are guardrails against mistakes, not a security boundary against
+  a shell-capable agent (which could drive a PTY or write `state.db` directly): restricting the
+  agent's permission settings to only the launcher command pattern and isolating credentials/files
+  is the real control.
 - Save each fenced CSV block from the chat into a local file (for example `verdicts.csv`), review
   it, and import it from your own terminal:
 
@@ -56,8 +61,9 @@ dotnet run --project src/OttoZampe -- --import-verdicts verdicts.csv
 ```
 
 - Without `--approve`, imported rows are recorded as assistant proposals (`source='agent'`,
-  `approved_by=NULL`) and never overwrite existing human-approved verdicts. Add `--approve` to
-  record them directly as human-approved (`source='cli'`, `approved_by='human'`), and add
+  `approved_by=NULL`) and never overwrite existing human-approved verdicts. Add `--approve` in an
+  interactive terminal to record them directly as human-approved (`source='cli'`,
+  `approved_by='human'`; approving `junk` rows requires typing `APPROVE <n>`), and add
   `--overwrite-human` only if you want to replace existing human-approved verdicts.
 - After importing, starting a fresh agent session with `--offset 0` continues automatically with
   the remaining unverdicted senders.

@@ -21,7 +21,9 @@ public sealed record VerdictImportResult(
     IReadOnlyList<VerdictImportRejection> Rejected,
     bool Approved,
     bool DryRun,
-    bool OverwriteHuman);
+    bool OverwriteHuman,
+    int DuplicateCount = 0,
+    IReadOnlyList<string>? ApprovedJunkSenders = null);
 
 public static class VerdictImporter
 {
@@ -164,6 +166,8 @@ public static class VerdictImporter
         {
             if (i < text.Length && text[i] == '"')
             {
+                int fieldStartIndex = i;
+                int fieldStartLine = line;
                 i++; // Opening quote
                 var sb = new StringBuilder();
                 bool closed = false;
@@ -211,6 +215,12 @@ public static class VerdictImporter
 
                 if (!closed)
                 {
+                    // Rewind so an unterminated quote rejects only this logical record without swallowing the rest of the file.
+                    i = fieldStartIndex;
+                    line = fieldStartLine;
+                    while (i < text.Length && text[i] is not ('\r' or '\n'))
+                        i++;
+                    ConsumeNewLine(text, ref i, ref line);
                     error = "unterminated quoted field";
                     break;
                 }

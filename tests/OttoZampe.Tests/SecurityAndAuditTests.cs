@@ -489,7 +489,7 @@ public class SecurityAndAuditTests
             var e1 = new StringWriter();
             var code1 = await CliDispatcher.RunAsync(
                 ["--set-verdict", "a@ex.com", "junk", "--force", "--config", cfgPath],
-                o1, e1, _ => null, isInputRedirected: true);
+                o1, e1, _ => null, isInputRedirected: false, isOutputRedirected: false, stdin: new StringReader("APPROVE 1\n"));
             Assert.Equal(1, code1);
             Assert.Contains("Database not found", e1.ToString());
             Assert.False(File.Exists(missingDb));
@@ -1087,7 +1087,7 @@ public class SecurityAndAuditTests
             var unavailableStore = new FakeCredentialStore(isAvailable: false);
 
             async Task<int> Dispatch(string[] args, ICredentialStore? store = null, Func<string, string?>? env = null, bool redirected = true) =>
-                await CliDispatcher.RunAsync(args, new StringWriter(), new StringWriter(), env ?? (_ => null), isInputRedirected: redirected, credentialStore: store ?? fakeStore);
+                await CliDispatcher.RunAsync(args, new StringWriter(), new StringWriter(), env ?? (_ => null), isInputRedirected: redirected, isOutputRedirected: redirected, credentialStore: store ?? fakeStore);
 
             // Basic parse / help / conflict exit codes.
             Assert.Equal(0, await Dispatch(["--help"]));
@@ -1117,10 +1117,10 @@ public class SecurityAndAuditTests
             Assert.Equal(0, await Dispatch(["--query", "SELECT COUNT(*) FROM messages_unique", "--config", cfgPath]));
             Assert.Equal(1, await Dispatch(["--query", "DELETE FROM messages", "--config", cfgPath]));
             Assert.Equal(1, await Dispatch(["--query", "SELECT * FROM no_such_table", "--config", cfgPath]));
-            Assert.Equal(0, await Dispatch(["--set-verdict", "a@ex.com", "keep", "--config", cfgPath]));
-            Assert.Equal(1, await Dispatch(["--set-verdict", "missing@ex.com", "keep", "--config", cfgPath]));
-            Assert.Equal(0, await Dispatch(["--set-verdict", "missing@ex.com", "keep", "--force", "--config", cfgPath]));
-            Assert.Equal(1, await Dispatch(["--set-verdict", "a@ex.com", "invalid", "--config", cfgPath]));
+            Assert.Equal(0, await Dispatch(["--set-verdict", "a@ex.com", "keep", "--config", cfgPath], redirected: false));
+            Assert.Equal(1, await Dispatch(["--set-verdict", "missing@ex.com", "keep", "--config", cfgPath], redirected: false));
+            Assert.Equal(0, await Dispatch(["--set-verdict", "missing@ex.com", "keep", "--force", "--config", cfgPath], redirected: false));
+            Assert.Equal(1, await Dispatch(["--set-verdict", "a@ex.com", "invalid", "--config", cfgPath], redirected: false));
 
             // Password & config commands.
             Assert.Equal(0, await Dispatch(["--list-passwords", "--config", cfgPath]));

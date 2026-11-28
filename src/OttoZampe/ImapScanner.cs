@@ -637,6 +637,7 @@ public static class ImapScanner
                 // Strictly read-only: OttoZampe never mutates mailbox state.
                 await folder.OpenAsync(FolderAccess.ReadOnly, ct);
                 var realFolderName = StateStore.NormalizeFolder(folder.FullName);
+                var specialUse = FormatSpecialUseRole(folder.Attributes);
                 var isJunkFolder = folder.Attributes.HasFlag(FolderAttributes.Junk)
                     || string.Equals(configuredFolder.Trim(), "spam", StringComparison.OrdinalIgnoreCase);
 
@@ -696,7 +697,8 @@ public static class ImapScanner
                     outLog,
                     ct,
                     reporter,
-                    reporterFolderName: configuredFolder);
+                    reporterFolderName: configuredFolder,
+                    specialUse: specialUse);
             },
             errLog,
             cancellationToken,
@@ -897,7 +899,8 @@ public static class ImapScanner
         TextWriter log,
         CancellationToken cancellationToken = default,
         IScanReporter? reporter = null,
-        string? reporterFolderName = null)
+        string? reporterFolderName = null,
+        string? specialUse = null)
     {
         var reportFolder = reporterFolderName ?? folderName;
         var results = new List<ScannedMessage>();
@@ -906,8 +909,8 @@ public static class ImapScanner
 
         if (stored is not null && stored.UidValidity != uidValidity)
         {
-            pendingUpdate = new PendingStateUpdate(accountName, folderName, uidValidity, 0, 0, 0, IsReset: true);
-            stored = new FolderState(uidValidity, 0, 0, 0);
+            pendingUpdate = new PendingStateUpdate(accountName, folderName, uidValidity, 0, 0, 0, IsReset: true, SpecialUse: specialUse);
+            stored = new FolderState(uidValidity, 0, 0, 0, specialUse);
             log.WriteLine($"[{accountName}/{folderName}] UIDVALIDITY changed (now {uidValidity}); reset first_uid and last_uid.");
             reporter?.ReportStatus(accountName, reportFolder, $"UIDVALIDITY changed (now {uidValidity}); reset");
         }
@@ -915,7 +918,7 @@ public static class ImapScanner
         if (folderCount == 0)
         {
             if (stored is null)
-                pendingUpdate = new PendingStateUpdate(accountName, folderName, uidValidity, 0, 0, 0, IsReset: true);
+                pendingUpdate = new PendingStateUpdate(accountName, folderName, uidValidity, 0, 0, 0, IsReset: true, SpecialUse: specialUse);
 
             log.WriteLine(options.Backfill
                 ? $"[{accountName}/{folderName}] Folder is empty (fully covered)."
@@ -946,8 +949,10 @@ public static class ImapScanner
 
             if (olderUids.Count == 0)
             {
+                // Nothing exists below first_uid (lowest UIDs were deleted): record coverage down to UID 1 so --plan sees a complete backfill.
                 log.WriteLine($"[{accountName}/{folderName}] Folder is fully covered (no older messages below UID {stored.FirstUid}).");
                 reporter?.ReportFolderFinished(accountName, reportFolder, "fully covered");
+                pendingUpdate = new PendingStateUpdate(accountName, folderName, uidValidity, 1, stored.LastUid, 0, SpecialUse: specialUse);
                 return new FolderScanResult(results, BuildProgress(accountName, folderName, stored, folderCount), pendingUpdate);
             }
 
@@ -964,10 +969,13 @@ public static class ImapScanner
                 accountName, folderName, reportFolder, uidValidity, toScan, fetchBatchAsync, results, log, "Backfill progress", reporter, cancellationToken);
 
             if (reachesStart)
+            {
                 log.WriteLine($"[{accountName}/{folderName}] Folder is fully covered.");
+                minUid = 1; // every UID below first_uid was fetched; UIDs never reappear lower, so coverage reaches UID 1
+            }
 
             reporter?.ReportFolderFinished(accountName, reportFolder, reachesStart ? "fully covered" : null);
-            pendingUpdate = new PendingStateUpdate(accountName, folderName, uidValidity, minUid, maxUid, fetchedCount);
+            pendingUpdate = new PendingStateUpdate(accountName, folderName, uidValidity, minUid, maxUid, fetchedCount, SpecialUse: specialUse);
             var nextBackfillState = StateStore.ComputeNextState(stored, uidValidity, minUid, maxUid, fetchedCount);
             return new FolderScanResult(results, BuildProgress(accountName, folderName, nextBackfillState, folderCount), pendingUpdate);
         }
@@ -986,7 +994,7 @@ public static class ImapScanner
             if (allUids.Count == 0)
             {
                 if (stored is null)
-                    pendingUpdate = new PendingStateUpdate(accountName, folderName, uidValidity, 0, 0, 0, IsReset: true);
+                    pendingUpdate = new PendingStateUpdate(accountName, folderName, uidValidity, 0, 0, 0, IsReset: true, SpecialUse: specialUse);
                 log.WriteLine($"[{accountName}/{folderName}] No messages found.");
                 reporter?.ReportFolderFinished(accountName, reportFolder, "no messages");
                 return new FolderScanResult(results, new FolderProgress(accountName, folderName, 0, folderCount), pendingUpdate);
@@ -1015,9 +1023,11 @@ public static class ImapScanner
 
             if (options.Backfill && reachesStart)
                 log.WriteLine($"[{accountName}/{folderName}] Folder is fully covered.");
+            if (reachesStart)
+                minUid = 1; // the whole folder was fetched, so coverage reaches UID 1 even if the lowest UIDs were deleted
 
             reporter?.ReportFolderFinished(accountName, reportFolder, options.Backfill && reachesStart ? "fully covered" : null);
-            pendingUpdate = new PendingStateUpdate(accountName, folderName, uidValidity, minUid, maxUid, fetchedCount);
+            pendingUpdate = new PendingStateUpdate(accountName, folderName, uidValidity, minUid, maxUid, fetchedCount, SpecialUse: specialUse);
             var nextFirstState = StateStore.ComputeNextState(stored, uidValidity, minUid, maxUid, fetchedCount);
             return new FolderScanResult(results, BuildProgress(accountName, folderName, nextFirstState, folderCount), pendingUpdate);
         }
@@ -1049,7 +1059,7 @@ public static class ImapScanner
             accountName, folderName, reportFolder, uidValidity, newUids, fetchBatchAsync, results, log, "Progress", reporter, cancellationToken);
 
         reporter?.ReportFolderFinished(accountName, reportFolder);
-        pendingUpdate = new PendingStateUpdate(accountName, folderName, uidValidity, newMinUid, newMaxUid, newFetchedCount);
+        pendingUpdate = new PendingStateUpdate(accountName, folderName, uidValidity, newMinUid, newMaxUid, newFetchedCount, SpecialUse: specialUse);
         var nextNormalState = StateStore.ComputeNextState(stored, uidValidity, newMinUid, newMaxUid, newFetchedCount);
         return new FolderScanResult(results, BuildProgress(accountName, folderName, nextNormalState, folderCount), pendingUpdate);
     }

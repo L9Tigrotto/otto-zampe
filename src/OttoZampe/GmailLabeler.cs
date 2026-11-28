@@ -1,5 +1,6 @@
 using MailKit;
 using MailKit.Net.Imap;
+using MailKit.Search;
 
 namespace OttoZampe;
 
@@ -10,12 +11,15 @@ public sealed record LiveMessageMetadata(
     string FromAddress,
     DateTimeOffset? InternalDate,
     MessageFlags Flags,
-    IReadOnlyList<string> GmailLabels);
+    IReadOnlyList<string> GmailLabels,
+    string Subject = "");
 
 public interface IMessageLabeler : IAsyncDisposable
 {
     Task<uint> OpenFolderReadWriteAsync(string folderName, CancellationToken cancellationToken = default);
     Task<IReadOnlyList<LiveMessageMetadata>> FetchMetadataAsync(IReadOnlyList<uint> uids, CancellationToken cancellationToken = default);
+    Task<IReadOnlyList<uint>> SearchThreadUidsAsync(ulong gmailThreadId, CancellationToken cancellationToken = default);
+    Task<IReadOnlyList<uint>> SearchMessageIdUidsAsync(ulong gmailMessageId, CancellationToken cancellationToken = default);
     Task EnsureLabelExistsAsync(string labelName, CancellationToken cancellationToken = default);
     Task AddLabelAsync(IReadOnlyList<uint> uids, string labelName, CancellationToken cancellationToken = default);
     Task RemoveLabelAsync(IReadOnlyList<uint> uids, string labelName, CancellationToken cancellationToken = default);
@@ -74,10 +78,29 @@ public sealed class GmailLabeler(AccountConfig account, string password) : IMess
                 FromAddress: fromAddress,
                 InternalDate: summary.InternalDate,
                 Flags: summary.Flags ?? MessageFlags.None,
-                GmailLabels: labels));
+                GmailLabels: labels,
+                Subject: summary.Envelope?.Subject ?? ""));
         }
 
         return result;
+    }
+
+    public async Task<IReadOnlyList<uint>> SearchThreadUidsAsync(
+        ulong gmailThreadId,
+        CancellationToken cancellationToken = default)
+    {
+        var folder = RequireOpenFolder();
+        var matched = await folder.SearchAsync(SearchQuery.GMailThreadId(gmailThreadId), cancellationToken);
+        return matched.Select(u => u.Id).ToList();
+    }
+
+    public async Task<IReadOnlyList<uint>> SearchMessageIdUidsAsync(
+        ulong gmailMessageId,
+        CancellationToken cancellationToken = default)
+    {
+        var folder = RequireOpenFolder();
+        var matched = await folder.SearchAsync(SearchQuery.GMailMessageId(gmailMessageId), cancellationToken);
+        return matched.Select(u => u.Id).ToList();
     }
 
     public async Task EnsureLabelExistsAsync(string labelName, CancellationToken cancellationToken = default)

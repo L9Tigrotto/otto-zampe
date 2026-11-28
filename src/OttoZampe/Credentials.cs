@@ -119,7 +119,7 @@ public sealed class PasswordResolver
                 {
                     return new PasswordResolutionResult(
                         null,
-                        $"Stored credential for '{normalized}' is not bound to an endpoint. Run 'dotnet run -- --rebind-credentials' (or '--set-password {normalized}') to bind it.");
+                        $"Stored credential for '{normalized}' is not bound to an endpoint. Run 'dotnet run --project src/OttoZampe -- --rebind-credentials' (or '--set-password {normalized}') to bind it.");
                 }
 
                 if (string.IsNullOrWhiteSpace(expectedBinding))
@@ -136,7 +136,7 @@ public sealed class PasswordResolver
                     var mismatchFields = DescribeBindingMismatch(storedBinding, normalizedExpected);
                     return new PasswordResolutionResult(
                         null,
-                        $"Credential endpoint mismatch for '{normalized}' ({mismatchFields}): stored '{storedBinding}' does not match configured '{normalizedExpected}'. Run 'dotnet run -- --rebind-credentials' if you intentionally changed accounts.json.");
+                        $"Credential endpoint mismatch for '{normalized}' ({mismatchFields}): stored '{storedBinding}' does not match configured '{normalizedExpected}'. Run 'dotnet run --project src/OttoZampe -- --rebind-credentials' if you intentionally changed accounts.json.");
                 }
 
                 var value = stripSpaces ? StripSpaces(stored.Password) : stored.Password;
@@ -156,7 +156,7 @@ public sealed class PasswordResolver
 
         return new PasswordResolutionResult(
             null,
-            $"No password found. Store one with 'dotnet run -- --set-password {normalized}' or set environment variable {envVar}.");
+            $"No password found. Store one with 'dotnet run --project src/OttoZampe -- --set-password {normalized}' or set environment variable {envVar}.");
     }
 
     public void StorePassword(AccountConfig account, string rawPassword) =>

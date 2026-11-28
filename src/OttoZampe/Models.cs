@@ -64,7 +64,8 @@ public sealed record PendingStateUpdate(
     uint MinUid,
     uint MaxUid,
     int ScannedCount,
-    bool IsReset = false);
+    bool IsReset = false,
+    string? SpecialUse = null);
 
 public sealed record FolderScanResult(
     List<ScannedMessage> Messages,
@@ -148,7 +149,8 @@ public sealed record CliOptions(
     string? ApplyPlanId = null,
     string? UndoRunId = null,
     string? SenderFilter = null,
-    bool LimitSpecified = false)
+    bool LimitSpecified = false,
+    bool AllowIncompleteBackfill = false)
 {
     public const int MaxDefaultParallelism = 6;
     public const int DefaultQueryRows = 200;
@@ -222,6 +224,7 @@ public sealed record CliOptions(
         string? undoRunId = null;
         string? senderFilter = null;
         var limitSpecified = false;
+        var allowIncompleteBackfill = false;
         string? argError = null;
 
         for (int i = 0; i < args.Length; i++)
@@ -398,6 +401,9 @@ public sealed record CliOptions(
                 case "--plan":
                     hasDisallowedAgentCommand = true;
                     plan = true;
+                    break;
+                case "--allow-incomplete-backfill":
+                    allowIncompleteBackfill = true;
                     break;
                 case "--apply" when HasValueToken(args, i + 1):
                     hasDisallowedAgentCommand = true;
@@ -577,7 +583,8 @@ public sealed record CliOptions(
             applyPlanId,
             undoRunId,
             senderFilter,
-            limitSpecified);
+            limitSpecified,
+            allowIncompleteBackfill);
     }
 }
 

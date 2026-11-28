@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using MailKit;
 
 namespace OttoZampe;
@@ -12,6 +13,11 @@ public sealed record ApplyOptions(
     int? Limit = null,
     bool DryRun = false);
 
+public sealed record ActionSenderBreakdownRow(
+    string Sender,
+    int MessageCount,
+    bool HumanOverride = false);
+
 public sealed record ApplyPreview(
     string PlanId,
     string Account,
@@ -19,7 +25,10 @@ public sealed record ApplyPreview(
     string Label,
     int ToLabelCount,
     IReadOnlyDictionary<string, int> SkippedByReason,
-    bool DryRun);
+    bool DryRun,
+    string PlanCreatedAt = "",
+    TimeSpan PlanAge = default,
+    IReadOnlyList<ActionSenderBreakdownRow>? SenderBreakdown = null);
 
 public sealed record ApplyResult(
     string? RunId,
@@ -43,7 +52,9 @@ public sealed record UndoPreview(
     string Folder,
     string Label,
     int ToUndoCount,
-    IReadOnlyDictionary<string, int> SkippedByReason);
+    IReadOnlyDictionary<string, int> SkippedByReason,
+    IReadOnlyList<ActionSenderBreakdownRow>? SenderBreakdown = null,
+    bool UidValidityChanged = false);
 
 public sealed record UndoAccountResult(
     string Account,
@@ -64,6 +75,7 @@ public static class CleanupRunner
 {
     public const int FetchChunkSize = 200;
     public const int LabelBatchSize = 500;
+    public const int SearchDelayInterval = 50;
     public static readonly TimeSpan DefaultBatchDelay = TimeSpan.FromMilliseconds(250);
 
     public static string FormatRunLabel(DateTimeOffset nowUtc) =>
@@ -78,7 +90,8 @@ public static class CleanupRunner
         Func<string, string?> readConfirmation,
         DateTimeOffset? nowUtc = null,
         TimeSpan? batchDelay = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        CleanupPolicy? currentPolicy = null)
     {
         if (options.Limit is int lim && lim < 1)
             throw new ArgumentOutOfRangeException(nameof(options), "--limit must be a positive integer.");
@@ -96,8 +109,13 @@ public static class CleanupRunner
                 $"Plan '{options.PlanId}' is older than {CleanupPlanner.PlanExpiryDays} days (created {storedPlan.CreatedAt}) and cannot be applied. Generate a fresh plan with --plan.");
         }
 
+        var planAge = ComputePlanAge(storedPlan.CreatedAt, utcNow);
         var planPolicy = CleanupPolicy.Parse(storedPlan.PolicyJson);
-        var cutoffUtc = utcNow - TimeSpan.FromDays(planPolicy.MinAgeDays);
+        var effectiveMinAgeDays = currentPolicy is null
+            ? planPolicy.MinAgeDays
+            : Math.Max(planPolicy.MinAgeDays, currentPolicy.MinAgeDays);
+        var cutoffUtc = utcNow - TimeSpan.FromDays(effectiveMinAgeDays);
+        var humanOverrideSenders = LoadHumanOverrideSenders(storedPlan.AccountTotalsJson, account.Name);
 
         var accountPlanMessages = storedPlan.Messages
             .Where(m => string.Equals(m.Account, options.AccountName, StringComparison.OrdinalIgnoreCase))
@@ -106,12 +124,13 @@ public static class CleanupRunner
         if (accountPlanMessages.Count == 0)
         {
             var emptySkipped = new Dictionary<string, int>(StringComparer.Ordinal);
-            onPreview(new ApplyPreview(options.PlanId, account.Name, "(none)", runLabel, 0, emptySkipped, options.DryRun));
+            onPreview(new ApplyPreview(options.PlanId, account.Name, "(none)", runLabel, 0, emptySkipped, options.DryRun, storedPlan.CreatedAt, planAge, []));
             return new ApplyResult(null, options.PlanId, account.Name, "(none)", runLabel, 0, 0, emptySkipped, options.DryRun, Aborted: false);
         }
 
-        // Build full planned thread -> senders map before applying --sender or --limit.
+        // Build full planned thread -> senders and thread -> planned UIDs maps before applying --sender or --limit.
         var plannedSendersByThread = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        var plannedUidsByThread = new Dictionary<string, HashSet<uint>>(StringComparer.Ordinal);
         foreach (var pm in accountPlanMessages)
         {
             if (string.IsNullOrWhiteSpace(pm.GmThreadId))
@@ -122,6 +141,13 @@ public static class CleanupRunner
                 plannedSendersByThread[pm.GmThreadId] = set;
             }
             set.Add(pm.SenderAddress);
+
+            if (!plannedUidsByThread.TryGetValue(pm.GmThreadId, out var uidSet))
+            {
+                uidSet = [];
+                plannedUidsByThread[pm.GmThreadId] = uidSet;
+            }
+            uidSet.Add(pm.Uid);
         }
 
         var targetMessages = accountPlanMessages;
@@ -142,7 +168,7 @@ public static class CleanupRunner
         {
             var emptySkipped = new Dictionary<string, int>(StringComparer.Ordinal);
             var folderName = accountPlanMessages[0].Folder;
-            onPreview(new ApplyPreview(options.PlanId, account.Name, folderName, runLabel, 0, emptySkipped, options.DryRun));
+            onPreview(new ApplyPreview(options.PlanId, account.Name, folderName, runLabel, 0, emptySkipped, options.DryRun, storedPlan.CreatedAt, planAge, []));
             return new ApplyResult(null, options.PlanId, account.Name, folderName, runLabel, 0, 0, emptySkipped, options.DryRun, Aborted: false);
         }
 
@@ -173,8 +199,9 @@ public static class CleanupRunner
         }
 
         var liveByUid = new Dictionary<uint, LiveMessageMetadata>();
-        var liveSendersByThread = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        var threadSafetyCache = new Dictionary<ulong, bool>();
         var readyToLabel = new List<PlanMessageRecord>();
+        int threadSearchesRun = 0;
 
         for (int offset = 0; offset < pending.Count; offset += FetchChunkSize)
         {
@@ -187,22 +214,11 @@ public static class CleanupRunner
             var fetched = await labeler.FetchMetadataAsync(chunkUids, cancellationToken);
 
             foreach (var meta in fetched)
-            {
                 liveByUid[meta.Uid] = meta;
-                if (meta.GmailThreadId is ulong tid && tid != 0)
-                {
-                    var tidStr = tid.ToString(CultureInfo.InvariantCulture);
-                    if (!liveSendersByThread.TryGetValue(tidStr, out var senders))
-                    {
-                        senders = new HashSet<string>(StringComparer.Ordinal);
-                        liveSendersByThread[tidStr] = senders;
-                    }
-                    senders.Add(StateStore.NormalizeSenderAddress(meta.FromAddress));
-                }
-            }
 
             foreach (var pm in chunk)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 if (options.Limit is int cap2 && readyToLabel.Count >= cap2)
                     break;
 
@@ -212,10 +228,33 @@ public static class CleanupRunner
                     continue;
                 }
 
-                var failReason = EvaluateLiveMessage(pm, live, runLabel, cutoffUtc, plannedSendersByThread, liveSendersByThread);
+                var failReason = EvaluateLiveMessage(pm, live, runLabel, cutoffUtc, planPolicy, currentPolicy, plannedSendersByThread);
                 if (failReason is not null)
                 {
                     IncrementReason(skippedByReason, failReason);
+                    continue;
+                }
+
+                var liveTid = live.GmailThreadId!.Value;
+                if (!threadSafetyCache.TryGetValue(liveTid, out var threadSafe))
+                {
+                    if (threadSearchesRun > 0 && threadSearchesRun % SearchDelayInterval == 0 && delay > TimeSpan.Zero)
+                        await Task.Delay(delay, cancellationToken);
+
+                    var liveThreadUids = await labeler.SearchThreadUidsAsync(liveTid, cancellationToken);
+                    threadSearchesRun++;
+
+                    // Every live UID in the thread must belong to this sender's planned UIDs (no replies or extra copies).
+                    threadSafe = liveThreadUids.Count > 0
+                        && plannedUidsByThread.TryGetValue(pm.GmThreadId!, out var allowedUids)
+                        && liveThreadUids.Contains(pm.Uid)
+                        && liveThreadUids.All(allowedUids.Contains);
+                    threadSafetyCache[liveTid] = threadSafe;
+                }
+
+                if (!threadSafe)
+                {
+                    IncrementReason(skippedByReason, CleanupReasons.ThreadUnsafe);
                     continue;
                 }
 
@@ -223,27 +262,19 @@ public static class CleanupRunner
             }
         }
 
-        // Second pass across readyToLabel in case a later chunk revealed a conflicting live sender on the same thread.
-        if (readyToLabel.Count > 0)
-        {
-            var filteredReady = new List<PlanMessageRecord>(readyToLabel.Count);
-            foreach (var pm in readyToLabel)
-            {
-                if (pm.GmThreadId is not null
-                    && liveSendersByThread.TryGetValue(pm.GmThreadId, out var liveSenders)
-                    && (liveSenders.Count > 1 || !liveSenders.Contains(pm.SenderAddress)))
-                {
-                    IncrementReason(skippedByReason, CleanupReasons.ThreadUnsafe);
-                    continue;
-                }
-                filteredReady.Add(pm);
-            }
-            readyToLabel = filteredReady;
-        }
-
         var orderedSkipped = skippedByReason
             .OrderBy(kv => kv.Key, StringComparer.Ordinal)
             .ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.Ordinal);
+
+        var senderBreakdown = readyToLabel
+            .GroupBy(m => m.SenderAddress, StringComparer.Ordinal)
+            .Select(g => new ActionSenderBreakdownRow(
+                Sender: ConsoleUi.FormatSenderForDisplay(g.Key, DatabaseQuery.MaxSenderFieldLength),
+                MessageCount: g.Count(),
+                HumanOverride: humanOverrideSenders.Contains(g.Key)))
+            .OrderByDescending(r => r.MessageCount)
+            .ThenBy(r => r.Sender, StringComparer.Ordinal)
+            .ToList();
 
         onPreview(new ApplyPreview(
             PlanId: options.PlanId,
@@ -252,7 +283,10 @@ public static class CleanupRunner
             Label: runLabel,
             ToLabelCount: readyToLabel.Count,
             SkippedByReason: orderedSkipped,
-            DryRun: options.DryRun));
+            DryRun: options.DryRun,
+            PlanCreatedAt: storedPlan.CreatedAt,
+            PlanAge: planAge,
+            SenderBreakdown: senderBreakdown));
 
         if (options.DryRun || readyToLabel.Count == 0)
         {
@@ -298,9 +332,8 @@ public static class CleanupRunner
             var batch = readyToLabel.GetRange(offset, Math.Min(LabelBatchSize, readyToLabel.Count - offset));
             var batchUids = batch.Select(m => m.Uid).ToList();
 
-            await labeler.AddLabelAsync(batchUids, runLabel, cancellationToken);
-
-            var records = batch.Select(m => new CleanupActionRecord(
+            // Write 'pending' action rows BEFORE STORE so a crash/cancel/SQLITE_BUSY after STORE never orphans labelled mail.
+            var pendingRecords = batch.Select(m => new CleanupActionRecord(
                 RunId: runId,
                 PlanId: options.PlanId,
                 Account: account.Name,
@@ -310,9 +343,13 @@ public static class CleanupRunner
                 MessageKey: m.MessageKey,
                 Label: runLabel,
                 AppliedAt: appliedAtStr,
-                Status: "applied")).ToList();
+                Status: "pending")).ToList();
 
-            store.RecordAppliedActions(records);
+            store.RecordAppliedActions(pendingRecords);
+
+            await labeler.AddLabelAsync(batchUids, runLabel, cancellationToken);
+
+            store.MarkActionsApplied(runId, account.Name, targetFolder, expectedUidValidity, batchUids);
             labelledCount += batch.Count;
 
             if (offset + LabelBatchSize < readyToLabel.Count && delay > TimeSpan.Zero)
@@ -352,48 +389,51 @@ public static class CleanupRunner
             throw new InvalidOperationException($"Run '{options.RunId}' not found{suffix}.");
         }
 
-        var appliedActions = allActions
-            .Where(a => string.Equals(a.Status, "applied", StringComparison.OrdinalIgnoreCase))
+        // Treat 'pending' rows like 'applied' so partial/crashed runs can be undone cleanly.
+        var activeActions = allActions
+            .Where(a => string.Equals(a.Status, "applied", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(a.Status, "pending", StringComparison.OrdinalIgnoreCase))
+            .OrderBy(a => a.Uid)
             .ToList();
 
-        if (appliedActions.Count == 0)
+        if (activeActions.Count == 0)
         {
             return new UndoResult(options.RunId, [], TotalUndone: 0, AnyAborted: false);
         }
 
-        var groups = appliedActions
-            .GroupBy(a => (Account: a.Account, Folder: a.Folder, UidValidity: a.UidValidity, Label: a.Label))
-            .OrderBy(g => g.Key.Account, StringComparer.OrdinalIgnoreCase)
-            .ThenBy(g => g.Key.Folder, StringComparer.Ordinal)
-            .ToList();
-
-        var accountResults = new List<UndoAccountResult>(groups.Count);
-        int totalUndone = 0;
-        bool anyAborted = false;
-
-        foreach (var group in groups)
+        var first = activeActions[0];
+        if (activeActions.Any(a =>
+            !string.Equals(a.Account, first.Account, StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(a.Folder, first.Folder, StringComparison.Ordinal)
+            || !string.Equals(a.Label, first.Label, StringComparison.Ordinal)))
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            var accountConfig = configuredAccounts.FirstOrDefault(
-                a => string.Equals(a.Name, group.Key.Account, StringComparison.OrdinalIgnoreCase))
-                ?? throw new InvalidOperationException($"Account '{group.Key.Account}' from run '{options.RunId}' not found in config.");
+            throw new InvalidOperationException(
+                $"Run '{options.RunId}' contains actions across multiple accounts, folders, or labels.");
+        }
 
-            await using var labeler = await openLabelerAsync(accountConfig, cancellationToken);
-            var liveUidValidity = await labeler.OpenFolderReadWriteAsync(group.Key.Folder, cancellationToken);
-            if (liveUidValidity != group.Key.UidValidity)
-            {
-                throw new InvalidOperationException(
-                    $"UIDVALIDITY mismatch for '{accountConfig.Name}/{group.Key.Folder}': recorded {group.Key.UidValidity}, server has {liveUidValidity}. Aborting undo.");
-            }
+        var accountConfig = configuredAccounts.FirstOrDefault(
+            a => string.Equals(a.Name, first.Account, StringComparison.OrdinalIgnoreCase))
+            ?? throw new InvalidOperationException($"Account '{first.Account}' from run '{options.RunId}' not found in config.");
 
-            var groupActions = group.OrderBy(a => a.Uid).ToList();
-            var skippedByReason = new Dictionary<string, int>(StringComparer.Ordinal);
-            var readyToUndo = new List<CleanupActionRecord>();
+        var folder = first.Folder;
+        var label = first.Label;
 
-            for (int offset = 0; offset < groupActions.Count; offset += FetchChunkSize)
+        cancellationToken.ThrowIfCancellationRequested();
+        await using var labeler = await openLabelerAsync(accountConfig, cancellationToken);
+        var liveUidValidity = await labeler.OpenFolderReadWriteAsync(folder, cancellationToken);
+
+        var distinctValidities = activeActions.Select(a => a.UidValidity).Distinct().ToList();
+        var uidValidityChanged = distinctValidities.Count != 1 || liveUidValidity != distinctValidities[0];
+
+        var skippedByReason = new Dictionary<string, int>(StringComparer.Ordinal);
+        var readyToUndo = new List<(CleanupActionRecord Action, uint LiveUid, string LiveSender)>();
+
+        if (!uidValidityChanged)
+        {
+            for (int offset = 0; offset < activeActions.Count; offset += FetchChunkSize)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var chunk = groupActions.GetRange(offset, Math.Min(FetchChunkSize, groupActions.Count - offset));
+                var chunk = activeActions.GetRange(offset, Math.Min(FetchChunkSize, activeActions.Count - offset));
                 var fetched = await labeler.FetchMetadataAsync(chunk.Select(a => a.Uid).ToList(), cancellationToken);
                 var liveByUid = fetched.ToDictionary(m => m.Uid);
 
@@ -418,60 +458,138 @@ public static class CleanupRunner
                         continue;
                     }
 
-                    readyToUndo.Add(action);
+                    readyToUndo.Add((action, live.Uid, StateStore.NormalizeSenderAddress(live.FromAddress)));
                 }
             }
-
-            var orderedSkipped = skippedByReason
-                .OrderBy(kv => kv.Key, StringComparer.Ordinal)
-                .ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.Ordinal);
-
-            onPreview(new UndoPreview(
-                RunId: options.RunId,
-                Account: accountConfig.Name,
-                Folder: group.Key.Folder,
-                Label: group.Key.Label,
-                ToUndoCount: readyToUndo.Count,
-                SkippedByReason: orderedSkipped));
-
-            if (readyToUndo.Count == 0)
-            {
-                accountResults.Add(new UndoAccountResult(
-                    accountConfig.Name, group.Key.Folder, group.Key.Label, 0, 0, orderedSkipped, Aborted: false));
-                continue;
-            }
-
-            var expectedToken = $"UNDO {readyToUndo.Count.ToString(CultureInfo.InvariantCulture)}";
-            var typed = readConfirmation(expectedToken);
-            if (!string.Equals(typed, expectedToken, StringComparison.Ordinal))
-            {
-                anyAborted = true;
-                accountResults.Add(new UndoAccountResult(
-                    accountConfig.Name, group.Key.Folder, group.Key.Label, readyToUndo.Count, 0, orderedSkipped, Aborted: true));
-                continue;
-            }
-
-            int undoneCount = 0;
-            for (int offset = 0; offset < readyToUndo.Count; offset += LabelBatchSize)
+        }
+        else
+        {
+            // UIDVALIDITY changed: fall back to locating each recorded message by X-GM-MSGID.
+            var located = new List<(CleanupActionRecord Action, uint LiveUid)>();
+            int searchesRun = 0;
+            foreach (var action in activeActions)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var batch = readyToUndo.GetRange(offset, Math.Min(LabelBatchSize, readyToUndo.Count - offset));
-                var batchUids = batch.Select(a => a.Uid).ToList();
+                if (!CleanupGate.TryParseGmailMessageKey(action.MessageKey, out var gmMsgId))
+                {
+                    IncrementReason(skippedByReason, CleanupReasons.MessageKeyMismatch);
+                    continue;
+                }
 
-                await labeler.RemoveLabelAsync(batchUids, group.Key.Label, cancellationToken);
-                store.MarkActionsUndone(options.RunId, accountConfig.Name, group.Key.Folder, group.Key.UidValidity, batchUids);
-                undoneCount += batch.Count;
-
-                if (offset + LabelBatchSize < readyToUndo.Count && delay > TimeSpan.Zero)
+                if (searchesRun > 0 && searchesRun % SearchDelayInterval == 0 && delay > TimeSpan.Zero)
                     await Task.Delay(delay, cancellationToken);
+
+                var matchedUids = await labeler.SearchMessageIdUidsAsync(gmMsgId, cancellationToken);
+                searchesRun++;
+                if (matchedUids.Count == 0)
+                {
+                    IncrementReason(skippedByReason, CleanupReasons.MissingLive);
+                    continue;
+                }
+
+                located.Add((action, matchedUids[0]));
             }
 
-            totalUndone += undoneCount;
-            accountResults.Add(new UndoAccountResult(
-                accountConfig.Name, group.Key.Folder, group.Key.Label, readyToUndo.Count, undoneCount, orderedSkipped, Aborted: false));
+            for (int offset = 0; offset < located.Count; offset += FetchChunkSize)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var chunk = located.GetRange(offset, Math.Min(FetchChunkSize, located.Count - offset));
+                var fetched = await labeler.FetchMetadataAsync(chunk.Select(x => x.LiveUid).Distinct().ToList(), cancellationToken);
+                var liveByUid = fetched.ToDictionary(m => m.Uid);
+
+                foreach (var (action, liveUid) in chunk)
+                {
+                    if (!liveByUid.TryGetValue(liveUid, out var live))
+                    {
+                        IncrementReason(skippedByReason, CleanupReasons.MissingLive);
+                        continue;
+                    }
+
+                    var liveKey = CleanupGate.FormatGmailMessageKey(live.GmailMessageId);
+                    if (!string.Equals(liveKey, action.MessageKey, StringComparison.Ordinal))
+                    {
+                        IncrementReason(skippedByReason, CleanupReasons.MessageKeyMismatch);
+                        continue;
+                    }
+
+                    if (!live.GmailLabels.Any(l => string.Equals(l, action.Label, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        IncrementReason(skippedByReason, CleanupReasons.LabelNotPresent);
+                        continue;
+                    }
+
+                    readyToUndo.Add((action, live.Uid, StateStore.NormalizeSenderAddress(live.FromAddress)));
+                }
+            }
         }
 
-        return new UndoResult(options.RunId, accountResults, totalUndone, anyAborted);
+        var orderedSkipped = skippedByReason
+            .OrderBy(kv => kv.Key, StringComparer.Ordinal)
+            .ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.Ordinal);
+
+        var senderBreakdown = readyToUndo
+            .GroupBy(x => x.LiveSender.Length == 0 ? "(unknown)" : x.LiveSender, StringComparer.Ordinal)
+            .Select(g => new ActionSenderBreakdownRow(
+                Sender: ConsoleUi.FormatSenderForDisplay(g.Key, DatabaseQuery.MaxSenderFieldLength),
+                MessageCount: g.Count()))
+            .OrderByDescending(r => r.MessageCount)
+            .ThenBy(r => r.Sender, StringComparer.Ordinal)
+            .ToList();
+
+        onPreview(new UndoPreview(
+            RunId: options.RunId,
+            Account: accountConfig.Name,
+            Folder: folder,
+            Label: label,
+            ToUndoCount: readyToUndo.Count,
+            SkippedByReason: orderedSkipped,
+            SenderBreakdown: senderBreakdown,
+            UidValidityChanged: uidValidityChanged));
+
+        if (readyToUndo.Count == 0)
+        {
+            var emptyAccountResult = new UndoAccountResult(
+                accountConfig.Name, folder, label, 0, 0, orderedSkipped, Aborted: false);
+            return new UndoResult(options.RunId, [emptyAccountResult], TotalUndone: 0, AnyAborted: false);
+        }
+
+        var expectedToken = $"UNDO {readyToUndo.Count.ToString(CultureInfo.InvariantCulture)}";
+        var typed = readConfirmation(expectedToken);
+        if (!string.Equals(typed, expectedToken, StringComparison.Ordinal))
+        {
+            var abortedResult = new UndoAccountResult(
+                accountConfig.Name, folder, label, readyToUndo.Count, 0, orderedSkipped, Aborted: true);
+            return new UndoResult(options.RunId, [abortedResult], TotalUndone: 0, AnyAborted: true);
+        }
+
+        int undoneCount = 0;
+        for (int offset = 0; offset < readyToUndo.Count; offset += LabelBatchSize)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var batch = readyToUndo.GetRange(offset, Math.Min(LabelBatchSize, readyToUndo.Count - offset));
+            var liveBatchUids = batch.Select(x => x.LiveUid).ToList();
+
+            await labeler.RemoveLabelAsync(liveBatchUids, label, cancellationToken);
+
+            foreach (var validityGroup in batch.GroupBy(x => x.Action.UidValidity))
+            {
+                store.MarkActionsUndone(
+                    options.RunId,
+                    accountConfig.Name,
+                    folder,
+                    validityGroup.Key,
+                    validityGroup.Select(x => x.Action.Uid).ToList());
+            }
+
+            undoneCount += batch.Count;
+
+            if (offset + LabelBatchSize < readyToUndo.Count && delay > TimeSpan.Zero)
+                await Task.Delay(delay, cancellationToken);
+        }
+
+        var accountResult = new UndoAccountResult(
+            accountConfig.Name, folder, label, readyToUndo.Count, undoneCount, orderedSkipped, Aborted: false);
+        return new UndoResult(options.RunId, [accountResult], TotalUndone: undoneCount, AnyAborted: false);
     }
 
     private static string? EvaluateLiveMessage(
@@ -479,8 +597,9 @@ public static class CleanupRunner
         LiveMessageMetadata live,
         string runLabel,
         DateTimeOffset cutoffUtc,
-        Dictionary<string, HashSet<string>> plannedSendersByThread,
-        Dictionary<string, HashSet<string>> liveSendersByThread)
+        CleanupPolicy planPolicy,
+        CleanupPolicy? currentPolicy,
+        Dictionary<string, HashSet<string>> plannedSendersByThread)
     {
         var liveKey = CleanupGate.FormatGmailMessageKey(live.GmailMessageId);
         if (!string.Equals(liveKey, planned.MessageKey, StringComparison.Ordinal))
@@ -489,6 +608,22 @@ public static class CleanupRunner
         var liveSender = StateStore.NormalizeSenderAddress(live.FromAddress);
         if (!string.Equals(liveSender, planned.SenderAddress, StringComparison.Ordinal))
             return CleanupReasons.SenderMismatch;
+
+        if (planPolicy.IsProtectedSender(liveSender)
+            || (currentPolicy is not null && currentPolicy.IsProtectedSender(liveSender)))
+        {
+            return CleanupReasons.Protected;
+        }
+
+        var sanitizedLiveSubject = ConsoleUi.SanitizeForTerminal(live.Subject);
+        if (TransactionalSubjectMatcher.IsTransactional(sanitizedLiveSubject))
+            return CleanupReasons.TransactionalLive;
+
+        if (!string.IsNullOrWhiteSpace(planned.SubjectHash)
+            && !string.Equals(CleanupPlanner.ComputeSubjectHash(live.Subject), planned.SubjectHash, StringComparison.OrdinalIgnoreCase))
+        {
+            return CleanupReasons.SubjectMismatch;
+        }
 
         if (live.InternalDate is null || live.InternalDate.Value.ToUniversalTime() >= cutoffUtc)
             return CleanupReasons.TooRecent;
@@ -508,8 +643,12 @@ public static class CleanupRunner
         if (live.GmailLabels.Any(CleanupGate.IsNonToolUserLabel))
             return CleanupReasons.UserLabel;
 
-        if (live.GmailLabels.Any(l => string.Equals(l, runLabel, StringComparison.OrdinalIgnoreCase)))
+        if (live.GmailLabels.Any(l =>
+            string.Equals(l, runLabel, StringComparison.OrdinalIgnoreCase)
+            || CleanupGate.IsJunkRunLabel(l)))
+        {
             return CleanupReasons.AlreadyLabelled;
+        }
 
         if (live.GmailThreadId is not ulong liveTid || liveTid == 0 || string.IsNullOrWhiteSpace(planned.GmThreadId))
             return CleanupReasons.ThreadChanged;
@@ -524,13 +663,50 @@ public static class CleanupRunner
             return CleanupReasons.ThreadUnsafe;
         }
 
-        if (liveSendersByThread.TryGetValue(liveTidStr, out var liveSenders)
-            && (liveSenders.Count > 1 || !liveSenders.Contains(planned.SenderAddress)))
+        return null;
+    }
+
+    private static TimeSpan ComputePlanAge(string createdAtIso, DateTimeOffset nowUtc)
+    {
+        if (!DateTimeOffset.TryParse(
+            createdAtIso,
+            CultureInfo.InvariantCulture,
+            DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+            out var createdAt))
         {
-            return CleanupReasons.ThreadUnsafe;
+            return TimeSpan.Zero;
         }
 
-        return null;
+        var age = nowUtc.ToUniversalTime() - createdAt;
+        return age < TimeSpan.Zero ? TimeSpan.Zero : age;
+    }
+
+    private static HashSet<string> LoadHumanOverrideSenders(string accountTotalsJson, string accountName)
+    {
+        var result = new HashSet<string>(StringComparer.Ordinal);
+        if (string.IsNullOrWhiteSpace(accountTotalsJson))
+            return result;
+
+        try
+        {
+            var totals = JsonSerializer.Deserialize<List<AccountPlanTotals>>(accountTotalsJson);
+            var match = totals?.FirstOrDefault(
+                t => string.Equals(t.Account, accountName, StringComparison.OrdinalIgnoreCase));
+            if (match?.HumanOverrideSenderAddresses is { Count: > 0 } addrs)
+            {
+                foreach (var addr in addrs)
+                {
+                    var norm = StateStore.NormalizeSenderAddress(addr);
+                    if (norm.Length > 0)
+                        result.Add(norm);
+                }
+            }
+        }
+        catch (JsonException)
+        {
+        }
+
+        return result;
     }
 
     private static string GenerateRunId(

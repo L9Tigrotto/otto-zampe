@@ -5,7 +5,8 @@ using OttoZampe;
 using Spectre.Console;
 
 CliDispatcher.ConfigureConsoleEncoding();
-return await CliDispatcher.RunAsync(args);
+// Only the real entry point may construct the Windows store; RunAsync never falls back to it.
+return await CliDispatcher.RunAsync(args, credentialStore: new WindowsCredentialStore());
 
 public static class CliDispatcher
 {
@@ -164,6 +165,8 @@ public static class CliDispatcher
             return 1;
         }
 
+        WarnIgnoredCommandFlags(cli, ui);
+
         if (cli.Schema)
         {
             outWriter.WriteLine(DatabaseQuery.RenderSchema());
@@ -315,6 +318,12 @@ public static class CliDispatcher
 
         if (cli.SetVerdictAddress is not null)
         {
+            if (inputRedirected || outputRedirected)
+            {
+                ui.WriteError("Interactive terminal required for --set-verdict (stdin and stdout must not be redirected).");
+                return 1;
+            }
+
             var verdictStatePath = ResolveDbPath();
             if (!File.Exists(verdictStatePath))
             {
@@ -330,9 +339,28 @@ public static class CliDispatcher
                 if (verdictSchemaMsg.Length > 0)
                     ui.WriteInfo(verdictSchemaMsg);
 
-                var record = verdictStore.SetVerdict(
+                var (normalizedAddress, normalizedVerdict) = verdictStore.ValidateSetVerdict(
                     cli.SetVerdictAddress,
                     cli.SetVerdictValue ?? "",
+                    force: cli.Force,
+                    allowForceHint: true);
+
+                if (string.Equals(normalizedVerdict, "junk", StringComparison.Ordinal))
+                {
+                    ui.WriteJunkApprovalPreview([normalizedAddress]);
+                    const string expectedToken = "APPROVE 1";
+                    ui.WriteConfirmationPrompt(expectedToken);
+                    var typed = inReader.ReadLine();
+                    if (!string.Equals(typed, expectedToken, StringComparison.Ordinal))
+                    {
+                        ui.WriteWarning("Aborted; no changes made.");
+                        return 1;
+                    }
+                }
+
+                var record = verdictStore.SetVerdict(
+                    normalizedAddress,
+                    normalizedVerdict,
                     cli.Note,
                     source: "cli",
                     force: cli.Force,
@@ -351,6 +379,12 @@ public static class CliDispatcher
 
         if (cli.ImportVerdictsPath is not null)
         {
+            if (cli.Approve && (inputRedirected || outputRedirected))
+            {
+                ui.WriteError("Interactive terminal required for --import-verdicts --approve (stdin and stdout must not be redirected).");
+                return 1;
+            }
+
             var importStatePath = ResolveDbPath();
             if (!File.Exists(importStatePath))
             {
@@ -367,12 +401,38 @@ public static class CliDispatcher
                 if (importSchemaMsg.Length > 0)
                     ui.WriteInfo(importSchemaMsg);
 
+                IReadOnlyList<string>? confirmedJunk = null;
+                if (cli.Approve && !cli.DryRun)
+                {
+                    var preview = importStore.ImportVerdicts(
+                        parsedRows,
+                        approve: true,
+                        overwriteHuman: cli.OverwriteHuman,
+                        force: cli.Force,
+                        dryRun: true);
+                    var junkToApprove = preview.ApprovedJunkSenders ?? [];
+                    confirmedJunk = junkToApprove;
+                    if (junkToApprove.Count > 0)
+                    {
+                        ui.WriteJunkApprovalPreview(junkToApprove);
+                        var expectedToken = $"APPROVE {junkToApprove.Count}";
+                        ui.WriteConfirmationPrompt(expectedToken);
+                        var typed = inReader.ReadLine();
+                        if (!string.Equals(typed, expectedToken, StringComparison.Ordinal))
+                        {
+                            ui.WriteWarning("Aborted; no changes made.");
+                            return 1;
+                        }
+                    }
+                }
+
                 var result = importStore.ImportVerdicts(
                     parsedRows,
                     approve: cli.Approve,
                     overwriteHuman: cli.OverwriteHuman,
                     force: cli.Force,
-                    dryRun: cli.DryRun);
+                    dryRun: cli.DryRun,
+                    confirmedJunkSenders: confirmedJunk);
                 ui.WriteVerdictImportSummary(result);
                 return 0;
             }
@@ -401,7 +461,8 @@ public static class CliDispatcher
                 var planOptions = new PlanOptions(
                     AccountFilter: cli.AccountFilter,
                     MinAgeDays: cli.MinAgeDays,
-                    Top: cli.TopSpecified ? cli.Top : null);
+                    Top: cli.TopSpecified ? cli.Top : null,
+                    AllowIncompleteBackfill: cli.AllowIncompleteBackfill);
 
                 var planResult = CleanupPlanner.CreatePlan(
                     planStatePath,
@@ -438,7 +499,9 @@ public static class CliDispatcher
             }
         }
 
-        var resolver = new PasswordResolver(credentialStore ?? new WindowsCredentialStore(), envLookup);
+        var resolver = new PasswordResolver(
+            credentialStore ?? throw new InvalidOperationException("No credential store configured; only the program entry point supplies the Windows store."),
+            envLookup);
 
         if (cli.ApplyPlanId is not null)
         {
@@ -502,6 +565,7 @@ public static class CliDispatcher
 
             try
             {
+                var applyPolicy = CleanupPolicy.LoadOrDefault(CleanupPolicy.ResolvePolicyPath(cli.ConfigPath));
                 var applySchemaLog = new StringWriter();
                 using var applyStore = new StateStore(applyStatePath, applySchemaLog, allowMigrate: true);
                 var applySchemaMsg = applySchemaLog.ToString().Trim();
@@ -529,7 +593,8 @@ public static class CliDispatcher
                     },
                     nowUtc: nowUtc,
                     batchDelay: batchDelay,
-                    cancellationToken: applyCts.Token);
+                    cancellationToken: applyCts.Token,
+                    currentPolicy: applyPolicy);
 
                 if (result.DryRun)
                 {
@@ -550,7 +615,8 @@ public static class CliDispatcher
                 }
 
                 ui.WriteSuccess($"Applied label '{result.Label}' to {result.LabelledCount} message(s). Run ID: {result.RunId}");
-                ui.WriteInfo($"To undo: dotnet run -- --undo {result.RunId} --account {matchedAccount.Name}");
+                var quotedAccount = ConsoleUi.SanitizeForTerminal(matchedAccount.Name);
+                ui.WriteInfo($"To undo: dotnet run --project src/OttoZampe -- --undo {result.RunId} --account \"{quotedAccount}\"");
                 return 0;
             }
             catch (OperationCanceledException) when (applyCts.IsCancellationRequested)
@@ -1034,6 +1100,20 @@ public static class CliDispatcher
         {
             Console.CancelKeyPress -= cancelHandler;
         }
+    }
+
+    private static void WarnIgnoredCommandFlags(CliOptions cli, ConsoleUi ui)
+    {
+        if (cli.SenderFilter is not null && cli.ApplyPlanId is null)
+            ui.WriteWarning("Warning: --sender is ignored by this command (applies only to --apply).");
+        if (cli.Approve && cli.ImportVerdictsPath is null)
+            ui.WriteWarning("Warning: --approve is ignored by this command (applies only to --import-verdicts).");
+        if (cli.OverwriteHuman && cli.ImportVerdictsPath is null)
+            ui.WriteWarning("Warning: --overwrite-human is ignored by this command (applies only to --import-verdicts).");
+        if (cli.DryRun && cli.ImportVerdictsPath is null && cli.ApplyPlanId is null)
+            ui.WriteWarning("Warning: --dry-run is ignored by this command (applies only to --import-verdicts and --apply).");
+        if (cli.AllowIncompleteBackfill && !cli.Plan)
+            ui.WriteWarning("Warning: --allow-incomplete-backfill is ignored by this command (applies only to --plan).");
     }
 
     private static ConsoleUi CreatePlainUi(TextWriter outWriter, TextWriter errWriter, bool verbose)

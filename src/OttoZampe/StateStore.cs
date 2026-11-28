@@ -4,7 +4,7 @@ using Microsoft.Data.Sqlite;
 
 namespace OttoZampe;
 
-public sealed record FolderState(uint UidValidity, uint FirstUid, uint LastUid, int ScannedCount);
+public sealed record FolderState(uint UidValidity, uint FirstUid, uint LastUid, int ScannedCount, string? SpecialUse = null);
 
 public sealed record VerdictRecord(
     string SenderAddress,
@@ -52,7 +52,7 @@ public sealed record CleanupActionRecord(
 
 public sealed class StateStore : IDisposable
 {
-    public const int CurrentSchemaVersion = 5;
+    public const int CurrentSchemaVersion = 6;
     public const int MaxSenderAddressLength = 254;
     public const int MaxVerdictNoteLength = 200;
     public const int MaxVerdictEchoNoteLength = 80;
@@ -118,7 +118,7 @@ public sealed class StateStore : IDisposable
         if (!allowMigrate && schemaVersion != CurrentSchemaVersion)
         {
             throw new InvalidOperationException(
-                $"Database schema version ({schemaVersion}) is not current (expected {CurrentSchemaVersion}). Run a scan, --set-verdict, or --import-verdicts to migrate state.db.");
+                $"Database schema version ({schemaVersion}) is not current (expected {CurrentSchemaVersion}). Run a scan, --set-verdict, --import-verdicts, --plan, --apply, or --undo to migrate state.db.");
         }
     }
 
@@ -219,7 +219,7 @@ public sealed class StateStore : IDisposable
             message_key TEXT NOT NULL,
             label TEXT NOT NULL,
             applied_at TEXT NOT NULL,
-            status TEXT NOT NULL CHECK (status IN ('applied', 'undone')),
+            status TEXT NOT NULL CHECK (status IN ('pending', 'applied', 'undone')),
             PRIMARY KEY (run_id, account, folder, uidvalidity, uid)
         );
 
@@ -281,6 +281,12 @@ public sealed class StateStore : IDisposable
                 version = 5;
             }
 
+            if (version < 6)
+            {
+                MigrateV5ToV6(tx, log, originalVersion: schemaVersion);
+                version = 6;
+            }
+
             ExecuteSql($"PRAGMA user_version = {version};", tx);
             tx.Commit();
         }
@@ -301,6 +307,7 @@ public sealed class StateStore : IDisposable
                 first_uid INTEGER NOT NULL,
                 last_uid INTEGER NOT NULL,
                 scanned_count INTEGER NOT NULL DEFAULT 0,
+                special_use TEXT NULL,
                 PRIMARY KEY (account, folder)
             );
 
@@ -324,6 +331,7 @@ public sealed class StateStore : IDisposable
             );
 
             CREATE INDEX IF NOT EXISTS idx_messages_sender_address ON messages (sender_address);
+            CREATE INDEX IF NOT EXISTS idx_messages_account_thread ON messages (account, gm_thread_id);
 
             {MessagesUniqueViewSql}
 
@@ -462,6 +470,51 @@ public sealed class StateStore : IDisposable
             log.WriteLine("Schema migrated (v4 -> v5); added cleanup tables plans, plan_messages, and actions (messages, folder_state, and verdicts preserved).");
     }
 
+    private void MigrateV5ToV6(SqliteTransaction tx, TextWriter log, int originalVersion)
+    {
+        // Additive index and folder_state.special_use, plus widen actions.status CHECK to include 'pending' while preserving all existing rows.
+        ExecuteSql("CREATE INDEX IF NOT EXISTS idx_messages_account_thread ON messages (account, gm_thread_id);", tx);
+
+        if (TableExists("folder_state", tx))
+        {
+            var folderStateColumns = GetTableColumns("folder_state", tx);
+            if (!folderStateColumns.Contains("special_use"))
+                ExecuteSql("ALTER TABLE folder_state ADD COLUMN special_use TEXT NULL;", tx);
+        }
+
+        if (TableExists("actions", tx))
+        {
+            ExecuteSql("""
+                DROP TABLE IF EXISTS actions_new;
+                CREATE TABLE actions_new (
+                    run_id TEXT NOT NULL,
+                    plan_id TEXT NOT NULL,
+                    account TEXT NOT NULL,
+                    folder TEXT NOT NULL,
+                    uidvalidity INTEGER NOT NULL,
+                    uid INTEGER NOT NULL,
+                    message_key TEXT NOT NULL,
+                    label TEXT NOT NULL,
+                    applied_at TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK (status IN ('pending', 'applied', 'undone')),
+                    PRIMARY KEY (run_id, account, folder, uidvalidity, uid)
+                );
+                INSERT INTO actions_new (run_id, plan_id, account, folder, uidvalidity, uid, message_key, label, applied_at, status)
+                SELECT run_id, plan_id, account, folder, uidvalidity, uid, message_key, label, applied_at, status
+                FROM actions;
+                DROP TABLE actions;
+                ALTER TABLE actions_new RENAME TO actions;
+                CREATE INDEX IF NOT EXISTS idx_actions_plan_account
+                    ON actions (plan_id, account, status);
+                CREATE INDEX IF NOT EXISTS idx_actions_run_account
+                    ON actions (run_id, account, status);
+                """, tx);
+        }
+
+        if (originalVersion >= 2)
+            log.WriteLine("Schema migrated (v5 -> v6); added messages(account, gm_thread_id) index, folder_state.special_use, and pending action status (existing data preserved).");
+    }
+
     public static string NormalizeFolder(string folder) =>
         string.Equals(folder, "INBOX", StringComparison.OrdinalIgnoreCase) ? "INBOX" : folder;
 
@@ -541,7 +594,7 @@ public sealed class StateStore : IDisposable
         using var cmd = _connection.CreateCommand();
         cmd.Transaction = transaction;
         cmd.CommandText = """
-            SELECT uid_validity, first_uid, last_uid, scanned_count
+            SELECT uid_validity, first_uid, last_uid, scanned_count, special_use
             FROM folder_state
             WHERE account = $account AND folder = $folder;
             """;
@@ -556,14 +609,15 @@ public sealed class StateStore : IDisposable
             (uint)reader.GetInt64(0),
             (uint)reader.GetInt64(1),
             (uint)reader.GetInt64(2),
-            reader.GetInt32(3));
+            reader.GetInt32(3),
+            reader.IsDBNull(4) ? null : reader.GetString(4));
     }
 
-    private void Reset(string account, string folder, uint uidValidity, SqliteTransaction? transaction)
+    private void Reset(string account, string folder, uint uidValidity, string? specialUse, SqliteTransaction? transaction)
     {
         var normalizedFolder = NormalizeFolder(folder);
         DeleteFolderMessages(account, normalizedFolder, transaction);
-        Upsert(account, normalizedFolder, uidValidity, firstUid: 0, lastUid: 0, scannedCount: 0, transaction);
+        Upsert(account, normalizedFolder, uidValidity, firstUid: 0, lastUid: 0, scannedCount: 0, specialUse, transaction);
     }
 
     public void RecordScanned(
@@ -572,10 +626,11 @@ public sealed class StateStore : IDisposable
         uint uidValidity,
         uint batchMinUid,
         uint batchMaxUid,
-        int scannedInBatch)
+        int scannedInBatch,
+        string? specialUse = null)
     {
         lock (_sync)
-            RecordScanned(account, folder, uidValidity, batchMinUid, batchMaxUid, scannedInBatch, transaction: null);
+            RecordScanned(account, folder, uidValidity, batchMinUid, batchMaxUid, scannedInBatch, specialUse, transaction: null);
     }
 
     private void RecordScanned(
@@ -585,6 +640,7 @@ public sealed class StateStore : IDisposable
         uint batchMinUid,
         uint batchMaxUid,
         int scannedInBatch,
+        string? specialUse,
         SqliteTransaction? transaction)
     {
         folder = NormalizeFolder(folder);
@@ -593,7 +649,7 @@ public sealed class StateStore : IDisposable
             DeleteFolderMessages(account, folder, transaction);
 
         var next = ComputeNextState(stored, uidValidity, batchMinUid, batchMaxUid, scannedInBatch);
-        Upsert(account, folder, next.UidValidity, next.FirstUid, next.LastUid, next.ScannedCount, transaction);
+        Upsert(account, folder, next.UidValidity, next.FirstUid, next.LastUid, next.ScannedCount, specialUse ?? stored?.SpecialUse, transaction);
     }
 
     public void ApplyUpdates(
@@ -612,15 +668,15 @@ public sealed class StateStore : IDisposable
                 foreach (var update in updates)
                 {
                     if (update.IsReset)
-                        Reset(update.Account, update.Folder, update.UidValidity, tx);
+                        Reset(update.Account, update.Folder, update.UidValidity, update.SpecialUse, tx);
                     else
-                        RecordScanned(update.Account, update.Folder, update.UidValidity, update.MinUid, update.MaxUid, update.ScannedCount, tx);
+                        RecordScanned(update.Account, update.Folder, update.UidValidity, update.MinUid, update.MaxUid, update.ScannedCount, update.SpecialUse, tx);
                 }
 
                 if (messageList.Count > 0)
                 {
                     UpsertMessages(messageList, tx);
-                    PropagateConversationThreads(tx);
+                    PropagateConversationThreads(tx, messageList);
                 }
 
                 tx.Commit();
@@ -643,7 +699,8 @@ public sealed class StateStore : IDisposable
         bool overwriteHuman = false,
         bool force = false,
         bool dryRun = false,
-        DateTimeOffset? decidedAt = null)
+        DateTimeOffset? decidedAt = null,
+        IReadOnlyCollection<string>? confirmedJunkSenders = null)
     {
         var decidedAtUtc = (decidedAt ?? DateTimeOffset.UtcNow).ToUniversalTime()
             .ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
@@ -657,7 +714,10 @@ public sealed class StateStore : IDisposable
         int mixedCount = 0;
         int unsureCount = 0;
         int skippedHumanApproved = 0;
+        int duplicateCount = 0;
         var rejected = new List<VerdictImportRejection>();
+        var approvedJunkSenders = new List<string>();
+        var approvedJunkSet = new HashSet<string>(StringComparer.Ordinal);
 
         lock (_sync)
         {
@@ -685,31 +745,9 @@ public sealed class StateStore : IDisposable
                 existsCmd.CommandText = "SELECT 1 FROM messages WHERE sender_address = $sender_address LIMIT 1;";
                 var pExistsSender = existsCmd.Parameters.Add("$sender_address", SqliteType.Text);
 
-                using var upsertCmd = _connection.CreateCommand();
-                upsertCmd.Transaction = tx;
-                upsertCmd.CommandText = """
-                    INSERT INTO verdicts (sender_address, verdict, note, decided_at, source, approved_by, approved_at)
-                    VALUES ($sender_address, $verdict, $note, $decided_at, $source, $approved_by, $approved_at)
-                    ON CONFLICT(sender_address) DO UPDATE SET
-                        verdict = excluded.verdict,
-                        note = excluded.note,
-                        decided_at = excluded.decided_at,
-                        source = excluded.source,
-                        approved_by = excluded.approved_by,
-                        approved_at = excluded.approved_at;
-                    """;
-                var pSender = upsertCmd.Parameters.Add("$sender_address", SqliteType.Text);
-                var pVerdict = upsertCmd.Parameters.Add("$verdict", SqliteType.Text);
-                var pNote = upsertCmd.Parameters.Add("$note", SqliteType.Text);
-                var pDecidedAt = upsertCmd.Parameters.Add("$decided_at", SqliteType.Text);
-                var pSource = upsertCmd.Parameters.Add("$source", SqliteType.Text);
-                var pApprovedBy = upsertCmd.Parameters.Add("$approved_by", SqliteType.Text);
-                var pApprovedAt = upsertCmd.Parameters.Add("$approved_at", SqliteType.Text);
-
-                pDecidedAt.Value = decidedAtUtc;
-                pSource.Value = source;
-                pApprovedBy.Value = (object?)approvedBy ?? DBNull.Value;
-                pApprovedAt.Value = (object?)approvedAt ?? DBNull.Value;
+                // Validate rows first and deduplicate duplicate senders in one file (keep the last valid row).
+                var effectiveRows = new List<(string Address, string Verdict, string? Note)>();
+                var senderIndex = new Dictionary<string, int>(StringComparer.Ordinal);
 
                 foreach (var row in rows)
                 {
@@ -748,16 +786,56 @@ public sealed class StateStore : IDisposable
                         }
                     }
 
+                    var sanitizedNote = ConsoleUi.SanitizeForTerminal(row.RawNote);
+                    var normalizedNote = sanitizedNote.Length == 0
+                        ? null
+                        : ConsoleUi.Truncate(sanitizedNote, MaxVerdictNoteLength);
+
+                    if (senderIndex.TryGetValue(normalizedAddress, out var prevIdx))
+                    {
+                        effectiveRows[prevIdx] = (normalizedAddress, normalizedVerdict, normalizedNote);
+                        duplicateCount++;
+                    }
+                    else
+                    {
+                        senderIndex[normalizedAddress] = effectiveRows.Count;
+                        effectiveRows.Add((normalizedAddress, normalizedVerdict, normalizedNote));
+                    }
+                }
+
+                using var upsertCmd = _connection.CreateCommand();
+                upsertCmd.Transaction = tx;
+                upsertCmd.CommandText = """
+                    INSERT INTO verdicts (sender_address, verdict, note, decided_at, source, approved_by, approved_at)
+                    VALUES ($sender_address, $verdict, $note, $decided_at, $source, $approved_by, $approved_at)
+                    ON CONFLICT(sender_address) DO UPDATE SET
+                        verdict = excluded.verdict,
+                        note = excluded.note,
+                        decided_at = excluded.decided_at,
+                        source = excluded.source,
+                        approved_by = excluded.approved_by,
+                        approved_at = excluded.approved_at;
+                    """;
+                var pSender = upsertCmd.Parameters.Add("$sender_address", SqliteType.Text);
+                var pVerdict = upsertCmd.Parameters.Add("$verdict", SqliteType.Text);
+                var pNote = upsertCmd.Parameters.Add("$note", SqliteType.Text);
+                var pDecidedAt = upsertCmd.Parameters.Add("$decided_at", SqliteType.Text);
+                var pSource = upsertCmd.Parameters.Add("$source", SqliteType.Text);
+                var pApprovedBy = upsertCmd.Parameters.Add("$approved_by", SqliteType.Text);
+                var pApprovedAt = upsertCmd.Parameters.Add("$approved_at", SqliteType.Text);
+
+                pDecidedAt.Value = decidedAtUtc;
+                pSource.Value = source;
+                pApprovedBy.Value = (object?)approvedBy ?? DBNull.Value;
+                pApprovedAt.Value = (object?)approvedAt ?? DBNull.Value;
+
+                foreach (var (normalizedAddress, normalizedVerdict, normalizedNote) in effectiveRows)
+                {
                     if (!overwriteHuman && humanApprovedSenders.Contains(normalizedAddress))
                     {
                         skippedHumanApproved++;
                         continue;
                     }
-
-                    var sanitizedNote = ConsoleUi.SanitizeForTerminal(row.RawNote);
-                    var normalizedNote = sanitizedNote.Length == 0
-                        ? null
-                        : ConsoleUi.Truncate(sanitizedNote, MaxVerdictNoteLength);
 
                     if (!dryRun)
                     {
@@ -771,10 +849,21 @@ public sealed class StateStore : IDisposable
                     switch (normalizedVerdict)
                     {
                         case "keep": keepCount++; break;
-                        case "junk": junkCount++; break;
+                        case "junk":
+                            junkCount++;
+                            if (approve && approvedJunkSet.Add(normalizedAddress))
+                                approvedJunkSenders.Add(normalizedAddress);
+                            break;
                         case "mixed": mixedCount++; break;
                         case "unsure": unsureCount++; break;
                     }
+                }
+
+                // The human typed APPROVE <n> for a previewed set; refuse if the database changed so a different set would be approved.
+                if (!dryRun && confirmedJunkSenders is not null && !approvedJunkSet.SetEquals(confirmedJunkSenders))
+                {
+                    throw new InvalidOperationException(
+                        "The junk senders to approve changed since the confirmation preview; no changes made. Run the import again.");
                 }
 
                 if (!dryRun)
@@ -799,7 +888,43 @@ public sealed class StateStore : IDisposable
             Rejected: rejected,
             Approved: approve,
             DryRun: dryRun,
-            OverwriteHuman: overwriteHuman);
+            OverwriteHuman: overwriteHuman,
+            DuplicateCount: duplicateCount,
+            ApprovedJunkSenders: approvedJunkSenders);
+    }
+
+    public (string NormalizedAddress, string NormalizedVerdict) ValidateSetVerdict(
+        string senderAddress,
+        string verdict,
+        bool force = false,
+        bool allowForceHint = true)
+    {
+        var normalizedAddress = NormalizeSenderAddress(senderAddress);
+        if (normalizedAddress.Length == 0)
+            throw new ArgumentException("Sender address cannot be empty.", nameof(senderAddress));
+
+        var normalizedVerdict = verdict?.Trim().ToLowerInvariant() ?? "";
+        if (!IsValidVerdict(normalizedVerdict))
+            throw new ArgumentException($"Invalid verdict '{verdict}'. Use keep, junk, unsure, or mixed.", nameof(verdict));
+
+        if (!force)
+        {
+            lock (_sync)
+            {
+                using var existsCmd = _connection.CreateCommand();
+                existsCmd.CommandText = "SELECT 1 FROM messages WHERE sender_address = $sender_address LIMIT 1;";
+                existsCmd.Parameters.AddWithValue("$sender_address", normalizedAddress);
+                if (existsCmd.ExecuteScalar() is null)
+                {
+                    var message = allowForceHint
+                        ? $"Sender '{normalizedAddress}' not found in messages. Pass --force to set a verdict anyway."
+                        : $"Sender '{normalizedAddress}' not found in messages.";
+                    throw new InvalidOperationException(message);
+                }
+            }
+        }
+
+        return (normalizedAddress, normalizedVerdict);
     }
 
     public VerdictRecord SetVerdict(
@@ -905,25 +1030,46 @@ public sealed class StateStore : IDisposable
         return new VerdictRecord(normalizedAddress, normalizedVerdict, normalizedNote, decidedAtUtc, normalizedSource, approvedBy, approvedAt);
     }
 
-    private void PropagateConversationThreads(SqliteTransaction transaction)
+    private void PropagateConversationThreads(SqliteTransaction transaction, IReadOnlyList<ScannedMessage> batchMessages)
     {
+        // Restrict propagation to the distinct (account, gm_thread_id) pairs touched by this batch using idx_messages_account_thread.
+        var touchedThreads = new HashSet<(string Account, string ThreadId)>();
+        foreach (var msg in batchMessages)
+        {
+            if (msg.GmailThreadId is ulong tid && tid != 0)
+                touchedThreads.Add((msg.Account, tid.ToString(CultureInfo.InvariantCulture)));
+        }
+
+        if (touchedThreads.Count == 0)
+            return;
+
         using var cmd = _connection.CreateCommand();
         cmd.Transaction = transaction;
         cmd.CommandText = """
             UPDATE messages
             SET is_conversation = 1
-            WHERE is_conversation = 0
+            WHERE account = $account
+              AND gm_thread_id = $gm_thread_id
+              AND is_conversation = 0
               AND has_list_unsubscribe = 0
               AND list_id IS NULL
-              AND gm_thread_id IS NOT NULL
-              AND (account, gm_thread_id) IN (
-                  SELECT account, gm_thread_id
+              AND EXISTS (
+                  SELECT 1
                   FROM messages
-                  WHERE is_conversation = 1
-                    AND gm_thread_id IS NOT NULL
+                  WHERE account = $account
+                    AND gm_thread_id = $gm_thread_id
+                    AND is_conversation = 1
               );
             """;
-        cmd.ExecuteNonQuery();
+        var pAccount = cmd.Parameters.Add("$account", SqliteType.Text);
+        var pThread = cmd.Parameters.Add("$gm_thread_id", SqliteType.Text);
+
+        foreach (var (account, threadId) in touchedThreads)
+        {
+            pAccount.Value = account;
+            pThread.Value = threadId;
+            cmd.ExecuteNonQuery();
+        }
     }
 
     private void DeleteFolderMessages(string account, string normalizedFolder, SqliteTransaction? transaction)
@@ -1031,18 +1177,20 @@ public sealed class StateStore : IDisposable
         uint firstUid,
         uint lastUid,
         int scannedCount,
+        string? specialUse,
         SqliteTransaction? transaction)
     {
         using var cmd = _connection.CreateCommand();
         cmd.Transaction = transaction;
         cmd.CommandText = """
-            INSERT INTO folder_state (account, folder, uid_validity, first_uid, last_uid, scanned_count)
-            VALUES ($account, $folder, $uid_validity, $first_uid, $last_uid, $scanned_count)
+            INSERT INTO folder_state (account, folder, uid_validity, first_uid, last_uid, scanned_count, special_use)
+            VALUES ($account, $folder, $uid_validity, $first_uid, $last_uid, $scanned_count, $special_use)
             ON CONFLICT(account, folder) DO UPDATE SET
                 uid_validity = excluded.uid_validity,
                 first_uid = excluded.first_uid,
                 last_uid = excluded.last_uid,
-                scanned_count = excluded.scanned_count;
+                scanned_count = excluded.scanned_count,
+                special_use = COALESCE(excluded.special_use, folder_state.special_use);
             """;
         cmd.Parameters.AddWithValue("$account", account);
         cmd.Parameters.AddWithValue("$folder", folder);
@@ -1050,6 +1198,7 @@ public sealed class StateStore : IDisposable
         cmd.Parameters.AddWithValue("$first_uid", (long)firstUid);
         cmd.Parameters.AddWithValue("$last_uid", (long)lastUid);
         cmd.Parameters.AddWithValue("$scanned_count", scannedCount);
+        cmd.Parameters.AddWithValue("$special_use", (object?)specialUse ?? DBNull.Value);
         cmd.ExecuteNonQuery();
     }
 
@@ -1203,7 +1352,7 @@ public sealed class StateStore : IDisposable
                 FROM actions
                 WHERE plan_id = $plan_id
                   AND LOWER(account) = LOWER($account)
-                  AND status = 'applied';
+                  AND status IN ('pending', 'applied');
                 """;
             cmd.Parameters.AddWithValue("$plan_id", planId);
             cmd.Parameters.AddWithValue("$account", account);
@@ -1315,6 +1464,55 @@ public sealed class StateStore : IDisposable
         }
     }
 
+    public void MarkActionsApplied(
+        string runId,
+        string account,
+        string folder,
+        uint uidValidity,
+        IReadOnlyList<uint> uids)
+    {
+        if (uids.Count == 0)
+            return;
+
+        lock (_sync)
+        {
+            using var tx = _connection.BeginTransaction();
+            try
+            {
+                using var cmd = _connection.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    UPDATE actions
+                    SET status = 'applied'
+                    WHERE run_id = $run_id
+                      AND LOWER(account) = LOWER($account)
+                      AND folder = $folder
+                      AND uidvalidity = $uidvalidity
+                      AND uid = $uid
+                      AND status = 'pending';
+                    """;
+                cmd.Parameters.AddWithValue("$run_id", runId);
+                cmd.Parameters.AddWithValue("$account", account);
+                cmd.Parameters.AddWithValue("$folder", folder);
+                cmd.Parameters.AddWithValue("$uidvalidity", (long)uidValidity);
+                var pUid = cmd.Parameters.Add("$uid", SqliteType.Integer);
+
+                foreach (var uid in uids)
+                {
+                    pUid.Value = (long)uid;
+                    cmd.ExecuteNonQuery();
+                }
+
+                tx.Commit();
+            }
+            catch
+            {
+                tx.Rollback();
+                throw;
+            }
+        }
+    }
+
     public void MarkActionsUndone(
         string runId,
         string account,
@@ -1340,7 +1538,7 @@ public sealed class StateStore : IDisposable
                       AND folder = $folder
                       AND uidvalidity = $uidvalidity
                       AND uid = $uid
-                      AND status = 'applied';
+                      AND status IN ('applied', 'pending');
                     """;
                 cmd.Parameters.AddWithValue("$run_id", runId);
                 cmd.Parameters.AddWithValue("$account", account);

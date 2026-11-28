@@ -1113,7 +1113,7 @@ public class PersistenceAndQueryTests
             Assert.Contains("99", errQry.ToString());
 
             var errVer = new StringWriter();
-            var codeVer = await CliDispatcher.RunAsync(["--set-verdict", "a@b.com", "junk", "--force", "--config", futureCfg], new StringWriter(), errVer, _ => null, isInputRedirected: true);
+            var codeVer = await CliDispatcher.RunAsync(["--set-verdict", "a@b.com", "junk", "--force", "--config", futureCfg], new StringWriter(), errVer, _ => null, isInputRedirected: false, isOutputRedirected: false, stdin: new StringReader("APPROVE 1\n"));
             Assert.Equal(1, codeVer);
             Assert.Contains("99", errVer.ToString());
 
@@ -1199,11 +1199,15 @@ public class PersistenceAndQueryTests
             };
             Func<string, string?> humanEnv = _ => null;
 
-            async Task<(int Code, string Out, string Err)> Run(string[] args, Func<string, string?> env)
+            async Task<(int Code, string Out, string Err)> Run(string[] args, Func<string, string?> env, bool redirected = true, string? stdin = null)
             {
                 var o = new StringWriter();
                 var e = new StringWriter();
-                var code = await CliDispatcher.RunAsync(args, o, e, env, isInputRedirected: true);
+                var code = await CliDispatcher.RunAsync(
+                    args, o, e, env,
+                    isInputRedirected: redirected,
+                    isOutputRedirected: redirected,
+                    stdin: stdin is null ? null : new StringReader(stdin));
                 return (code, o.ToString(), e.ToString());
             }
 
@@ -1240,7 +1244,7 @@ public class PersistenceAndQueryTests
             Assert.Contains("not allowed in agent mode", agentSvErr, StringComparison.OrdinalIgnoreCase);
 
             // 2) Normal terminal --set-verdict records source='cli', approved_by='human', approved_at=now, sanitizes note (stored=200, echo=80), and can overwrite any row.
-            var (c2, out2, _) = await Run(["--set-verdict", "human@ex.com", "keep", "--note", hostileLongNote, "--config", cfgPath], humanEnv);
+            var (c2, out2, _) = await Run(["--set-verdict", "human@ex.com", "keep", "--note", hostileLongNote, "--config", cfgPath], humanEnv, redirected: false);
             Assert.Equal(0, c2);
             var line2 = out2.Trim();
             Assert.StartsWith("Verdict set: human@ex.com -> keep (", line2);
@@ -1258,7 +1262,7 @@ public class PersistenceAndQueryTests
             Assert.Equal(StateStore.MaxVerdictNoteLength, Assert.IsType<string>(q2.Rows[0][3]).Length);
 
             // Human can overwrite an agent-proposed row -> becomes human-approved.
-            var (c2b, _, _) = await Run(["--set-verdict", "agent@ex.com", "junk", "--note", "human confirmed", "--config", cfgPath], humanEnv);
+            var (c2b, _, _) = await Run(["--set-verdict", "agent@ex.com", "junk", "--note", "human confirmed", "--config", cfgPath], humanEnv, redirected: false, stdin: "APPROVE 1\n");
             Assert.Equal(0, c2b);
             var q2b = DatabaseQuery.ExecuteReadOnlyQuery(dbPath, "SELECT source, approved_by, approved_at FROM verdicts WHERE sender_address='agent@ex.com'");
             Assert.Equal("cli", q2b.Rows[0][0]);

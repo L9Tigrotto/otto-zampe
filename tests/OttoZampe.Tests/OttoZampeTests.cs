@@ -249,8 +249,9 @@ public class OttoZampeTests
         Assert.Equal(Enumerable.Range(5, 16).Reverse().Select(i => (uint)i), run2Order);
         Assert.Contains("fully covered", run2Log.ToString(), StringComparison.OrdinalIgnoreCase);
 
+        // Coverage reached the start, so first_uid is recorded as 1 even though UIDs 1-4 do not exist.
         var stateAfter2 = store.Get("personal", "INBOX")!;
-        Assert.Equal(5u, stateAfter2.FirstUid);
+        Assert.Equal(1u, stateAfter2.FirstUid);
         Assert.Equal(50u, stateAfter2.LastUid);
 
         // Backfill #3: no UIDs remain below first_uid (5) -> scans nothing, prints fully covered.
@@ -269,7 +270,7 @@ public class OttoZampeTests
 
         Assert.Empty(bf3.Messages);
         Assert.Contains("fully covered", run3Log.ToString(), StringComparison.OrdinalIgnoreCase);
-        Assert.Equal(5u, store.Get("personal", "INBOX")!.FirstUid);
+        Assert.Equal(1u, store.Get("personal", "INBOX")!.FirstUid);
         Assert.Equal(50u, store.Get("personal", "INBOX")!.LastUid);
     }
 
@@ -416,7 +417,10 @@ public class OttoZampeTests
 
         Assert.False(fetchCalled);
         Assert.Empty(bfResult.Messages);
-        Assert.Null(bfResult.PendingUpdate);
+        // Nothing below first_uid: coverage is recorded down to UID 1 without scanning anything.
+        Assert.NotNull(bfResult.PendingUpdate);
+        Assert.Equal(1u, bfResult.PendingUpdate!.MinUid);
+        Assert.Equal(0, bfResult.PendingUpdate.ScannedCount);
         Assert.Contains("fully covered", bfLog.ToString(), StringComparison.OrdinalIgnoreCase);
     }
 
@@ -2069,12 +2073,12 @@ public class OttoZampeTests
         // Both folders' state updates include every scanned message before dedupe.
         store.ApplyUpdates(folderScan.PendingStateUpdates);
         var inboxState = store.Get("personal", "INBOX")!;
-        Assert.Equal(10u, inboxState.FirstUid);
+        Assert.Equal(1u, inboxState.FirstUid); // whole folder fetched -> covered down to UID 1
         Assert.Equal(12u, inboxState.LastUid);
         Assert.Equal(3, inboxState.ScannedCount);
 
         var allState = store.Get("personal", "[Gmail]/Tutti i messaggi")!;
-        Assert.Equal(100u, allState.FirstUid);
+        Assert.Equal(1u, allState.FirstUid);
         Assert.Equal(103u, allState.LastUid);
         Assert.Equal(4, allState.ScannedCount);
 

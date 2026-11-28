@@ -131,7 +131,16 @@ public static class DatabaseQuery
             _ => raw.SQLITE_DENY
         };
 
-    public static SqliteConnection OpenReadOnlyConnection(string dbPath)
+    private static readonly strdelegate_authorizer ReadOnlyTransactionAuthorizer = (_, actionCode, param0, param1, _, _) =>
+        actionCode switch
+        {
+            raw.SQLITE_SELECT or raw.SQLITE_READ or raw.SQLITE_RECURSIVE or raw.SQLITE_TRANSACTION => raw.SQLITE_OK,
+            raw.SQLITE_FUNCTION when !string.Equals(param1, "load_extension", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(param0, "load_extension", StringComparison.OrdinalIgnoreCase) => raw.SQLITE_OK,
+            _ => raw.SQLITE_DENY
+        };
+
+    public static SqliteConnection OpenReadOnlyConnection(string dbPath, bool allowReadTransaction = false)
     {
         if (!File.Exists(dbPath))
             throw new FileNotFoundException($"Database not found: {dbPath}", dbPath);
@@ -163,7 +172,8 @@ public static class DatabaseQuery
             raw.sqlite3_limit(handle, raw.SQLITE_LIMIT_COLUMN, MaxQueryColumns);
             raw.sqlite3_soft_heap_limit64(SoftHeapLimitBytes);
 
-            int authRc = raw.sqlite3_set_authorizer(handle, ReadOnlyAuthorizer, null);
+            var authorizer = allowReadTransaction ? ReadOnlyTransactionAuthorizer : ReadOnlyAuthorizer;
+            int authRc = raw.sqlite3_set_authorizer(handle, authorizer, null);
             if (authRc != raw.SQLITE_OK)
                 throw new InvalidOperationException($"Failed to configure SQLite read-only authorizer (code {authRc}).");
 
@@ -798,7 +808,7 @@ public static class DatabaseQuery
           gm_thread_id         TEXT              X-GM-THRID (Gmail) as decimal string, nullable
           is_conversation      INTEGER NOT NULL  1 if non-list reply, trusted own-sent, or Gmail thread, else 0
           labels               TEXT              JSON array of decoded Gmail labels, or NULL for non-Gmail
-          INDEXES: idx_messages_sender_address (sender_address)
+          INDEXES: idx_messages_sender_address (sender_address), idx_messages_account_thread (account, gm_thread_id)
 
         TABLE verdicts (PRIMARY KEY: sender_address)
           sender_address       TEXT PRIMARY KEY  Normalized sender email address (lowercased, sanitized, max 254 chars)
@@ -816,6 +826,7 @@ public static class DatabaseQuery
           first_uid            INTEGER NOT NULL  Oldest scanned UID in this folder
           last_uid             INTEGER NOT NULL  Newest scanned UID in this folder
           scanned_count        INTEGER NOT NULL  Approximate scanned message count
+          special_use          TEXT              Resolved IMAP SPECIAL-USE role(s), nullable
 
         TABLE plans (PRIMARY KEY: plan_id)
           plan_id              TEXT PRIMARY KEY  Immutable cleanup plan identifier
@@ -846,7 +857,7 @@ public static class DatabaseQuery
           message_key          TEXT NOT NULL     Verified live Gmail message key (gm:<X-GM-MSGID>)
           label                TEXT NOT NULL     Gmail label added (OttoZampe/junk-YYYYMMDD-HHmm)
           applied_at           TEXT NOT NULL     ISO-8601 UTC timestamp when labelled
-          status               TEXT NOT NULL     One of: applied, undone
+          status               TEXT NOT NULL     One of: pending, applied, undone
           INDEXES: idx_actions_plan_account (plan_id, account, status), idx_actions_run_account (run_id, account, status)
 
         Per-sender evidence report (--evidence):
@@ -855,7 +866,7 @@ public static class DatabaseQuery
           \Important label %, transactional/promotional subject counts, sample subjects (up to 3 transactional, 2 other),
           and current verdict. Supports --account, --top (default 30, max 200), --offset (default 0), --min-count (default 3),
           --unverdicted, --verdict keep|junk|unsure|mixed|none, and --format compact|json|table (default compact).
-          Example: dotnet run -- --evidence --unverdicted --top 30 --offset 0 --format compact
+          Example: dotnet run --project src/OttoZampe -- --evidence --unverdicted --top 30 --offset 0 --format compact
 
         Example queries (--query "..." --format compact):
 

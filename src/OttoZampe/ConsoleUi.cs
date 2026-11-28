@@ -534,44 +534,52 @@ public sealed class ConsoleUi
         {
             _plainOut.WriteLine("otto-zampe - read-only IMAP inbox scanner");
             _plainOut.WriteLine("Usage:");
-            _plainOut.WriteLine("  dotnet run -- [--config accounts.json] [--account <name>] [--limit 2000] [--backfill] [--backfill-size 5000] [--parallel N] [--include-conversations] [--plain] [--verbose]");
-            _plainOut.WriteLine("  dotnet run -- --list-folders [--config accounts.json] [--account <name>] [--parallel N] [--plain] [--verbose]");
-            _plainOut.WriteLine("  dotnet run -- --summary [--config accounts.json] [--account <name>] [--top 30] [--min-count 1] [--unsub-only] [--sort count|recent] [--verdict keep|junk|unsure|mixed|none|agent|human] [--format table|md|json|compact] [--include-conversations] [--plain]");
-            _plainOut.WriteLine("  dotnet run -- --evidence [--config accounts.json] [--account <name>] [--top 30] [--offset 0] [--min-count 3] [--unverdicted] [--verdict keep|junk|unsure|mixed|none] [--format compact|json|table] [--plain]");
-            _plainOut.WriteLine("  dotnet run -- --schema");
-            _plainOut.WriteLine("  dotnet run -- --query \"SELECT ...\" [--config accounts.json] [--rows 200] [--format compact|json|table] [--plain]");
-            _plainOut.WriteLine("  dotnet run -- --set-verdict <sender_address> <keep|junk|unsure|mixed> [--note \"text\"] [--force] [--config accounts.json] [--plain]");
-            _plainOut.WriteLine("  dotnet run -- --import-verdicts <file.csv> [--dry-run] [--approve] [--overwrite-human] [--force] [--config accounts.json] [--plain]");
-            _plainOut.WriteLine("  dotnet run -- --plan [--account <name>] [--min-age-days 30] [--top N] [--format table|compact|json] [--config accounts.json] [--plain]");
-            _plainOut.WriteLine("  dotnet run -- --apply <plan_id> --account <name> [--sender <address>] [--limit N] [--dry-run] [--config accounts.json] [--plain]");
-            _plainOut.WriteLine("  dotnet run -- --undo <run_id> [--account <name>] [--config accounts.json] [--plain]");
-            _plainOut.WriteLine("  dotnet run -- --agent <command> (or OTTOZAMPE_AGENT=1; allows --schema, --query, --summary, --evidence, --help)");
-            _plainOut.WriteLine("  dotnet run -- --set-password <account> [--config accounts.json] [--plain]");
-            _plainOut.WriteLine("  dotnet run -- --delete-password <account> [--plain]");
-            _plainOut.WriteLine("  dotnet run -- --list-passwords [--config accounts.json] [--plain]");
-            _plainOut.WriteLine("  dotnet run -- --rebind-credentials [--config accounts.json] [--plain]");
+            _plainOut.WriteLine("  dotnet run --project src/OttoZampe -- [--config accounts.json] [--account <name>] [--limit 2000] [--backfill] [--backfill-size 5000] [--parallel N] [--include-conversations] [--plain] [--verbose]");
+            _plainOut.WriteLine("  dotnet run --project src/OttoZampe -- --list-folders [--config accounts.json] [--account <name>] [--parallel N] [--plain] [--verbose]");
+            _plainOut.WriteLine("  dotnet run --project src/OttoZampe -- --summary [--config accounts.json] [--account <name>] [--top 30] [--min-count 1] [--unsub-only] [--sort count|recent] [--verdict keep|junk|unsure|mixed|none|agent|human] [--format table|md|json|compact] [--include-conversations] [--plain]");
+            _plainOut.WriteLine("  dotnet run --project src/OttoZampe -- --evidence [--config accounts.json] [--account <name>] [--top 30] [--offset 0] [--min-count 3] [--unverdicted] [--verdict keep|junk|unsure|mixed|none] [--format compact|json|table] [--plain]");
+            _plainOut.WriteLine("  dotnet run --project src/OttoZampe -- --schema");
+            _plainOut.WriteLine("  dotnet run --project src/OttoZampe -- --query \"SELECT ...\" [--config accounts.json] [--rows 200] [--format compact|json|table] [--plain]");
+            _plainOut.WriteLine("  dotnet run --project src/OttoZampe -- --set-verdict <sender_address> <keep|junk|unsure|mixed> [--note \"text\"] [--force] [--config accounts.json] [--plain]");
+            _plainOut.WriteLine("  dotnet run --project src/OttoZampe -- --import-verdicts <file.csv> [--dry-run] [--approve] [--overwrite-human] [--force] [--config accounts.json] [--plain]");
+            _plainOut.WriteLine("  dotnet run --project src/OttoZampe -- --plan [--account <name>] [--min-age-days 30] [--top N] [--allow-incomplete-backfill] [--format table|compact|json] [--config accounts.json] [--plain]");
+            _plainOut.WriteLine("  dotnet run --project src/OttoZampe -- --apply <plan_id> --account <name> [--sender <address>] [--limit N] [--dry-run] [--config accounts.json] [--plain]");
+            _plainOut.WriteLine("  dotnet run --project src/OttoZampe -- --undo <run_id> [--account <name>] [--config accounts.json] [--plain]");
+            _plainOut.WriteLine("  dotnet run --project src/OttoZampe -- --agent <command> (or OTTOZAMPE_AGENT=1; allows --schema, --query, --summary, --evidence, --help)");
+            _plainOut.WriteLine("  dotnet run --project src/OttoZampe -- --set-password <account> [--config accounts.json] [--plain]");
+            _plainOut.WriteLine("  dotnet run --project src/OttoZampe -- --delete-password <account> [--plain]");
+            _plainOut.WriteLine("  dotnet run --project src/OttoZampe -- --list-passwords [--config accounts.json] [--plain]");
+            _plainOut.WriteLine("  dotnet run --project src/OttoZampe -- --rebind-credentials [--config accounts.json] [--plain]");
+            _plainOut.WriteLine("Notes:");
+            _plainOut.WriteLine("  --sender applies only to --apply; --approve and --overwrite-human apply only to --import-verdicts; --dry-run applies only to --import-verdicts and --apply.");
+            _plainOut.WriteLine("  --limit caps newest messages per folder on a first scan (default 2000), or caps messages to label in --apply.");
+            _plainOut.WriteLine("  --apply --dry-run still requires an interactive terminal and stored password because it fetches live IMAP metadata.");
             return;
         }
 
         var panel = new Panel(new Markup(
             "[bold]otto-zampe[/] [dim]- read-only IMAP inbox scanner[/]\n\n" +
             "[bold]Usage:[/]\n" +
-            "  dotnet run -- [[--config accounts.json]] [[--account <name>]] [[--limit 2000]] [[--backfill]] [[--backfill-size 5000]] [[--parallel N]] [[--include-conversations]] [[--plain]] [[--verbose]]\n" +
-            "  dotnet run -- --list-folders [[--config accounts.json]] [[--account <name>]] [[--parallel N]] [[--plain]] [[--verbose]]\n" +
-            "  dotnet run -- --summary [[--config accounts.json]] [[--account <name>]] [[--top 30]] [[--min-count 1]] [[--unsub-only]] [[--sort count|recent]] [[--verdict keep|junk|unsure|mixed|none|agent|human]] [[--format table|md|json|compact]] [[--include-conversations]] [[--plain]]\n" +
-            "  dotnet run -- --evidence [[--config accounts.json]] [[--account <name>]] [[--top 30]] [[--offset 0]] [[--min-count 3]] [[--unverdicted]] [[--verdict keep|junk|unsure|mixed|none]] [[--format compact|json|table]] [[--plain]]\n" +
-            "  dotnet run -- --schema\n" +
-            "  dotnet run -- --query \"SELECT ...\" [[--config accounts.json]] [[--rows 200]] [[--format compact|json|table]] [[--plain]]\n" +
-            "  dotnet run -- --set-verdict <sender_address> <keep|junk|unsure|mixed> [[--note \"text\"]] [[--force]] [[--config accounts.json]] [[--plain]]\n" +
-            "  dotnet run -- --import-verdicts <file.csv> [[--dry-run]] [[--approve]] [[--overwrite-human]] [[--force]] [[--config accounts.json]] [[--plain]]\n" +
-            "  dotnet run -- --plan [[--account <name>]] [[--min-age-days 30]] [[--top N]] [[--format table|compact|json]] [[--config accounts.json]] [[--plain]]\n" +
-            "  dotnet run -- --apply <plan_id> --account <name> [[--sender <address>]] [[--limit N]] [[--dry-run]] [[--config accounts.json]] [[--plain]]\n" +
-            "  dotnet run -- --undo <run_id> [[--account <name>]] [[--config accounts.json]] [[--plain]]\n" +
-            "  dotnet run -- --agent <command> (or OTTOZAMPE_AGENT=1; allows --schema, --query, --summary, --evidence, --help)\n" +
-            "  dotnet run -- --set-password <account> [[--config accounts.json]] [[--plain]]\n" +
-            "  dotnet run -- --delete-password <account> [[--plain]]\n" +
-            "  dotnet run -- --list-passwords [[--config accounts.json]] [[--plain]]\n" +
-            "  dotnet run -- --rebind-credentials [[--config accounts.json]] [[--plain]]"))
+            "  dotnet run --project src/OttoZampe -- [[--config accounts.json]] [[--account <name>]] [[--limit 2000]] [[--backfill]] [[--backfill-size 5000]] [[--parallel N]] [[--include-conversations]] [[--plain]] [[--verbose]]\n" +
+            "  dotnet run --project src/OttoZampe -- --list-folders [[--config accounts.json]] [[--account <name>]] [[--parallel N]] [[--plain]] [[--verbose]]\n" +
+            "  dotnet run --project src/OttoZampe -- --summary [[--config accounts.json]] [[--account <name>]] [[--top 30]] [[--min-count 1]] [[--unsub-only]] [[--sort count|recent]] [[--verdict keep|junk|unsure|mixed|none|agent|human]] [[--format table|md|json|compact]] [[--include-conversations]] [[--plain]]\n" +
+            "  dotnet run --project src/OttoZampe -- --evidence [[--config accounts.json]] [[--account <name>]] [[--top 30]] [[--offset 0]] [[--min-count 3]] [[--unverdicted]] [[--verdict keep|junk|unsure|mixed|none]] [[--format compact|json|table]] [[--plain]]\n" +
+            "  dotnet run --project src/OttoZampe -- --schema\n" +
+            "  dotnet run --project src/OttoZampe -- --query \"SELECT ...\" [[--config accounts.json]] [[--rows 200]] [[--format compact|json|table]] [[--plain]]\n" +
+            "  dotnet run --project src/OttoZampe -- --set-verdict <sender_address> <keep|junk|unsure|mixed> [[--note \"text\"]] [[--force]] [[--config accounts.json]] [[--plain]]\n" +
+            "  dotnet run --project src/OttoZampe -- --import-verdicts <file.csv> [[--dry-run]] [[--approve]] [[--overwrite-human]] [[--force]] [[--config accounts.json]] [[--plain]]\n" +
+            "  dotnet run --project src/OttoZampe -- --plan [[--account <name>]] [[--min-age-days 30]] [[--top N]] [[--allow-incomplete-backfill]] [[--format table|compact|json]] [[--config accounts.json]] [[--plain]]\n" +
+            "  dotnet run --project src/OttoZampe -- --apply <plan_id> --account <name> [[--sender <address>]] [[--limit N]] [[--dry-run]] [[--config accounts.json]] [[--plain]]\n" +
+            "  dotnet run --project src/OttoZampe -- --undo <run_id> [[--account <name>]] [[--config accounts.json]] [[--plain]]\n" +
+            "  dotnet run --project src/OttoZampe -- --agent <command> (or OTTOZAMPE_AGENT=1; allows --schema, --query, --summary, --evidence, --help)\n" +
+            "  dotnet run --project src/OttoZampe -- --set-password <account> [[--config accounts.json]] [[--plain]]\n" +
+            "  dotnet run --project src/OttoZampe -- --delete-password <account> [[--plain]]\n" +
+            "  dotnet run --project src/OttoZampe -- --list-passwords [[--config accounts.json]] [[--plain]]\n" +
+            "  dotnet run --project src/OttoZampe -- --rebind-credentials [[--config accounts.json]] [[--plain]]\n\n" +
+            "[bold]Notes:[/]\n" +
+            "  [dim]--sender applies only to --apply; --approve and --overwrite-human apply only to --import-verdicts; --dry-run applies only to --import-verdicts and --apply.[/]\n" +
+            "  [dim]--limit caps newest messages per folder on a first scan (default 2000), or caps messages to label in --apply.[/]\n" +
+            "  [dim]--apply --dry-run still requires an interactive terminal and stored password because it fetches live IMAP metadata.[/]"))
         {
             Border = PanelBorder(_out),
             UseSafeBorder = true,
@@ -1139,6 +1147,7 @@ public sealed class ConsoleUi
             _plainOut.WriteLine($"  mixed:   {result.MixedCount}");
             _plainOut.WriteLine($"  unsure:  {result.UnsureCount}");
             _plainOut.WriteLine($"  imported:                 {result.ImportedCount}");
+            _plainOut.WriteLine($"  duplicates (kept last):   {result.DuplicateCount}");
             _plainOut.WriteLine($"  skipped (human-approved): {result.SkippedHumanApprovedCount}");
             _plainOut.WriteLine($"  rejected:                 {result.Rejected.Count}");
 
@@ -1182,6 +1191,7 @@ public sealed class ConsoleUi
         table.AddRow(new Markup("[cyan]mixed[/]"), new Text(result.MixedCount.ToString(CultureInfo.InvariantCulture)));
         table.AddRow(new Markup("[yellow]unsure[/]"), new Text(result.UnsureCount.ToString(CultureInfo.InvariantCulture)));
         table.AddRow(new Markup("[bold]Imported[/]"), new Text(result.ImportedCount.ToString(CultureInfo.InvariantCulture)));
+        table.AddRow(new Text("Duplicates (kept last)"), new Text(result.DuplicateCount.ToString(CultureInfo.InvariantCulture)));
         table.AddRow(new Text("Skipped (human-approved)"), new Text(result.SkippedHumanApprovedCount.ToString(CultureInfo.InvariantCulture)));
         table.AddRow(new Text("Rejected"), new Text(result.Rejected.Count.ToString(CultureInfo.InvariantCulture)));
         _out.Write(table);
@@ -1221,7 +1231,7 @@ public sealed class ConsoleUi
         }
         else
         {
-            _out.MarkupLine($"[yellow]No plan persisted[/] [dim](created {EscapeMarkup(plan.CreatedAt)})[/]");
+            _out.MarkupLine($"[yellow]No plan persisted ({EscapeMarkup(CleanupPlanner.DescribeNotPersistedReason(plan))})[/] [dim](created {EscapeMarkup(plan.CreatedAt)})[/]");
         }
 
         if (plan.Accounts.Count == 0)
@@ -1234,7 +1244,8 @@ public sealed class ConsoleUi
         {
             if (acc.Refused)
             {
-                _out.MarkupLine($"[red bold]Account {EscapeMarkup(acc.Account)} refused ({CleanupReasons.NoAllFolder}):[/] {EscapeMarkup(acc.RefusalReason)}");
+                var refusalCode = acc.RefusalCode ?? CleanupReasons.NoAllFolder;
+                _out.MarkupLine($"[red bold]Account {EscapeMarkup(acc.Account)} refused ({EscapeMarkup(refusalCode)}):[/] {EscapeMarkup(acc.RefusalReason)}");
             }
             else
             {
@@ -1316,11 +1327,29 @@ public sealed class ConsoleUi
             $"[bold]Overall totals:[/] [bold]{plan.TotalEligibleMessages}[/] eligible message(s) across [bold]{plan.TotalEligibleSenders}[/] eligible sender(s) [dim]({plan.TotalHumanOverrideSenders} via human override)[/]");
     }
 
+    private static string FormatPlanAge(TimeSpan age, string createdAt)
+    {
+        string ageText;
+        if (age.TotalMinutes < 1)
+            ageText = "<1m ago";
+        else if (age.TotalHours < 1)
+            ageText = $"{(int)age.TotalMinutes}m ago";
+        else if (age.TotalDays < 1)
+            ageText = $"{(int)age.TotalHours}h {age.Minutes}m ago";
+        else
+            ageText = $"{(int)age.TotalDays}d {age.Hours}h ago";
+
+        var cleanCreated = SanitizeForTerminal(createdAt);
+        return cleanCreated.Length > 0 ? $"{ageText} ({cleanCreated})" : ageText;
+    }
+
     public void WriteApplyPreview(ApplyPreview preview)
     {
         var skippedText = preview.SkippedByReason.Count > 0
             ? string.Join(", ", preview.SkippedByReason.Select(kv => $"{kv.Key}={kv.Value}"))
             : "none";
+        var planAgeText = FormatPlanAge(preview.PlanAge, preview.PlanCreatedAt);
+        var breakdown = preview.SenderBreakdown ?? [];
 
         if (_plain)
         {
@@ -1329,7 +1358,19 @@ public sealed class ConsoleUi
             _plainOut.WriteLine($"Account:  {SanitizeForTerminal(preview.Account)}");
             _plainOut.WriteLine($"Folder:   {SanitizeForTerminal(preview.Folder)}");
             _plainOut.WriteLine($"Plan ID:  {SanitizeForTerminal(preview.PlanId)}");
+            _plainOut.WriteLine($"Plan age: {planAgeText}");
             _plainOut.WriteLine($"Label:    {SanitizeForTerminal(preview.Label)}");
+            if (breakdown.Count > 0)
+            {
+                _plainOut.WriteLine("Senders to label:");
+                foreach (var row in breakdown)
+                {
+                    var sender = DatabaseQuery.SanitizeCompactCell(row.Sender, DatabaseQuery.MaxSenderFieldLength);
+                    if (row.HumanOverride)
+                        sender += " (human)";
+                    _plainOut.WriteLine($"  {sender} | {row.MessageCount}");
+                }
+            }
             _plainOut.WriteLine($"To label: {preview.ToLabelCount}");
             _plainOut.WriteLine($"Skipped:  {skippedText}");
             return;
@@ -1340,7 +1381,30 @@ public sealed class ConsoleUi
         _out.MarkupLine($"[bold]Account:[/]  {EscapeMarkup(preview.Account)}");
         _out.MarkupLine($"[bold]Folder:[/]   {EscapeMarkup(preview.Folder)}");
         _out.MarkupLine($"[bold]Plan ID:[/]  {EscapeMarkup(preview.PlanId)}");
+        _out.MarkupLine($"[bold]Plan age:[/] [dim]{EscapeMarkup(planAgeText)}[/]");
         _out.MarkupLine($"[bold]Label:[/]    [cyan]{EscapeMarkup(preview.Label)}[/]");
+        if (breakdown.Count > 0)
+        {
+            var table = new Table
+            {
+                Title = new TableTitle("[bold]Senders to label[/]"),
+                Border = SummaryTableBorder(_out),
+                UseSafeBorder = true,
+                BorderStyle = new Style(Color.Grey)
+            };
+            table.AddColumn(new TableColumn("Sender"));
+            table.AddColumn(new TableColumn("Messages").RightAligned());
+            foreach (var row in breakdown)
+            {
+                var senderMarkup = row.HumanOverride
+                    ? $"{EscapeMarkup(row.Sender)} [cyan](human)[/]"
+                    : EscapeMarkup(row.Sender);
+                table.AddRow(
+                    new Markup(senderMarkup),
+                    new Markup(Markup.Escape(row.MessageCount.ToString(CultureInfo.InvariantCulture))));
+            }
+            _out.Write(table);
+        }
         _out.MarkupLine($"[bold]To label:[/] [bold]{preview.ToLabelCount}[/]");
         _out.MarkupLine($"[bold]Skipped:[/]  [dim]{EscapeMarkup(skippedText)}[/]");
     }
@@ -1350,6 +1414,7 @@ public sealed class ConsoleUi
         var skippedText = preview.SkippedByReason.Count > 0
             ? string.Join(", ", preview.SkippedByReason.Select(kv => $"{kv.Key}={kv.Value}"))
             : "none";
+        var breakdown = preview.SenderBreakdown ?? [];
 
         if (_plain)
         {
@@ -1357,6 +1422,17 @@ public sealed class ConsoleUi
             _plainOut.WriteLine($"Folder:  {SanitizeForTerminal(preview.Folder)}");
             _plainOut.WriteLine($"Run ID:  {SanitizeForTerminal(preview.RunId)}");
             _plainOut.WriteLine($"Label:   {SanitizeForTerminal(preview.Label)}");
+            if (preview.UidValidityChanged)
+                _plainOut.WriteLine("Note:    UIDVALIDITY changed; messages located via X-GM-MSGID.");
+            if (breakdown.Count > 0)
+            {
+                _plainOut.WriteLine("Senders to undo:");
+                foreach (var row in breakdown)
+                {
+                    var sender = DatabaseQuery.SanitizeCompactCell(row.Sender, DatabaseQuery.MaxSenderFieldLength);
+                    _plainOut.WriteLine($"  {sender} | {row.MessageCount}");
+                }
+            }
             _plainOut.WriteLine($"To undo: {preview.ToUndoCount}");
             _plainOut.WriteLine($"Skipped: {skippedText}");
             return;
@@ -1366,8 +1442,53 @@ public sealed class ConsoleUi
         _out.MarkupLine($"[bold]Folder:[/]  {EscapeMarkup(preview.Folder)}");
         _out.MarkupLine($"[bold]Run ID:[/]  {EscapeMarkup(preview.RunId)}");
         _out.MarkupLine($"[bold]Label:[/]   [cyan]{EscapeMarkup(preview.Label)}[/]");
+        if (preview.UidValidityChanged)
+            _out.MarkupLine("[yellow]Note:[/]    UIDVALIDITY changed; messages located via X-GM-MSGID.");
+        if (breakdown.Count > 0)
+        {
+            var table = new Table
+            {
+                Title = new TableTitle("[bold]Senders to undo[/]"),
+                Border = SummaryTableBorder(_out),
+                UseSafeBorder = true,
+                BorderStyle = new Style(Color.Grey)
+            };
+            table.AddColumn(new TableColumn("Sender"));
+            table.AddColumn(new TableColumn("Messages").RightAligned());
+            foreach (var row in breakdown)
+            {
+                table.AddRow(
+                    new Markup(EscapeMarkup(row.Sender)),
+                    new Markup(Markup.Escape(row.MessageCount.ToString(CultureInfo.InvariantCulture))));
+            }
+            _out.Write(table);
+        }
         _out.MarkupLine($"[bold]To undo:[/] [bold]{preview.ToUndoCount}[/]");
         _out.MarkupLine($"[bold]Skipped:[/] [dim]{EscapeMarkup(skippedText)}[/]");
+    }
+
+    public const int MaxDisplayedJunkApprovals = 40;
+
+    public void WriteJunkApprovalPreview(IReadOnlyList<string> junkSenders)
+    {
+        var shown = Math.Min(MaxDisplayedJunkApprovals, junkSenders.Count);
+        var header = $"About to record {junkSenders.Count} human-approved junk sender(s) (bypasses statistical sender checks in --plan):";
+
+        if (_plain)
+        {
+            _plainOut.WriteLine(header);
+            for (int i = 0; i < shown; i++)
+                _plainOut.WriteLine($"  {FormatSenderForDisplay(junkSenders[i], DatabaseQuery.MaxSenderFieldLength)}");
+            if (junkSenders.Count > shown)
+                _plainOut.WriteLine($"  ... and {junkSenders.Count - shown} more sender(s).");
+            return;
+        }
+
+        _out.MarkupLine($"[yellow]{Markup.Escape(header)}[/]");
+        for (int i = 0; i < shown; i++)
+            _out.MarkupLine($"  {EscapeMarkup(FormatSenderForDisplay(junkSenders[i], DatabaseQuery.MaxSenderFieldLength))}");
+        if (junkSenders.Count > shown)
+            _out.MarkupLine($"  [dim]... and {junkSenders.Count - shown} more sender(s).[/]");
     }
 
     public void WriteConfirmationPrompt(string expectedToken)
