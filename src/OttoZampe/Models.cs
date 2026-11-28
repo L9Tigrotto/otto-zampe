@@ -137,7 +137,11 @@ public sealed record CliOptions(
     bool Evidence = false,
     int Offset = 0,
     bool Unverdicted = false,
-    bool MinCountSpecified = false)
+    bool MinCountSpecified = false,
+    string? ImportVerdictsPath = null,
+    bool DryRun = false,
+    bool Approve = false,
+    bool OverwriteHuman = false)
 {
     public const int MaxDefaultParallelism = 6;
     public const int DefaultQueryRows = 200;
@@ -200,6 +204,10 @@ public sealed record CliOptions(
         var configSpecified = false;
         var stateSpecified = false;
         var hasDisallowedAgentCommand = false;
+        string? importVerdictsPath = null;
+        var dryRun = false;
+        var approve = false;
+        var overwriteHuman = false;
         string? argError = null;
 
         for (int i = 0; i < args.Length; i++)
@@ -233,6 +241,17 @@ public sealed record CliOptions(
             {
                 stateSpecified = true;
                 argError ??= "Unknown or incomplete argument: --state";
+                continue;
+            }
+
+            if (token.StartsWith("--import-verdicts=", StringComparison.Ordinal))
+            {
+                hasDisallowedAgentCommand = true;
+                var val = token["--import-verdicts=".Length..];
+                if (val.Length == 0)
+                    argError ??= "--import-verdicts requires <file.csv>.";
+                else
+                    importVerdictsPath = val;
                 continue;
             }
 
@@ -369,11 +388,30 @@ public sealed record CliOptions(
                         argError ??= $"--rows must be an integer between 1 and {MaxQueryRows}.";
                     break;
                 case "--set-verdict" when HasValueToken(args, i + 1) && HasValueToken(args, i + 2):
+                    hasDisallowedAgentCommand = true;
                     setVerdictAddress = args[++i];
                     setVerdictValue = args[++i];
                     break;
                 case "--set-verdict":
+                    hasDisallowedAgentCommand = true;
                     argError ??= "--set-verdict requires <sender_address> and <keep|junk|unsure|mixed>.";
+                    break;
+                case "--import-verdicts" when HasValueToken(args, i + 1):
+                    hasDisallowedAgentCommand = true;
+                    importVerdictsPath = args[++i];
+                    break;
+                case "--import-verdicts":
+                    hasDisallowedAgentCommand = true;
+                    argError ??= "--import-verdicts requires <file.csv>.";
+                    break;
+                case "--dry-run":
+                    dryRun = true;
+                    break;
+                case "--approve":
+                    approve = true;
+                    break;
+                case "--overwrite-human":
+                    overwriteHuman = true;
                     break;
                 case "--note" when HasValueToken(args, i + 1):
                     note = args[++i];
@@ -442,7 +480,11 @@ public sealed record CliOptions(
             evidence,
             offset,
             unverdicted,
-            minCountSpecified);
+            minCountSpecified,
+            importVerdictsPath,
+            dryRun,
+            approve,
+            overwriteHuman);
     }
 }
 

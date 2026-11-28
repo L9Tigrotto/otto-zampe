@@ -74,7 +74,8 @@ public static class CliDispatcher
             (cli.Evidence ? 1 : 0) +
             (cli.Schema ? 1 : 0) +
             (cli.Query is not null ? 1 : 0) +
-            (cli.SetVerdictAddress is not null ? 1 : 0);
+            (cli.SetVerdictAddress is not null ? 1 : 0) +
+            (cli.ImportVerdictsPath is not null ? 1 : 0);
 
         if (agentMode)
         {
@@ -84,20 +85,22 @@ public static class CliDispatcher
                 return AgentBlockedExitCode;
             }
 
-            if (cli.Force)
-            {
-                ui.WriteError("--force is not allowed in agent mode.");
-                return AgentBlockedExitCode;
-            }
-
             if (cli.HasDisallowedAgentCommand
                 || cli.SetPasswordAccount is not null
                 || cli.DeletePasswordAccount is not null
                 || cli.ListPasswords
                 || cli.RebindCredentials
-                || cli.ListFolders)
+                || cli.ListFolders
+                || cli.SetVerdictAddress is not null
+                || cli.ImportVerdictsPath is not null)
             {
-                ui.WriteError("Command is not allowed in agent mode. Allowed: --schema, --query, --summary, --evidence, --set-verdict, --help.");
+                ui.WriteError("Command is not allowed in agent mode. Allowed: --schema, --query, --summary, --evidence, --help.");
+                return AgentBlockedExitCode;
+            }
+
+            if (cli.Force)
+            {
+                ui.WriteError("--force is not allowed in agent mode.");
                 return AgentBlockedExitCode;
             }
 
@@ -122,7 +125,7 @@ public static class CliDispatcher
 
             if (commandCount == 0)
             {
-                ui.WriteError("Scanning is not allowed in agent mode. Allowed: --schema, --query, --summary, --evidence, --set-verdict, --help.");
+                ui.WriteError("Scanning is not allowed in agent mode. Allowed: --schema, --query, --summary, --evidence, --help.");
                 return AgentBlockedExitCode;
             }
         }
@@ -142,7 +145,7 @@ public static class CliDispatcher
 
         if (commandCount > 1)
         {
-            ui.WriteError("Specify only one of --set-password, --delete-password, --list-passwords, --rebind-credentials, --list-folders, --summary, --evidence, --schema, --query, or --set-verdict.");
+            ui.WriteError("Specify only one of --set-password, --delete-password, --list-passwords, --rebind-credentials, --list-folders, --summary, --evidence, --schema, --query, --set-verdict, or --import-verdicts.");
             return 1;
         }
 
@@ -307,24 +310,55 @@ public static class CliDispatcher
             try
             {
                 var verdictSchemaLog = new StringWriter();
-                using var verdictStore = new StateStore(verdictStatePath, verdictSchemaLog, allowMigrate: !agentMode);
-                if (!agentMode)
-                {
-                    var verdictSchemaMsg = verdictSchemaLog.ToString().Trim();
-                    if (verdictSchemaMsg.Length > 0)
-                        ui.WriteInfo(verdictSchemaMsg);
-                }
+                using var verdictStore = new StateStore(verdictStatePath, verdictSchemaLog, allowMigrate: true);
+                var verdictSchemaMsg = verdictSchemaLog.ToString().Trim();
+                if (verdictSchemaMsg.Length > 0)
+                    ui.WriteInfo(verdictSchemaMsg);
 
                 var record = verdictStore.SetVerdict(
                     cli.SetVerdictAddress,
                     cli.SetVerdictValue ?? "",
                     cli.Note,
-                    source: agentMode ? "agent" : "cli",
+                    source: "cli",
                     force: cli.Force,
-                    allowForceHint: !agentMode);
+                    allowForceHint: true);
                 var echoNote = record.Note is null ? null : ConsoleUi.Truncate(record.Note, StateStore.MaxVerdictEchoNoteLength);
                 var noteSuffix = echoNote is null ? "" : $" ({echoNote})";
                 ui.WriteSuccess($"Verdict set: {record.SenderAddress} -> {record.Verdict}{noteSuffix}");
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                ui.WriteError(ex.Message, ex);
+                return 1;
+            }
+        }
+
+        if (cli.ImportVerdictsPath is not null)
+        {
+            var importStatePath = ResolveDbPath();
+            if (!File.Exists(importStatePath))
+            {
+                ui.WriteError($"Database not found: {importStatePath}");
+                return 1;
+            }
+
+            try
+            {
+                var parsedRows = VerdictImporter.ParseFile(cli.ImportVerdictsPath);
+                var importSchemaLog = new StringWriter();
+                using var importStore = new StateStore(importStatePath, importSchemaLog, allowMigrate: true);
+                var importSchemaMsg = importSchemaLog.ToString().Trim();
+                if (importSchemaMsg.Length > 0)
+                    ui.WriteInfo(importSchemaMsg);
+
+                var result = importStore.ImportVerdicts(
+                    parsedRows,
+                    approve: cli.Approve,
+                    overwriteHuman: cli.OverwriteHuman,
+                    force: cli.Force,
+                    dryRun: cli.DryRun);
+                ui.WriteVerdictImportSummary(result);
                 return 0;
             }
             catch (Exception ex)

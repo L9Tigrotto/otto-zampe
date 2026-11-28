@@ -1121,7 +1121,7 @@ public class PersistenceAndQueryTests
             Assert.Equal(futureBytesBefore, File.ReadAllBytes(futureDb));
             Assert.Equal(99L, ScalarLong(futureDb, "PRAGMA user_version;"));
 
-            // (b) Outdated v2 DB refused on read-only paths (--summary, --query) and agent --set-verdict without migrating.
+            // (b) Outdated v2 DB refused on read-only paths (--summary, --query) without migrating; agent --set-verdict refused with exit code 2.
             var v2Dir = Path.Combine(dir, "v2");
             Directory.CreateDirectory(v2Dir);
             var v2Db = Path.Combine(v2Dir, "state.db");
@@ -1150,8 +1150,8 @@ public class PersistenceAndQueryTests
             Assert.Contains("schema version", v2QryErr.ToString(), StringComparison.OrdinalIgnoreCase);
 
             var v2AgentVerErr = new StringWriter();
-            Assert.Equal(1, await CliDispatcher.RunAsync(["--set-verdict", "news@example.com", "keep"], new StringWriter(), v2AgentVerErr, agentEnv, isInputRedirected: true));
-            Assert.Contains("schema version", v2AgentVerErr.ToString(), StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(CliDispatcher.AgentBlockedExitCode, await CliDispatcher.RunAsync(["--set-verdict", "news@example.com", "keep"], new StringWriter(), v2AgentVerErr, agentEnv, isInputRedirected: true));
+            Assert.Contains("not allowed in agent mode", v2AgentVerErr.ToString(), StringComparison.OrdinalIgnoreCase);
 
             // --schema works without touching DB.
             var schemaOut = new StringWriter();
@@ -1207,21 +1207,14 @@ public class PersistenceAndQueryTests
                 return (code, o.ToString(), e.ToString());
             }
 
-            // 1) Agent --set-verdict records source='agent', approved_by NULL, sanitizes note & caps stored=200, echo=80.
+            // 1) --import-verdicts (without --approve) records source='agent', approved_by NULL, sanitizes note & caps stored=200.
             var tagA = new System.Text.Rune(0xE0041).ToString();
             var hostileLongNote = "Bad\u200B\u202E" + tagA + "\r\n" + new string('n', 250);
-            var (c1, out1, _) = await Run(["--set-verdict", "agent@ex.com", "junk", "--note", hostileLongNote], agentEnv);
+            var csv1Path = Path.Combine(dir, "batch1.csv");
+            File.WriteAllText(csv1Path, $"sender_address,verdict,note\nagent@ex.com,junk,\"{hostileLongNote}\"\n");
+            var (c1, out1, _) = await Run(["--import-verdicts", csv1Path, "--config", cfgPath], humanEnv);
             Assert.Equal(0, c1);
-
-            // Echo has sanitized note cut to 80 chars.
-            var line1 = out1.Trim();
-            Assert.StartsWith("Verdict set: agent@ex.com -> junk (", line1);
-            Assert.DoesNotContain("\u200B", line1, StringComparison.Ordinal);
-            Assert.DoesNotContain("\u202E", line1, StringComparison.Ordinal);
-            Assert.DoesNotContain(tagA, line1, StringComparison.Ordinal);
-            var echoedNote = line1[(line1.IndexOf('(') + 1)..line1.LastIndexOf(')')];
-            Assert.Equal(StateStore.MaxVerdictEchoNoteLength, echoedNote.Length);
-            Assert.EndsWith("...", echoedNote);
+            Assert.Contains("proposals", out1, StringComparison.OrdinalIgnoreCase);
 
             var q1 = DatabaseQuery.ExecuteReadOnlyQuery(dbPath, "SELECT verdict, note, source, approved_by, approved_at FROM verdicts WHERE sender_address='agent@ex.com'");
             Assert.Single(q1.Rows);
@@ -1235,19 +1228,34 @@ public class PersistenceAndQueryTests
             Assert.Null(q1.Rows[0][3]);
             Assert.Null(q1.Rows[0][4]);
 
-            // Agent can overwrite its own agent-proposed verdict.
-            var (c1b, _, _) = await Run(["--set-verdict", "agent@ex.com", "unsure", "--note", "recheck"], agentEnv);
+            // Re-importing updates an existing agent-proposed verdict.
+            var csv1bPath = Path.Combine(dir, "batch1b.csv");
+            File.WriteAllText(csv1bPath, "sender_address,verdict,note\nagent@ex.com,unsure,recheck\n");
+            var (c1b, _, _) = await Run(["--import-verdicts", csv1bPath, "--config", cfgPath], humanEnv);
             Assert.Equal(0, c1b);
 
-            // 2) Normal terminal --set-verdict records source='cli', approved_by='human', approved_at=now and can overwrite any row.
-            var (c2, out2, _) = await Run(["--set-verdict", "human@ex.com", "keep", "--note", "important", "--config", cfgPath], humanEnv);
-            Assert.Equal(0, c2);
-            Assert.Contains("Verdict set: human@ex.com -> keep (important)", out2);
+            // Agent mode rejects --set-verdict with exit code 2.
+            var (agentSvCode, _, agentSvErr) = await Run(["--set-verdict", "agent@ex.com", "junk"], agentEnv);
+            Assert.Equal(CliDispatcher.AgentBlockedExitCode, agentSvCode);
+            Assert.Contains("not allowed in agent mode", agentSvErr, StringComparison.OrdinalIgnoreCase);
 
-            var q2 = DatabaseQuery.ExecuteReadOnlyQuery(dbPath, "SELECT source, approved_by, approved_at FROM verdicts WHERE sender_address='human@ex.com'");
+            // 2) Normal terminal --set-verdict records source='cli', approved_by='human', approved_at=now, sanitizes note (stored=200, echo=80), and can overwrite any row.
+            var (c2, out2, _) = await Run(["--set-verdict", "human@ex.com", "keep", "--note", hostileLongNote, "--config", cfgPath], humanEnv);
+            Assert.Equal(0, c2);
+            var line2 = out2.Trim();
+            Assert.StartsWith("Verdict set: human@ex.com -> keep (", line2);
+            Assert.DoesNotContain("\u200B", line2, StringComparison.Ordinal);
+            Assert.DoesNotContain("\u202E", line2, StringComparison.Ordinal);
+            Assert.DoesNotContain(tagA, line2, StringComparison.Ordinal);
+            var echoedNote = line2[(line2.IndexOf('(') + 1)..line2.LastIndexOf(')')];
+            Assert.Equal(StateStore.MaxVerdictEchoNoteLength, echoedNote.Length);
+            Assert.EndsWith("...", echoedNote);
+
+            var q2 = DatabaseQuery.ExecuteReadOnlyQuery(dbPath, "SELECT source, approved_by, approved_at, note FROM verdicts WHERE sender_address='human@ex.com'");
             Assert.Equal("cli", q2.Rows[0][0]);
             Assert.Equal("human", q2.Rows[0][1]);
             Assert.NotNull(q2.Rows[0][2]);
+            Assert.Equal(StateStore.MaxVerdictNoteLength, Assert.IsType<string>(q2.Rows[0][3]).Length);
 
             // Human can overwrite an agent-proposed row -> becomes human-approved.
             var (c2b, _, _) = await Run(["--set-verdict", "agent@ex.com", "junk", "--note", "human confirmed", "--config", cfgPath], humanEnv);
@@ -1257,7 +1265,7 @@ public class PersistenceAndQueryTests
             Assert.Equal("human", q2b.Rows[0][1]);
             Assert.NotNull(q2b.Rows[0][2]);
 
-            // 3) Agent cannot overwrite: (a) source='cli' & approved_by='human', (b) source='agent' & approved_by='human', (c) source='cli' & approved_by=NULL.
+            // 3) --import-verdicts without --overwrite-human protects: (a) source='cli' & approved_by='human', (b) source='agent' & approved_by='human', (c) source='cli' & approved_by=NULL.
             using (var raw = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = dbPath, Pooling = false }.ToString()))
             {
                 raw.Open();
@@ -1269,12 +1277,20 @@ public class PersistenceAndQueryTests
                 cmd.ExecuteNonQuery();
             }
 
+            var protectedCsvPath = Path.Combine(dir, "protected.csv");
+            File.WriteAllText(protectedCsvPath, """
+                sender_address,verdict,note
+                human@ex.com,junk,try overwrite 1
+                approved@ex.com,junk,try overwrite 2
+                legacycli@ex.com,junk,try overwrite 3
+                """);
+
+            var (skipCode, skipOut, _) = await Run(["--import-verdicts", protectedCsvPath, "--config", cfgPath], humanEnv);
+            Assert.Equal(0, skipCode);
+            Assert.Contains("skipped (human-approved): 3", skipOut);
+
             foreach (var protectedAddr in new[] { "human@ex.com", "approved@ex.com", "legacycli@ex.com" })
             {
-                var (blockedCode, _, blockedErr) = await Run(["--set-verdict", protectedAddr, "junk"], agentEnv);
-                Assert.Equal(1, blockedCode);
-                Assert.Contains("Cannot overwrite", blockedErr, StringComparison.OrdinalIgnoreCase);
-
                 var check = DatabaseQuery.ExecuteReadOnlyQuery(dbPath, $"SELECT verdict FROM verdicts WHERE sender_address='{protectedAddr}'");
                 Assert.Equal("keep", check.Rows[0][0]);
             }

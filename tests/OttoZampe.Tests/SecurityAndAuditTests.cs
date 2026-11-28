@@ -390,18 +390,15 @@ public class SecurityAndAuditTests
             using (var doc = JsonDocument.Parse(qryOut))
                 Assert.True(doc.RootElement.GetProperty("untrusted_email_data").GetBoolean());
 
-            var (verdictCode, verdictOut, _) = await Run(["--set-verdict", "known@ex.com", "junk", "--note", "promo"], agentEnv);
-            Assert.Equal(0, verdictCode);
-            Assert.Contains("known@ex.com -> junk", verdictOut);
-
-            // Unknown sender rejected without --force hint; --force itself rejected in agent mode
-            var (unknownCode, _, unknownErr) = await Run(["--set-verdict", "typo@ex.com", "junk"], agentEnv);
-            Assert.Equal(1, unknownCode);
-            Assert.Contains("not found in messages", unknownErr);
-            Assert.DoesNotContain("--force", unknownErr, StringComparison.OrdinalIgnoreCase);
+            // --set-verdict and --import-verdicts are refused in agent mode with exit code 2
+            var (verdictCode, _, verdictErr) = await Run(["--set-verdict", "known@ex.com", "junk", "--note", "promo"], agentEnv);
+            Assert.Equal(CliDispatcher.AgentBlockedExitCode, verdictCode);
+            Assert.Contains("not allowed in agent mode", verdictErr, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("--schema, --query, --summary, --evidence, --help", verdictErr, StringComparison.Ordinal);
+            Assert.DoesNotContain("--set-verdict", verdictErr, StringComparison.Ordinal);
 
             var (forceCode, _, forceErr) = await Run(["--set-verdict", "typo@ex.com", "junk", "--force"], agentEnv);
-            Assert.Equal(2, forceCode);
+            Assert.Equal(CliDispatcher.AgentBlockedExitCode, forceCode);
             Assert.Contains("not allowed in agent mode", forceErr, StringComparison.OrdinalIgnoreCase);
 
             // Agent mode defaults --summary to compact and rejects table/md for summary and query
@@ -435,6 +432,12 @@ public class SecurityAndAuditTests
                 ["--rebind-credentials"],
                 ["--set-password", "personal"],
                 ["--delete-password", "personal"],
+                ["--set-verdict", "known@ex.com", "junk"],
+                ["--set-verdict", "known@ex.com"],
+                ["--import-verdicts", "batch.csv"],
+                ["--import-verdicts=batch.csv"],
+                ["--import-verdicts"],
+                ["--force"],
                 ["--config", "other.json", "--summary"],
                 ["--config=other.json", "--summary"],
                 ["--state", "other.db", "--query", "SELECT 1"],
@@ -1137,6 +1140,8 @@ public class SecurityAndAuditTests
             Assert.Equal(1, await Dispatch(["--query", "SELECT 1", "--rows", "999999"], env: agentEnv));
             Assert.Equal(CliDispatcher.AgentBlockedExitCode, await Dispatch([], env: agentEnv));
             Assert.Equal(CliDispatcher.AgentBlockedExitCode, await Dispatch(["--summary", "--format", "table"], env: agentEnv));
+            Assert.Equal(CliDispatcher.AgentBlockedExitCode, await Dispatch(["--set-verdict", "a@ex.com", "keep"], env: agentEnv));
+            Assert.Equal(CliDispatcher.AgentBlockedExitCode, await Dispatch(["--import-verdicts", "batch.csv"], env: agentEnv));
         }
         finally
         {

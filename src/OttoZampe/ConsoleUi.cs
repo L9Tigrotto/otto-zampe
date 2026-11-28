@@ -541,7 +541,8 @@ public sealed class ConsoleUi
             _plainOut.WriteLine("  dotnet run -- --schema");
             _plainOut.WriteLine("  dotnet run -- --query \"SELECT ...\" [--config accounts.json] [--rows 200] [--format compact|json|table] [--plain]");
             _plainOut.WriteLine("  dotnet run -- --set-verdict <sender_address> <keep|junk|unsure|mixed> [--note \"text\"] [--force] [--config accounts.json] [--plain]");
-            _plainOut.WriteLine("  dotnet run -- --agent <command> (or OTTOZAMPE_AGENT=1; allows --schema, --query, --summary, --evidence, --set-verdict, --help)");
+            _plainOut.WriteLine("  dotnet run -- --import-verdicts <file.csv> [--dry-run] [--approve] [--overwrite-human] [--force] [--config accounts.json] [--plain]");
+            _plainOut.WriteLine("  dotnet run -- --agent <command> (or OTTOZAMPE_AGENT=1; allows --schema, --query, --summary, --evidence, --help)");
             _plainOut.WriteLine("  dotnet run -- --set-password <account> [--config accounts.json] [--plain]");
             _plainOut.WriteLine("  dotnet run -- --delete-password <account> [--plain]");
             _plainOut.WriteLine("  dotnet run -- --list-passwords [--config accounts.json] [--plain]");
@@ -559,7 +560,8 @@ public sealed class ConsoleUi
             "  dotnet run -- --schema\n" +
             "  dotnet run -- --query \"SELECT ...\" [[--config accounts.json]] [[--rows 200]] [[--format compact|json|table]] [[--plain]]\n" +
             "  dotnet run -- --set-verdict <sender_address> <keep|junk|unsure|mixed> [[--note \"text\"]] [[--force]] [[--config accounts.json]] [[--plain]]\n" +
-            "  dotnet run -- --agent <command> (or OTTOZAMPE_AGENT=1; allows --schema, --query, --summary, --evidence, --set-verdict, --help)\n" +
+            "  dotnet run -- --import-verdicts <file.csv> [[--dry-run]] [[--approve]] [[--overwrite-human]] [[--force]] [[--config accounts.json]] [[--plain]]\n" +
+            "  dotnet run -- --agent <command> (or OTTOZAMPE_AGENT=1; allows --schema, --query, --summary, --evidence, --help)\n" +
             "  dotnet run -- --set-password <account> [[--config accounts.json]] [[--plain]]\n" +
             "  dotnet run -- --delete-password <account> [[--plain]]\n" +
             "  dotnet run -- --list-passwords [[--config accounts.json]] [[--plain]]\n" +
@@ -1108,6 +1110,94 @@ public sealed class ConsoleUi
         _out.Write(table);
         if (result.Truncated)
             _out.MarkupLine($"[yellow]truncated at {result.RowCap} rows[/]");
+    }
+
+    public void WriteVerdictImportSummary(VerdictImportResult result)
+    {
+        var modeNote = (result.DryRun, result.Approved) switch
+        {
+            (true, true) => "Dry run (no changes written): would record rows as human-approved (source='cli', approved_by='human').",
+            (true, false) => "Dry run (no changes written): would record rows as assistant proposals (source='agent', approved_by=NULL).",
+            (false, true) => "Recorded as human-approved decisions (source='cli', approved_by='human').",
+            (false, false) => "Recorded as assistant proposals (source='agent', approved_by=NULL)."
+        };
+
+        var shownRejections = Math.Min(VerdictImporter.MaxDisplayedRejections, result.Rejected.Count);
+
+        if (_plain)
+        {
+            _plainOut.WriteLine(modeNote);
+            _plainOut.WriteLine("Verdict import summary:");
+            _plainOut.WriteLine($"  keep:    {result.KeepCount}");
+            _plainOut.WriteLine($"  junk:    {result.JunkCount}");
+            _plainOut.WriteLine($"  mixed:   {result.MixedCount}");
+            _plainOut.WriteLine($"  unsure:  {result.UnsureCount}");
+            _plainOut.WriteLine($"  imported:                 {result.ImportedCount}");
+            _plainOut.WriteLine($"  skipped (human-approved): {result.SkippedHumanApprovedCount}");
+            _plainOut.WriteLine($"  rejected:                 {result.Rejected.Count}");
+
+            if (result.SkippedHumanApprovedCount > 0 && !result.OverwriteHuman)
+                _plainOut.WriteLine("Note: pass --overwrite-human to replace existing human-approved verdicts.");
+
+            if (shownRejections > 0)
+            {
+                _plainOut.WriteLine(result.Rejected.Count > shownRejections
+                    ? $"Rejected rows (first {shownRejections} of {result.Rejected.Count}):"
+                    : "Rejected rows:");
+                for (int i = 0; i < shownRejections; i++)
+                {
+                    var r = result.Rejected[i];
+                    _plainOut.WriteLine($"  line {r.LineNumber}: {SanitizeForTerminal(r.Reason)}");
+                }
+
+                if (result.Rejected.Count > shownRejections)
+                    _plainOut.WriteLine($"  ... and {result.Rejected.Count - shownRejections} more rejected row(s).");
+            }
+
+            return;
+        }
+
+        _out.MarkupLine(result.DryRun
+            ? $"[yellow]{Markup.Escape(modeNote)}[/]"
+            : $"[green]{Markup.Escape(modeNote)}[/]");
+
+        var table = new Table
+        {
+            Title = new TableTitle("[bold]Verdict Import Summary[/]"),
+            Border = SummaryTableBorder(_out),
+            UseSafeBorder = true,
+            BorderStyle = new Style(Color.Grey)
+        };
+        table.AddColumn(new TableColumn("Metric"));
+        table.AddColumn(new TableColumn("Count").RightAligned());
+
+        table.AddRow(new Markup("[green]keep[/]"), new Text(result.KeepCount.ToString(CultureInfo.InvariantCulture)));
+        table.AddRow(new Markup("[red]junk[/]"), new Text(result.JunkCount.ToString(CultureInfo.InvariantCulture)));
+        table.AddRow(new Markup("[cyan]mixed[/]"), new Text(result.MixedCount.ToString(CultureInfo.InvariantCulture)));
+        table.AddRow(new Markup("[yellow]unsure[/]"), new Text(result.UnsureCount.ToString(CultureInfo.InvariantCulture)));
+        table.AddRow(new Markup("[bold]Imported[/]"), new Text(result.ImportedCount.ToString(CultureInfo.InvariantCulture)));
+        table.AddRow(new Text("Skipped (human-approved)"), new Text(result.SkippedHumanApprovedCount.ToString(CultureInfo.InvariantCulture)));
+        table.AddRow(new Text("Rejected"), new Text(result.Rejected.Count.ToString(CultureInfo.InvariantCulture)));
+        _out.Write(table);
+
+        if (result.SkippedHumanApprovedCount > 0 && !result.OverwriteHuman)
+            _out.MarkupLine("[dim]Note: pass --overwrite-human to replace existing human-approved verdicts.[/]");
+
+        if (shownRejections > 0)
+        {
+            var header = result.Rejected.Count > shownRejections
+                ? $"Rejected rows (first {shownRejections} of {result.Rejected.Count}):"
+                : "Rejected rows:";
+            _out.MarkupLine($"[yellow]{Markup.Escape(header)}[/]");
+            for (int i = 0; i < shownRejections; i++)
+            {
+                var r = result.Rejected[i];
+                _out.MarkupLine($"  [dim]line {r.LineNumber}:[/] {EscapeMarkup(r.Reason)}");
+            }
+
+            if (result.Rejected.Count > shownRejections)
+                _out.MarkupLine($"  [dim]... and {result.Rejected.Count - shownRejections} more rejected row(s).[/]");
+        }
     }
 
     // Immutable snapshot swapped atomically on ProgressTask.Tag so the render thread never sees torn state.

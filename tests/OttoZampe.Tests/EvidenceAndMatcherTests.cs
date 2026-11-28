@@ -396,10 +396,16 @@ public class EvidenceAndMatcherTests
             Assert.NotNull(CliOptions.Parse(["--evidence", "--offset", "-1"]).Error);
             Assert.NotNull(CliOptions.Parse(["--evidence", "--unverdicted", "--verdict", "mixed"]).Error);
 
-            // Set 'mixed' verdict in agent mode, then filter with --summary --verdict mixed and --evidence --verdict mixed
-            var (svCode, svOut, _) = await Run(["--set-verdict", "store@example.com", "mixed", "--note", "promo plus password notice"], agentEnv);
-            Assert.Equal(0, svCode);
-            Assert.Contains("store@example.com -> mixed", svOut);
+            // Agent mode rejects --set-verdict; import 'mixed' proposal via human --import-verdicts, then filter in agent mode
+            var (svAgentCode, _, svAgentErr) = await Run(["--set-verdict", "store@example.com", "mixed", "--note", "promo plus password notice"], agentEnv);
+            Assert.Equal(CliDispatcher.AgentBlockedExitCode, svAgentCode);
+            Assert.Contains("not allowed in agent mode", svAgentErr, StringComparison.OrdinalIgnoreCase);
+
+            var csvPath = Path.Combine(dir, "mixed.csv");
+            File.WriteAllText(csvPath, "sender_address,verdict,note\nstore@example.com,mixed,promo plus password notice\n");
+            var (impCode, impOut, _) = await Run(["--import-verdicts", csvPath, "--config", cfgPath], humanEnv);
+            Assert.Equal(0, impCode);
+            Assert.Contains("mixed:   1", impOut);
 
             var (sumMixedCode, sumMixedOut, _) = await Run(["--summary", "--verdict", "mixed"], agentEnv);
             Assert.Equal(0, sumMixedCode);
@@ -521,8 +527,8 @@ public class EvidenceAndMatcherTests
             Assert.Contains("schema version", evErr.ToString(), StringComparison.OrdinalIgnoreCase);
 
             var svErr = new StringWriter();
-            Assert.Equal(1, await CliDispatcher.RunAsync(["--set-verdict", "shop@example.com", "mixed"], new StringWriter(), svErr, agentEnv, isInputRedirected: true));
-            Assert.Contains("schema version", svErr.ToString(), StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(CliDispatcher.AgentBlockedExitCode, await CliDispatcher.RunAsync(["--set-verdict", "shop@example.com", "mixed"], new StringWriter(), svErr, agentEnv, isInputRedirected: true));
+            Assert.Contains("not allowed in agent mode", svErr.ToString(), StringComparison.OrdinalIgnoreCase);
 
             SqliteConnection.ClearAllPools();
             Assert.Equal(bytesBefore, File.ReadAllBytes(dbPath));

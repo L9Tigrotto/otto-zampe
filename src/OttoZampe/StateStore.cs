@@ -87,7 +87,7 @@ public sealed class StateStore : IDisposable
         if (!allowMigrate && schemaVersion != CurrentSchemaVersion)
         {
             throw new InvalidOperationException(
-                $"Database schema version ({schemaVersion}) is not current (expected {CurrentSchemaVersion}). Run a scan or non-agent --set-verdict to migrate state.db.");
+                $"Database schema version ({schemaVersion}) is not current (expected {CurrentSchemaVersion}). Run a scan, --set-verdict, or --import-verdicts to migrate state.db.");
         }
     }
 
@@ -539,6 +539,175 @@ public sealed class StateStore : IDisposable
         }
     }
 
+    private static bool IsProtectedHumanVerdict(string? source, string? approvedBy) =>
+        string.Equals(source, "cli", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(approvedBy, "human", StringComparison.OrdinalIgnoreCase);
+
+    public VerdictImportResult ImportVerdicts(
+        IReadOnlyList<VerdictCsvRow> rows,
+        bool approve = false,
+        bool overwriteHuman = false,
+        bool force = false,
+        bool dryRun = false,
+        DateTimeOffset? decidedAt = null)
+    {
+        var decidedAtUtc = (decidedAt ?? DateTimeOffset.UtcNow).ToUniversalTime()
+            .ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
+        var source = approve ? "cli" : "agent";
+        var approvedBy = approve ? "human" : null;
+        var approvedAt = approve ? decidedAtUtc : null;
+
+        int importedCount = 0;
+        int keepCount = 0;
+        int junkCount = 0;
+        int mixedCount = 0;
+        int unsureCount = 0;
+        int skippedHumanApproved = 0;
+        var rejected = new List<VerdictImportRejection>();
+
+        lock (_sync)
+        {
+            using var tx = _connection.BeginTransaction();
+            try
+            {
+                var humanApprovedSenders = new HashSet<string>(StringComparer.Ordinal);
+                if (!overwriteHuman)
+                {
+                    using var existingCmd = _connection.CreateCommand();
+                    existingCmd.Transaction = tx;
+                    existingCmd.CommandText = "SELECT sender_address, source, approved_by FROM verdicts;";
+                    using var reader = existingCmd.ExecuteReader();
+                    while (reader.Read())
+                    {
+                        var existingSource = reader.IsDBNull(1) ? null : reader.GetString(1);
+                        var existingApprovedBy = reader.IsDBNull(2) ? null : reader.GetString(2);
+                        if (IsProtectedHumanVerdict(existingSource, existingApprovedBy))
+                            humanApprovedSenders.Add(NormalizeSenderAddress(reader.GetString(0)));
+                    }
+                }
+
+                using var existsCmd = _connection.CreateCommand();
+                existsCmd.Transaction = tx;
+                existsCmd.CommandText = "SELECT 1 FROM messages WHERE sender_address = $sender_address LIMIT 1;";
+                var pExistsSender = existsCmd.Parameters.Add("$sender_address", SqliteType.Text);
+
+                using var upsertCmd = _connection.CreateCommand();
+                upsertCmd.Transaction = tx;
+                upsertCmd.CommandText = """
+                    INSERT INTO verdicts (sender_address, verdict, note, decided_at, source, approved_by, approved_at)
+                    VALUES ($sender_address, $verdict, $note, $decided_at, $source, $approved_by, $approved_at)
+                    ON CONFLICT(sender_address) DO UPDATE SET
+                        verdict = excluded.verdict,
+                        note = excluded.note,
+                        decided_at = excluded.decided_at,
+                        source = excluded.source,
+                        approved_by = excluded.approved_by,
+                        approved_at = excluded.approved_at;
+                    """;
+                var pSender = upsertCmd.Parameters.Add("$sender_address", SqliteType.Text);
+                var pVerdict = upsertCmd.Parameters.Add("$verdict", SqliteType.Text);
+                var pNote = upsertCmd.Parameters.Add("$note", SqliteType.Text);
+                var pDecidedAt = upsertCmd.Parameters.Add("$decided_at", SqliteType.Text);
+                var pSource = upsertCmd.Parameters.Add("$source", SqliteType.Text);
+                var pApprovedBy = upsertCmd.Parameters.Add("$approved_by", SqliteType.Text);
+                var pApprovedAt = upsertCmd.Parameters.Add("$approved_at", SqliteType.Text);
+
+                pDecidedAt.Value = decidedAtUtc;
+                pSource.Value = source;
+                pApprovedBy.Value = (object?)approvedBy ?? DBNull.Value;
+                pApprovedAt.Value = (object?)approvedAt ?? DBNull.Value;
+
+                foreach (var row in rows)
+                {
+                    if (row.ParseError is not null)
+                    {
+                        rejected.Add(new VerdictImportRejection(row.LineNumber, row.ParseError));
+                        continue;
+                    }
+
+                    var normalizedAddress = NormalizeSenderAddress(row.RawSender);
+                    if (normalizedAddress.Length == 0)
+                    {
+                        rejected.Add(new VerdictImportRejection(row.LineNumber, "empty sender_address"));
+                        continue;
+                    }
+
+                    var normalizedVerdict = row.RawVerdict.Trim().ToLowerInvariant();
+                    if (!IsValidVerdict(normalizedVerdict))
+                    {
+                        var cleanRaw = ConsoleUi.SanitizeForTerminal(row.RawVerdict);
+                        rejected.Add(new VerdictImportRejection(
+                            row.LineNumber,
+                            $"invalid verdict '{cleanRaw}' (use keep, junk, mixed, or unsure)"));
+                        continue;
+                    }
+
+                    if (!force)
+                    {
+                        pExistsSender.Value = normalizedAddress;
+                        if (existsCmd.ExecuteScalar() is null)
+                        {
+                            rejected.Add(new VerdictImportRejection(
+                                row.LineNumber,
+                                $"sender '{normalizedAddress}' not found in messages (pass --force to import anyway)"));
+                            continue;
+                        }
+                    }
+
+                    if (!overwriteHuman && humanApprovedSenders.Contains(normalizedAddress))
+                    {
+                        skippedHumanApproved++;
+                        continue;
+                    }
+
+                    var sanitizedNote = ConsoleUi.SanitizeForTerminal(row.RawNote);
+                    var normalizedNote = sanitizedNote.Length == 0
+                        ? null
+                        : ConsoleUi.Truncate(sanitizedNote, MaxVerdictNoteLength);
+
+                    if (!dryRun)
+                    {
+                        pSender.Value = normalizedAddress;
+                        pVerdict.Value = normalizedVerdict;
+                        pNote.Value = (object?)normalizedNote ?? DBNull.Value;
+                        upsertCmd.ExecuteNonQuery();
+                    }
+
+                    importedCount++;
+                    switch (normalizedVerdict)
+                    {
+                        case "keep": keepCount++; break;
+                        case "junk": junkCount++; break;
+                        case "mixed": mixedCount++; break;
+                        case "unsure": unsureCount++; break;
+                    }
+                }
+
+                if (!dryRun)
+                    tx.Commit();
+                else
+                    tx.Rollback();
+            }
+            catch
+            {
+                tx.Rollback();
+                throw;
+            }
+        }
+
+        return new VerdictImportResult(
+            ImportedCount: importedCount,
+            KeepCount: keepCount,
+            JunkCount: junkCount,
+            MixedCount: mixedCount,
+            UnsureCount: unsureCount,
+            SkippedHumanApprovedCount: skippedHumanApproved,
+            Rejected: rejected,
+            Approved: approve,
+            DryRun: dryRun,
+            OverwriteHuman: overwriteHuman);
+    }
+
     public VerdictRecord SetVerdict(
         string senderAddress,
         string verdict,
@@ -600,8 +769,7 @@ public sealed class StateStore : IDisposable
                     {
                         var existingSource = reader.IsDBNull(0) ? null : reader.GetString(0);
                         var existingApprovedBy = reader.IsDBNull(1) ? null : reader.GetString(1);
-                        if (string.Equals(existingSource, "cli", StringComparison.OrdinalIgnoreCase)
-                            || string.Equals(existingApprovedBy, "human", StringComparison.OrdinalIgnoreCase))
+                        if (IsProtectedHumanVerdict(existingSource, existingApprovedBy))
                         {
                             throw new InvalidOperationException(
                                 $"Cannot overwrite human-approved verdict for '{normalizedAddress}' in agent mode.");

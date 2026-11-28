@@ -805,8 +805,8 @@ public static class DatabaseQuery
           verdict              TEXT NOT NULL     One of: keep, junk, unsure, mixed
           note                 TEXT              Optional sanitized rationale (max 200 chars), nullable
           decided_at           TEXT NOT NULL     ISO-8601 UTC timestamp when recorded
-          source               TEXT NOT NULL     Origin of verdict: 'cli' (terminal) or 'agent' (agent mode)
-          approved_by          TEXT              'human' when set/approved from terminal, else NULL (agent-proposed)
+          source               TEXT NOT NULL     Origin of verdict: 'cli' (human decision) or 'agent' (imported assistant proposal)
+          approved_by          TEXT              'human' when set via --set-verdict or --import-verdicts --approve, else NULL
           approved_at          TEXT              ISO-8601 UTC timestamp when human-approved, else NULL
 
         TABLE folder_state (PRIMARY KEY: account, folder)
