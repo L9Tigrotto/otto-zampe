@@ -572,7 +572,7 @@ public class VerdictImportTests
                 Assert.Contains("junk40@ex.com", outBad);
                 Assert.DoesNotContain("junk41@ex.com", outBad);
                 Assert.Contains("and 5 more", outBad);
-                Assert.Contains("Aborted", outBad);
+                Assert.Contains("Aborted", errBad);
                 Assert.Equal(0L, ScalarLong(dbPath, "SELECT COUNT(*) FROM verdicts;"));
             }
 
@@ -607,7 +607,7 @@ public class VerdictImportTests
                 isInputRedirected: false, isOutputRedirected: false, stdin: "YES\n");
             Assert.Equal(1, cJunkAbort);
             Assert.Contains("badjunk@ex.com", outJunkAbort);
-            Assert.Contains("Aborted", outJunkAbort);
+            Assert.Contains("Aborted", errJunkAbort);
             Assert.Equal(0L, ScalarLong(dbPath, "SELECT COUNT(*) FROM verdicts WHERE sender_address = 'badjunk@ex.com';"));
 
             var (cJunkOk, outJunkOk, _) = await RunCli(

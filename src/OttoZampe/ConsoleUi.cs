@@ -407,11 +407,11 @@ public sealed class ConsoleUi
         var clean = SanitizeForTerminal(message);
         if (_plain)
         {
-            _plainOut.WriteLine($"Warning: {clean}");
+            _plainErr.WriteLine($"Warning: {clean}");
             return;
         }
 
-        _out.MarkupLine($"[yellow]Warning:[/] {Markup.Escape(clean)}");
+        _err.MarkupLine($"[yellow]Warning:[/] {Markup.Escape(clean)}");
     }
 
     public void WriteSuccess(string message)
@@ -750,7 +750,8 @@ public sealed class ConsoleUi
         if (string.Equals(clean, "no new messages", StringComparison.OrdinalIgnoreCase)
             || string.Equals(clean, "empty", StringComparison.OrdinalIgnoreCase)
             || string.Equals(clean, "no prior state", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(clean, "no messages", StringComparison.OrdinalIgnoreCase))
+            || string.Equals(clean, "no messages", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(clean, "prune skipped", StringComparison.OrdinalIgnoreCase))
             return (ProgressStatusKind.Skipped, clean.ToLowerInvariant());
 
         return (fetchedMessages ? ProgressStatusKind.Done : ProgressStatusKind.Skipped, Truncate(clean, ProgressStatusWidth));

@@ -483,7 +483,7 @@ public static class CliDispatcher
 
                 var planSchemaMsg = planSchemaLog.ToString().Trim();
                 if (planSchemaMsg.Length > 0)
-                    ui.WriteInfo(planSchemaMsg);
+                    ui.WriteWarning(planSchemaMsg);
 
                 switch (format)
                 {
@@ -888,8 +888,6 @@ public static class CliDispatcher
             if (!TryLoadAccounts(cli.ConfigPath, ui, out var configuredAccounts))
                 return 1;
 
-            WarnIfNonDefaultConfig(cli.ConfigPath, configuredAccounts, ui);
-
             try
             {
                 var pendingRebinds = new List<(AccountConfig Account, string Normalized, string? OldBinding, string NewBinding)>();
@@ -955,8 +953,6 @@ public static class CliDispatcher
             }
             accounts = filtered;
         }
-
-        WarnIfNonDefaultConfig(cli.ConfigPath, accounts, ui);
 
         if (cli.ListFolders)
         {
@@ -1161,17 +1157,17 @@ public static class CliDispatcher
     private static void WarnIgnoredCommandFlags(CliOptions cli, ConsoleUi ui)
     {
         if (cli.SenderFilter is not null && cli.ApplyPlanId is null)
-            ui.WriteWarning("Warning: --sender is ignored by this command (applies only to --apply).");
+            ui.WriteWarning("--sender is ignored by this command (applies only to --apply).");
         if (cli.Approve && cli.ImportVerdictsPath is null)
-            ui.WriteWarning("Warning: --approve is ignored by this command (applies only to --import-verdicts).");
+            ui.WriteWarning("--approve is ignored by this command (applies only to --import-verdicts).");
         if (cli.OverwriteHuman && cli.ImportVerdictsPath is null)
-            ui.WriteWarning("Warning: --overwrite-human is ignored by this command (applies only to --import-verdicts).");
+            ui.WriteWarning("--overwrite-human is ignored by this command (applies only to --import-verdicts).");
         if (cli.DryRun && cli.ImportVerdictsPath is null && cli.ApplyPlanId is null)
-            ui.WriteWarning("Warning: --dry-run is ignored by this command (applies only to --import-verdicts and --apply).");
+            ui.WriteWarning("--dry-run is ignored by this command (applies only to --import-verdicts and --apply).");
         if (cli.AllowIncompleteBackfill && !cli.Plan)
-            ui.WriteWarning("Warning: --allow-incomplete-backfill is ignored by this command (applies only to --plan).");
+            ui.WriteWarning("--allow-incomplete-backfill is ignored by this command (applies only to --plan).");
         if (cli.ThoroughThreads && cli.ApplyPlanId is null)
-            ui.WriteWarning("Warning: --thorough-threads is ignored by this command (applies only to --apply).");
+            ui.WriteWarning("--thorough-threads is ignored by this command (applies only to --apply).");
     }
 
     private static ConsoleUi CreatePlainUi(TextWriter outWriter, TextWriter errWriter, bool verbose)
@@ -1218,6 +1214,7 @@ public static class CliDispatcher
         try
         {
             accounts = ConfigLoader.Load(path);
+            WarnIfNonDefaultConfig(path, accounts, ui);
             return true;
         }
         catch (Exception ex)

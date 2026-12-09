@@ -2118,17 +2118,23 @@ public class CleanupTests
             var missingRes = resolver.Resolve("personal", "gmail", "imap.gmail.com|993|me@gmail.com");
             Assert.Contains("dotnet run --project src/OttoZampe -- --set-password", missingRes.ErrorMessage!);
 
-            // Ignored flags warn clearly (e.g. --sender, --approve, --overwrite-human, --dry-run on --plan).
+            // Ignored flags warn clearly on stderr (without doubling "Warning:") and keep --format json stdout valid.
             var planOut = new StringWriter();
             var planErr = new StringWriter();
             var planCode = await CliDispatcher.RunAsync(
                 ["--plan", "--sender", "x@y.com", "--approve", "--overwrite-human", "--dry-run", "--format", "json", "--config", cfgPath],
                 planOut, planErr, _ => null, isInputRedirected: true, isOutputRedirected: true, clock: () => NowUtc);
             Assert.Equal(0, planCode);
-            Assert.Contains("Warning: --sender is ignored", planOut.ToString());
-            Assert.Contains("Warning: --approve is ignored", planOut.ToString());
-            Assert.Contains("Warning: --overwrite-human is ignored", planOut.ToString());
-            Assert.Contains("Warning: --dry-run is ignored", planOut.ToString());
+            Assert.Contains("Warning: --sender is ignored", planErr.ToString());
+            Assert.Contains("Warning: --approve is ignored", planErr.ToString());
+            Assert.Contains("Warning: --overwrite-human is ignored", planErr.ToString());
+            Assert.Contains("Warning: --dry-run is ignored", planErr.ToString());
+            Assert.DoesNotContain("Warning: Warning:", planErr.ToString());
+            using (var planDoc = JsonDocument.Parse(planOut.ToString()))
+                Assert.True(planDoc.RootElement.TryGetProperty("accounts", out _));
+
+            // "prune skipped" renders as Skipped (yellow) even when new messages were fetched.
+            Assert.Equal((ProgressStatusKind.Skipped, "prune skipped"), ConsoleUi.NormalizeFinishedStatus("prune skipped", fetchedMessages: true));
 
             // Apply undo hint quotes account name with spaces and points at the running build's OttoZampe.dll.
             var plan = CleanupPlanner.CreatePlan(dbPath, CleanupPolicy.Default, new PlanOptions(), NowUtc);
@@ -2683,21 +2689,26 @@ public class CleanupTests
             Assert.Equal(order.OrderBy(i => i), order);
             Assert.DoesNotContain('\u001b', text);
 
-            // Old plan through the CLI: the slow-path notice is printed once as a warning.
+            // Old plan through the CLI: the slow-path notice is printed once as a warning on stderr.
             ExecSql(dbPath, "UPDATE plan_messages SET snapshot_last_uid = NULL;");
             var legacyOut = new StringWriter();
+            var legacyErr = new StringWriter();
             Assert.Equal(0, await CliDispatcher.RunAsync(
                 ["--apply", planId, "--account", "personal", "--dry-run", "--plain", "--config", cfgPath],
-                legacyOut, new StringWriter(), _ => null,
+                legacyOut, legacyErr, _ => null,
                 isInputRedirected: false, isOutputRedirected: false,
                 credentialStore: credStore, clock: () => NowUtc,
                 labelerFactory: (_, _) => fake, batchDelay: TimeSpan.Zero));
-            Assert.Single(Regex.Matches(legacyOut.ToString(), Regex.Escape("Warning: " + CleanupRunner.SlowThreadCheckNotice)));
+            Assert.Single(Regex.Matches(legacyErr.ToString(), Regex.Escape("Warning: " + CleanupRunner.SlowThreadCheckNotice)));
+            Assert.Contains("Using non-default config", legacyErr.ToString());
+            Assert.Contains("imap.gmail.com:993", legacyErr.ToString());
 
-            // --thorough-threads is ignored (with a warning) outside --apply.
+            // --thorough-threads is ignored (with a warning on stderr) outside --apply.
             var hintOut = new StringWriter();
-            await CliDispatcher.RunAsync(["--schema", "--thorough-threads"], hintOut, new StringWriter(), _ => null, isInputRedirected: true);
-            Assert.Contains("--thorough-threads is ignored", hintOut.ToString());
+            var hintErr = new StringWriter();
+            await CliDispatcher.RunAsync(["--schema", "--thorough-threads"], hintOut, hintErr, _ => null, isInputRedirected: true);
+            Assert.Contains("--thorough-threads is ignored", hintErr.ToString());
+            Assert.DoesNotContain("Warning: Warning:", hintErr.ToString());
 
             // Hostile folder names in progress lines: plain strips control chars, rich escapes markup instead of interpreting it.
             const string hostile = "Opened [red]x[/] \u001b[31mEVIL\u0007";
@@ -2780,7 +2791,8 @@ public class CleanupTests
                 stdin: probe, labelerFactory: (_, _) => fake, batchDelay: TimeSpan.Zero, consoleUi: ui);
 
             Assert.Equal(0, code);
-            Assert.Equal(string.Empty, errW.ToString());
+            Assert.Contains("Using non-default config", StripAnsi(errW.ToString()));
+            Assert.DoesNotContain("Errors", StripAnsi(errW.ToString()));
             Assert.False(probe.LiveDisplayActiveAtPrompt);
             Assert.False(ui.IsLiveDisplayActive);
 
@@ -2867,8 +2879,9 @@ public class CleanupTests
                 labelerFactory: (_, _) => fake, batchDelay: TimeSpan.Zero, consoleUi: ui));
             Assert.False(ui.IsLiveDisplayActive);
             var text = StripAnsi(outW.ToString());
-            Assert.Contains("Warning:", text);
-            Assert.Contains("no scan snapshot", text);
+            var errText = StripAnsi(errW.ToString());
+            Assert.Contains("Warning:", errText);
+            Assert.Contains("no scan snapshot", errText);
             Assert.Contains("3 searched", text);
             Assert.Contains("otto-zampe (apply, dry run)", text);
             Assert.Contains("Dry run complete", text);
