@@ -142,7 +142,7 @@ public sealed partial class ConsoleUi
             .ToList();
     }
 
-    public static string FormatBackfillProgressLine(FolderProgress progress) =>
+    public static string FormatFolderProgressLine(FolderProgress progress) =>
         $"[{TerminalText.SanitizeForTerminal(progress.Account)}/{TerminalText.SanitizeForTerminal(progress.Folder)}] scanned {progress.ScannedApprox} of {progress.TotalMessages}";
 
     public static string FormatElapsed(TimeSpan elapsed) =>

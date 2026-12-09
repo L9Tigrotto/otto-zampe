@@ -767,7 +767,7 @@ public class SecurityAndAuditTests
             Out = new AnsiConsoleOutput(scanPlainOut)
         });
         new ConsoleUi(plainConsole, plainConsole, plain: true, plainOut: scanPlainOut)
-            .WriteSummary(groups, totalMessages: 1, backfill: false, []);
+            .WriteScanSummary(groups, totalMessages: 1, backfill: false, []);
         var scanPlainLines = scanPlainOut.ToString().Split('\n').Select(l => l.TrimEnd('\r')).ToArray();
         Assert.Equal(TerminalText.UntrustedCompactHeader, scanPlainLines[0]);
         var scanRowLine = Assert.Single(scanPlainLines, l => l.Contains("unsub:yes"));
@@ -785,7 +785,7 @@ public class SecurityAndAuditTests
         });
         scanRichConsole.Profile.Width = 160;
         new ConsoleUi(scanRichConsole, scanRichConsole, plain: false)
-            .WriteSummary(groups, totalMessages: 1, backfill: false, []);
+            .WriteScanSummary(groups, totalMessages: 1, backfill: false, []);
         Assert.StartsWith(TerminalText.UntrustedCompactHeader, scanRichOut.ToString().TrimStart());
 
         // Generated report file in reports/ has notice at top, neutralized pipes/newlines, and 120-char subject cap.

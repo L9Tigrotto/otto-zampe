@@ -1652,7 +1652,7 @@ public class ScanTests
             Out = new AnsiConsoleOutput(plainOut)
         });
         var plainUi = new ConsoleUi(dummyConsole, dummyConsole, plain: true, plainOut: plainOut);
-        plainUi.WriteSummary(groups, kept.Count, backfill: false, [], skippedConversations: skipped);
+        plainUi.WriteScanSummary(groups, kept.Count, backfill: false, [], skippedConversations: skipped);
         Assert.Contains("6 conversation message(s) skipped", plainOut.ToString());
 
         var richOut = new StringWriter();
@@ -1665,7 +1665,7 @@ public class ScanTests
         });
         richConsole.Profile.Width = 120;
         var richUi = new ConsoleUi(richConsole, richConsole, plain: false);
-        richUi.WriteSummary(groups, kept.Count, backfill: false, [], skippedConversations: skipped);
+        richUi.WriteScanSummary(groups, kept.Count, backfill: false, [], skippedConversations: skipped);
         Assert.Contains("6 conversation message(s) skipped", richOut.ToString());
     }
 

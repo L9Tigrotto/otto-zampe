@@ -117,7 +117,7 @@ public class ConsoleUiTests
         };
 
         ui.WriteHeader(accounts, backfill: true);
-        ui.WriteSummary(groups, totalMessages: 45, backfill: true, progress);
+        ui.WriteScanSummary(groups, totalMessages: 45, backfill: true, progress);
         ui.WritePasswordList([("acc[1]", true), ("other", false)]);
         ui.WriteFooter(@"C:\reports\2026-11-27.md", TimeSpan.FromSeconds(12.34));
 
@@ -195,7 +195,7 @@ public class ConsoleUiTests
             return Task.CompletedTask;
         });
 
-        ui.WriteSummary(
+        ui.WriteScanSummary(
             [new SenderGroup("news@example.com", 5, true, ["Weekly"], [])],
             totalMessages: 5,
             backfill: false,

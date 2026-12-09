@@ -632,7 +632,7 @@ public class SchemaMigrationTests
         using (var store = new StateStore(dbPath, log, allowMigrate: true))
         {
             // Verify actions now accepts 'pending' status.
-            store.RecordAppliedActions([new CleanupActionRecord("r-new", "p-old", "personal", AllFolder, 55, 2, "gm:1002", "OttoZampe/junk-20261127-1200", "2026-11-27T12:00:00Z", "pending")]);
+            store.RecordPendingActions([new CleanupActionRecord("r-new", "p-old", "personal", AllFolder, 55, 2, "gm:1002", "OttoZampe/junk-20261127-1200", "2026-11-27T12:00:00Z", "pending")]);
 
             // Verify scoped PropagateConversationThreads works in both directions across batches.
             store.ApplyUpdates(

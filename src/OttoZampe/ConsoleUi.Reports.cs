@@ -6,7 +6,7 @@ namespace OttoZampe;
 
 public sealed partial class ConsoleUi
 {
-    public void WriteSummary(
+    public void WriteScanSummary(
         IReadOnlyList<SenderGroup> groups,
         int totalMessages,
         bool backfill,
@@ -40,7 +40,7 @@ public sealed partial class ConsoleUi
             if (skippedConversations > 0)
                 _plainOut.WriteLine($"{skippedConversations} conversation message(s) skipped");
             foreach (var progress in folderProgress)
-                _plainOut.WriteLine(FormatBackfillProgressLine(progress));
+                _plainOut.WriteLine(FormatFolderProgressLine(progress));
             return;
         }
 

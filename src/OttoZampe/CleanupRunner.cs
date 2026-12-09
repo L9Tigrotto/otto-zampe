@@ -562,7 +562,7 @@ public static class CleanupRunner
                 AppliedAt: appliedAtStr,
                 Status: "pending")).ToList();
 
-            store.RecordAppliedActions(pendingRecords);
+            store.RecordPendingActions(pendingRecords);
 
             await labeler.AddLabelAsync(batchUids, runLabel, cancellationToken);
 

@@ -152,7 +152,7 @@ public static partial class CliDispatcher
 
         stopwatch.Stop();
         var groups = Reporter.GroupBySender(scanResult.Messages);
-        ctx.Ui.WriteSummary(
+        ctx.Ui.WriteScanSummary(
             groups,
             scanResult.Messages.Count,
             cli.Backfill,

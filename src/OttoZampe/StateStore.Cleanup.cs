@@ -158,7 +158,7 @@ public sealed partial class StateStore
         }
     }
 
-    public void RecordAppliedActions(IReadOnlyList<CleanupActionRecord> actions)
+    public void RecordPendingActions(IReadOnlyList<CleanupActionRecord> actions)
     {
         if (actions.Count == 0)
             return;
