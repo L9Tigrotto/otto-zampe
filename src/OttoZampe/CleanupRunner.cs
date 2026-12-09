@@ -162,6 +162,14 @@ public static class CleanupRunner
         CleanupHeader Head(string folder) => new(
             "apply", account.Name, folder, runLabel, "Plan ID", options.PlanId, storedPlan.CreatedAt, planAge, options.DryRun);
 
+        ApplyResult EmptyResult(string folder)
+        {
+            var emptySkipped = new Dictionary<string, int>(StringComparer.Ordinal);
+            reporter?.Header(Head(folder));
+            Preview(new ApplyPreview(options.PlanId, account.Name, folder, runLabel, 0, emptySkipped, options.DryRun, storedPlan.CreatedAt, planAge, []));
+            return new ApplyResult(null, options.PlanId, account.Name, folder, runLabel, 0, 0, emptySkipped, options.DryRun, Aborted: false);
+        }
+
         var accountPlanMessages = storedPlan.Messages
             .Where(m => string.Equals(m.Account, options.AccountName, StringComparison.OrdinalIgnoreCase))
             .ToList();
@@ -169,33 +177,11 @@ public static class CleanupRunner
         if (accountPlanMessages.Count == 0)
         {
             notice($"Plan '{options.PlanId}' has no messages for account '{account.Name}'.");
-            var emptySkipped = new Dictionary<string, int>(StringComparer.Ordinal);
-            reporter?.Header(Head("(none)"));
-            Preview(new ApplyPreview(options.PlanId, account.Name, "(none)", runLabel, 0, emptySkipped, options.DryRun, storedPlan.CreatedAt, planAge, []));
-            return new ApplyResult(null, options.PlanId, account.Name, "(none)", runLabel, 0, 0, emptySkipped, options.DryRun, Aborted: false);
+            return EmptyResult("(none)");
         }
 
         // Build full planned thread -> senders and thread -> planned UIDs maps before applying --sender or --limit.
-        var plannedSendersByThread = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
-        var plannedUidsByThread = new Dictionary<string, HashSet<uint>>(StringComparer.Ordinal);
-        foreach (var pm in accountPlanMessages)
-        {
-            if (string.IsNullOrWhiteSpace(pm.GmThreadId))
-                continue;
-            if (!plannedSendersByThread.TryGetValue(pm.GmThreadId, out var set))
-            {
-                set = new HashSet<string>(StringComparer.Ordinal);
-                plannedSendersByThread[pm.GmThreadId] = set;
-            }
-            set.Add(pm.SenderAddress);
-
-            if (!plannedUidsByThread.TryGetValue(pm.GmThreadId, out var uidSet))
-            {
-                uidSet = [];
-                plannedUidsByThread[pm.GmThreadId] = uidSet;
-            }
-            uidSet.Add(pm.Uid);
-        }
+        var (plannedSendersByThread, plannedUidsByThread) = BuildThreadMaps(accountPlanMessages);
 
         var targetMessages = accountPlanMessages;
         if (!string.IsNullOrWhiteSpace(options.SenderFilter))
@@ -214,11 +200,7 @@ public static class CleanupRunner
         if (foldersAndValidities.Count == 0)
         {
             notice($"Sender '{options.SenderFilter}' is not in plan '{options.PlanId}' for account '{account.Name}'.");
-            var emptySkipped = new Dictionary<string, int>(StringComparer.Ordinal);
-            var folderName = accountPlanMessages[0].Folder;
-            reporter?.Header(Head(folderName));
-            Preview(new ApplyPreview(options.PlanId, account.Name, folderName, runLabel, 0, emptySkipped, options.DryRun, storedPlan.CreatedAt, planAge, []));
-            return new ApplyResult(null, options.PlanId, account.Name, folderName, runLabel, 0, 0, emptySkipped, options.DryRun, Aborted: false);
+            return EmptyResult(accountPlanMessages[0].Folder);
         }
 
         if (foldersAndValidities.Count > 1)
@@ -286,101 +268,22 @@ public static class CleanupRunner
             reporter?.Done(MetadataStep, "nothing pending", skipped: true);
         }
 
-        var liveByUid = new Dictionary<uint, LiveMessageMetadata>();
-        var threadSafetyCache = new Dictionary<ulong, bool>();
-        var readyToLabel = new List<PlanMessageRecord>();
-        int threadSearchesRun = 0;
-        int fetchedPlanned = 0;
-        int fetchReportStep = Math.Max(FetchChunkSize, pending.Count / 10);
-        int nextFetchReport = fetchReportStep;
-        int expectedThreadSearches = pending.Select(m => m.GmThreadId).Distinct().Count();
-        int threadReportStep = Math.Max(SearchDelayInterval, expectedThreadSearches / 10);
-
-        if (pending.Count > 0)
-            progress($"Fetching live metadata for {pending.Count} planned message(s)...");
-
-        for (int offset = 0; offset < pending.Count; offset += FetchChunkSize)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (options.Limit is int cap && readyToLabel.Count >= cap)
-                break;
-
-            var chunk = pending.GetRange(offset, Math.Min(FetchChunkSize, pending.Count - offset));
-            var chunkUids = chunk.Select(m => m.Uid).ToList();
-            var fetched = await labeler.FetchMetadataAsync(chunkUids, cancellationToken);
-
-            foreach (var meta in fetched)
-                liveByUid[meta.Uid] = meta;
-
-            fetchedPlanned += chunk.Count;
-            reporter?.Count(MetadataStep, fetchedPlanned, pending.Count, "fetching");
-            if (fetchedPlanned >= nextFetchReport || fetchedPlanned == pending.Count)
-            {
-                progress($"Live metadata: {fetchedPlanned}/{pending.Count}");
-                nextFetchReport = fetchedPlanned + fetchReportStep;
-            }
-
-            foreach (var pm in chunk)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (options.Limit is int cap2 && readyToLabel.Count >= cap2)
-                    break;
-
-                if (!liveByUid.TryGetValue(pm.Uid, out var live))
-                {
-                    Counts.Increment(skippedByReason, CleanupReasons.MissingLive);
-                    continue;
-                }
-
-                var failReason = EvaluateLiveMessage(pm, live, runLabel, cutoffUtc, planPolicy, currentPolicy, plannedSendersByThread);
-                if (failReason is not null)
-                {
-                    Counts.Increment(skippedByReason, failReason);
-                    continue;
-                }
-
-                var liveTid = live.GmailThreadId!.Value;
-                bool threadSafe;
-                if (threadsWithNewMail is not null)
-                {
-                    // Any post-snapshot arrival joins the thread as an unplanned UID, exactly what the per-thread search rejects.
-                    threadSafe = !threadsWithNewMail.Contains(liveTid);
-                }
-                else if (!threadSafetyCache.TryGetValue(liveTid, out threadSafe))
-                {
-                    if (threadSearchesRun > 0 && threadSearchesRun % SearchDelayInterval == 0 && delay > TimeSpan.Zero)
-                        await Task.Delay(delay, cancellationToken);
-
-                    var liveThreadUids = await labeler.SearchThreadUidsAsync(liveTid, cancellationToken);
-                    threadSearchesRun++;
-                    reporter?.Count(ThreadCheckStep, threadSearchesRun, expectedThreadSearches, "per-thread");
-                    if (threadSearchesRun % threadReportStep == 0)
-                        progress($"Per-thread check: {threadSearchesRun}/~{expectedThreadSearches} thread(s) searched");
-
-                    // Every live UID in the thread must belong to this sender's planned UIDs (no replies or extra copies).
-                    threadSafe = liveThreadUids.Count > 0
-                        && plannedUidsByThread.TryGetValue(pm.GmThreadId!, out var allowedUids)
-                        && liveThreadUids.Contains(pm.Uid)
-                        && liveThreadUids.All(allowedUids.Contains);
-                    threadSafetyCache[liveTid] = threadSafe;
-                }
-
-                if (!threadSafe)
-                {
-                    Counts.Increment(skippedByReason, CleanupReasons.ThreadUnsafe);
-                    continue;
-                }
-
-                readyToLabel.Add(pm);
-            }
-        }
-
-        if (pending.Count > 0)
-        {
-            if (threadsWithNewMail is null)
-                reporter?.Done(ThreadCheckStep, $"{threadSearchesRun} searched");
-            reporter?.Done(MetadataStep, fetchedPlanned < pending.Count ? "limit reached" : null);
-        }
+        var readyToLabel = await CheckCandidatesAsync(
+            labeler,
+            pending,
+            options.Limit,
+            runLabel,
+            cutoffUtc,
+            planPolicy,
+            currentPolicy,
+            plannedSendersByThread,
+            plannedUidsByThread,
+            threadsWithNewMail,
+            skippedByReason,
+            delay,
+            progress,
+            reporter,
+            cancellationToken);
 
         var orderedSkipped = skippedByReason
             .OrderBy(kv => kv.Key, StringComparer.Ordinal)
@@ -440,7 +343,195 @@ public static class CleanupRunner
                 Aborted: true);
         }
 
-        var runId = GenerateRunId(utcNow, options.PlanId, account.Name, runLabel, readyToLabel);
+        var (runId, labelledCount) = await LabelInBatchesAsync(
+            store,
+            labeler,
+            options.PlanId,
+            account.Name,
+            targetFolder,
+            expectedUidValidity,
+            runLabel,
+            readyToLabel,
+            utcNow,
+            delay,
+            progress,
+            reporter,
+            onRunStarted,
+            cancellationToken);
+
+        return new ApplyResult(
+            RunId: runId,
+            PlanId: options.PlanId,
+            Account: account.Name,
+            Folder: targetFolder,
+            Label: runLabel,
+            CandidateCount: readyToLabel.Count,
+            LabelledCount: labelledCount,
+            SkippedByReason: orderedSkipped,
+            DryRun: false,
+            Aborted: false);
+    }
+
+    private static (Dictionary<string, HashSet<string>> SendersByThread, Dictionary<string, HashSet<uint>> UidsByThread) BuildThreadMaps(
+        List<PlanMessageRecord> accountPlanMessages)
+    {
+        var sendersByThread = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        var uidsByThread = new Dictionary<string, HashSet<uint>>(StringComparer.Ordinal);
+        foreach (var pm in accountPlanMessages)
+        {
+            if (string.IsNullOrWhiteSpace(pm.GmThreadId))
+                continue;
+            if (!sendersByThread.TryGetValue(pm.GmThreadId, out var set))
+            {
+                set = new HashSet<string>(StringComparer.Ordinal);
+                sendersByThread[pm.GmThreadId] = set;
+            }
+            set.Add(pm.SenderAddress);
+
+            if (!uidsByThread.TryGetValue(pm.GmThreadId, out var uidSet))
+            {
+                uidSet = [];
+                uidsByThread[pm.GmThreadId] = uidSet;
+            }
+            uidSet.Add(pm.Uid);
+        }
+
+        return (sendersByThread, uidsByThread);
+    }
+
+    private static async Task<List<PlanMessageRecord>> CheckCandidatesAsync(
+        IMessageLabeler labeler,
+        List<PlanMessageRecord> pending,
+        int? limit,
+        string runLabel,
+        DateTimeOffset cutoffUtc,
+        CleanupPolicy planPolicy,
+        CleanupPolicy? currentPolicy,
+        Dictionary<string, HashSet<string>> plannedSendersByThread,
+        Dictionary<string, HashSet<uint>> plannedUidsByThread,
+        HashSet<ulong>? threadsWithNewMail,
+        Dictionary<string, int> skippedByReason,
+        TimeSpan delay,
+        Action<string> progress,
+        ICleanupProgress? reporter,
+        CancellationToken cancellationToken)
+    {
+        var liveByUid = new Dictionary<uint, LiveMessageMetadata>();
+        var threadSafetyCache = new Dictionary<ulong, bool>();
+        var readyToLabel = new List<PlanMessageRecord>();
+        int threadSearchesRun = 0;
+        int fetchedPlanned = 0;
+        int fetchReportStep = Math.Max(FetchChunkSize, pending.Count / 10);
+        int nextFetchReport = fetchReportStep;
+        int expectedThreadSearches = pending.Select(m => m.GmThreadId).Distinct().Count();
+        int threadReportStep = Math.Max(SearchDelayInterval, expectedThreadSearches / 10);
+
+        if (pending.Count > 0)
+            progress($"Fetching live metadata for {pending.Count} planned message(s)...");
+
+        for (int offset = 0; offset < pending.Count; offset += FetchChunkSize)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (limit is int cap && readyToLabel.Count >= cap)
+                break;
+
+            var chunk = pending.GetRange(offset, Math.Min(FetchChunkSize, pending.Count - offset));
+            var chunkUids = chunk.Select(m => m.Uid).ToList();
+            var fetched = await labeler.FetchMetadataAsync(chunkUids, cancellationToken);
+
+            foreach (var meta in fetched)
+                liveByUid[meta.Uid] = meta;
+
+            fetchedPlanned += chunk.Count;
+            reporter?.Count(MetadataStep, fetchedPlanned, pending.Count, "fetching");
+            if (fetchedPlanned >= nextFetchReport || fetchedPlanned == pending.Count)
+            {
+                progress($"Live metadata: {fetchedPlanned}/{pending.Count}");
+                nextFetchReport = fetchedPlanned + fetchReportStep;
+            }
+
+            foreach (var pm in chunk)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (limit is int cap2 && readyToLabel.Count >= cap2)
+                    break;
+
+                if (!liveByUid.TryGetValue(pm.Uid, out var live))
+                {
+                    Counts.Increment(skippedByReason, CleanupReasons.MissingLive);
+                    continue;
+                }
+
+                var failReason = EvaluateLiveMessage(pm, live, runLabel, cutoffUtc, planPolicy, currentPolicy, plannedSendersByThread);
+                if (failReason is not null)
+                {
+                    Counts.Increment(skippedByReason, failReason);
+                    continue;
+                }
+
+                var liveTid = live.GmailThreadId!.Value;
+                bool threadSafe;
+                if (threadsWithNewMail is not null)
+                {
+                    // Any post-snapshot arrival joins the thread as an unplanned UID, exactly what the per-thread search rejects.
+                    threadSafe = !threadsWithNewMail.Contains(liveTid);
+                }
+                else if (!threadSafetyCache.TryGetValue(liveTid, out threadSafe))
+                {
+                    if (threadSearchesRun > 0 && threadSearchesRun % SearchDelayInterval == 0 && delay > TimeSpan.Zero)
+                        await Task.Delay(delay, cancellationToken);
+
+                    var liveThreadUids = await labeler.SearchThreadUidsAsync(liveTid, cancellationToken);
+                    threadSearchesRun++;
+                    reporter?.Count(ThreadCheckStep, threadSearchesRun, expectedThreadSearches, "per-thread");
+                    if (threadSearchesRun % threadReportStep == 0)
+                        progress($"Per-thread check: {threadSearchesRun}/~{expectedThreadSearches} thread(s) searched");
+
+                    // Every live UID in the thread must belong to this sender's planned UIDs (no replies or extra copies).
+                    threadSafe = liveThreadUids.Count > 0
+                        && plannedUidsByThread.TryGetValue(pm.GmThreadId!, out var allowedUids)
+                        && liveThreadUids.Contains(pm.Uid)
+                        && liveThreadUids.All(allowedUids.Contains);
+                    threadSafetyCache[liveTid] = threadSafe;
+                }
+
+                if (!threadSafe)
+                {
+                    Counts.Increment(skippedByReason, CleanupReasons.ThreadUnsafe);
+                    continue;
+                }
+
+                readyToLabel.Add(pm);
+            }
+        }
+
+        if (pending.Count > 0)
+        {
+            if (threadsWithNewMail is null)
+                reporter?.Done(ThreadCheckStep, $"{threadSearchesRun} searched");
+            reporter?.Done(MetadataStep, fetchedPlanned < pending.Count ? "limit reached" : null);
+        }
+
+        return readyToLabel;
+    }
+
+    private static async Task<(string RunId, int LabelledCount)> LabelInBatchesAsync(
+        StateStore store,
+        IMessageLabeler labeler,
+        string planId,
+        string accountName,
+        string targetFolder,
+        uint expectedUidValidity,
+        string runLabel,
+        List<PlanMessageRecord> readyToLabel,
+        DateTimeOffset utcNow,
+        TimeSpan delay,
+        Action<string> progress,
+        ICleanupProgress? reporter,
+        Action<string>? onRunStarted,
+        CancellationToken cancellationToken)
+    {
+        var runId = GenerateRunId(utcNow, planId, accountName, runLabel, readyToLabel);
         onRunStarted?.Invoke(runId);
         var labelStep = LabelStep(runLabel);
         reporter?.Start([labelStep]);
@@ -461,8 +552,8 @@ public static class CleanupRunner
             // Write 'pending' action rows BEFORE STORE so a crash/cancel/SQLITE_BUSY after STORE never orphans labelled mail.
             var pendingRecords = batch.Select(m => new CleanupActionRecord(
                 RunId: runId,
-                PlanId: options.PlanId,
-                Account: account.Name,
+                PlanId: planId,
+                Account: accountName,
                 Folder: targetFolder,
                 UidValidity: expectedUidValidity,
                 Uid: m.Uid,
@@ -475,7 +566,7 @@ public static class CleanupRunner
 
             await labeler.AddLabelAsync(batchUids, runLabel, cancellationToken);
 
-            store.MarkActionsApplied(runId, account.Name, targetFolder, expectedUidValidity, batchUids);
+            store.MarkActionsApplied(runId, accountName, targetFolder, expectedUidValidity, batchUids);
             labelledCount += batch.Count;
             reporter?.Count(labelStep, labelledCount, readyToLabel.Count, "labelling");
             if (labelledCount >= nextLabelReport || labelledCount == readyToLabel.Count)
@@ -491,17 +582,7 @@ public static class CleanupRunner
         reporter?.Done(labelStep);
         reporter?.Stop();
 
-        return new ApplyResult(
-            RunId: runId,
-            PlanId: options.PlanId,
-            Account: account.Name,
-            Folder: targetFolder,
-            Label: runLabel,
-            CandidateCount: readyToLabel.Count,
-            LabelledCount: labelledCount,
-            SkippedByReason: orderedSkipped,
-            DryRun: false,
-            Aborted: false);
+        return (runId, labelledCount);
     }
 
     // Returns the thread ids of messages with UID > snapshot, or null when one lacks a thread id (caller falls back).
@@ -659,31 +740,7 @@ public static class CleanupRunner
         else
         {
             // UIDVALIDITY changed: fall back to locating each recorded message by X-GM-MSGID.
-            var located = new List<(CleanupActionRecord Action, uint LiveUid)>();
-            int searchesRun = 0;
-            foreach (var action in activeActions)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (!CleanupGate.TryParseGmailMessageKey(action.MessageKey, out var gmMsgId))
-                {
-                    Counts.Increment(skippedByReason, CleanupReasons.MessageKeyMismatch);
-                    continue;
-                }
-
-                if (searchesRun > 0 && searchesRun % SearchDelayInterval == 0 && delay > TimeSpan.Zero)
-                    await Task.Delay(delay, cancellationToken);
-
-                var matchedUids = await labeler.SearchMessageIdUidsAsync(gmMsgId, cancellationToken);
-                searchesRun++;
-                reporter?.Count(MetadataStep, searchesRun, activeActions.Count, "msgid search");
-                if (matchedUids.Count == 0)
-                {
-                    Counts.Increment(skippedByReason, CleanupReasons.MissingLive);
-                    continue;
-                }
-
-                located.Add((action, matchedUids[0]));
-            }
+            var located = await LocateByMessageIdAsync(labeler, activeActions, skippedByReason, delay, reporter, cancellationToken);
 
             for (int offset = 0; offset < located.Count; offset += FetchChunkSize)
             {
@@ -773,6 +830,43 @@ public static class CleanupRunner
         var accountResult = new UndoAccountResult(
             accountConfig.Name, folder, label, readyToUndo.Count, undoneCount, orderedSkipped, Aborted: false);
         return new UndoResult(options.RunId, [accountResult], TotalUndone: undoneCount, AnyAborted: false);
+    }
+
+    private static async Task<List<(CleanupActionRecord Action, uint LiveUid)>> LocateByMessageIdAsync(
+        IMessageLabeler labeler,
+        List<CleanupActionRecord> activeActions,
+        Dictionary<string, int> skippedByReason,
+        TimeSpan delay,
+        ICleanupProgress? reporter,
+        CancellationToken cancellationToken)
+    {
+        var located = new List<(CleanupActionRecord Action, uint LiveUid)>();
+        int searchesRun = 0;
+        foreach (var action in activeActions)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!CleanupGate.TryParseGmailMessageKey(action.MessageKey, out var gmMsgId))
+            {
+                Counts.Increment(skippedByReason, CleanupReasons.MessageKeyMismatch);
+                continue;
+            }
+
+            if (searchesRun > 0 && searchesRun % SearchDelayInterval == 0 && delay > TimeSpan.Zero)
+                await Task.Delay(delay, cancellationToken);
+
+            var matchedUids = await labeler.SearchMessageIdUidsAsync(gmMsgId, cancellationToken);
+            searchesRun++;
+            reporter?.Count(MetadataStep, searchesRun, activeActions.Count, "msgid search");
+            if (matchedUids.Count == 0)
+            {
+                Counts.Increment(skippedByReason, CleanupReasons.MissingLive);
+                continue;
+            }
+
+            located.Add((action, matchedUids[0]));
+        }
+
+        return located;
     }
 
     private static string? EvaluateLiveMessage(
