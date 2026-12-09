@@ -2307,6 +2307,48 @@ public class CleanupTests
         }
     }
 
+    [Fact]
+    public void Plan_CachesThreadSafetyPerThread_HandlesLargeCleanAndUnsafeThreads()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var dbPath = Path.Combine(dir, "state.db");
+            const int cleanCount = 300;
+            const int unsafeCount = 20;
+            var msgs = new List<ScannedMessage>(cleanCount + unsafeCount);
+
+            // Large clean thread: all 300 messages share one gm_thread_id and pass every rule.
+            for (uint u = 1; u <= cleanCount; u++)
+                msgs.Add(MakePromoMessage("personal", "promo@shop.example", u, gmMsgId: 100_000UL + u, gmThreadId: 555_001UL));
+
+            // Unsafe thread: 19 clean messages + 1 starred message sharing another gm_thread_id.
+            for (uint i = 1; i <= unsafeCount; i++)
+            {
+                uint u = cleanCount + i;
+                var labels = i == unsafeCount ? new[] { "\\Inbox", "\\Starred" } : new[] { "\\Inbox" };
+                msgs.Add(MakePromoMessage("personal", "promo@shop.example", u, gmMsgId: 100_000UL + u, gmThreadId: 555_002UL, labels: labels));
+            }
+
+            using (var store = new StateStore(dbPath, TextWriter.Null))
+            {
+                store.ApplyUpdates([new PendingStateUpdate("personal", AllFolder, 100, 1, (uint)(cleanCount + unsafeCount), cleanCount + unsafeCount, SpecialUse: "All")], msgs);
+                store.SetVerdict("promo@shop.example", "junk", null, source: "agent");
+            }
+
+            var plan = CleanupPlanner.CreatePlan(dbPath, CleanupPolicy.Default, new PlanOptions(), NowUtc);
+            Assert.True(plan.Persisted);
+            Assert.Equal(cleanCount, plan.TotalEligibleMessages);
+            var acc = Assert.Single(plan.Accounts);
+            Assert.Equal(unsafeCount - 1, acc.ExcludedMessagesByReason[CleanupReasons.ThreadUnsafe]);
+            Assert.Equal(1, acc.ExcludedMessagesByReason[CleanupReasons.Starred]);
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
     private static LiveMessageMetadata LivePromo(uint uid, ulong gmMsgId, ulong threadId, string sender = "promo@shop.example", DateTimeOffset? date = null) =>
         new(uid, gmMsgId, threadId, sender, date ?? OldDate, MessageFlags.None, ["\\Inbox"], "Weekly deals 50% off");
 

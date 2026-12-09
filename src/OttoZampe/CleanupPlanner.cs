@@ -480,6 +480,7 @@ public static class CleanupPlanner
             // Sender passed sender gate; now evaluate message gate + thread safety per unique message.
             var senderEligibleMessages = new List<(RawMessageRow Copy, PlanMessageRecord Record)>();
             var senderExcludedReasons = new HashSet<string>(StringComparer.Ordinal);
+            var threadSafetyCache = new Dictionary<string, bool>(StringComparer.Ordinal);
 
             foreach (var uRow in senderUniqueRows)
             {
@@ -513,11 +514,21 @@ public static class CleanupPlanner
                 }
 
                 // An all-folder thread member without a Gmail key could never be planned, so the thread is not fully covered by the plan.
-                if (allCopy.GmThreadId is null
-                    || !copiesByThread.TryGetValue(allCopy.GmThreadId, out var threadCopies)
-                    || !IsThreadSafe(threadCopies, sender, ownerAddresses, cutoffUtc, IsEffectiveConversation)
-                    || threadCopies.Any(c => string.Equals(c.Folder, allFolder, StringComparison.Ordinal)
-                        && CleanupGate.FormatGmailPlanMessageKey(c.MessageKey) is null))
+                bool threadSafe;
+                if (allCopy.GmThreadId is null)
+                {
+                    threadSafe = false;
+                }
+                else if (!threadSafetyCache.TryGetValue(allCopy.GmThreadId, out threadSafe))
+                {
+                    threadSafe = copiesByThread.TryGetValue(allCopy.GmThreadId, out var threadCopies)
+                        && IsThreadSafe(threadCopies, sender, ownerAddresses, cutoffUtc, IsEffectiveConversation)
+                        && !threadCopies.Any(c => string.Equals(c.Folder, allFolder, StringComparison.Ordinal)
+                            && CleanupGate.FormatGmailPlanMessageKey(c.MessageKey) is null);
+                    threadSafetyCache[allCopy.GmThreadId] = threadSafe;
+                }
+
+                if (!threadSafe)
                 {
                     IncrementReason(excludedByReason, CleanupReasons.ThreadUnsafe);
                     senderExcludedReasons.Add(CleanupReasons.ThreadUnsafe);
