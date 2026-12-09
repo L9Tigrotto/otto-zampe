@@ -573,18 +573,61 @@ public class SecurityAndAuditTests
             Assert.Equal(2, agentCode);
             Assert.Contains("not allowed in agent mode", agentErr.ToString(), StringComparison.OrdinalIgnoreCase);
 
+            // Wrong confirmation token or EOF aborts without rebinding.
+            var abortOut = new StringWriter();
+            var abortErr = new StringWriter();
+            var abortCode = await CliDispatcher.RunAsync(
+                ["--rebind-credentials", "--config", cfgPath],
+                abortOut, abortErr, _ => null, isInputRedirected: false, credentialStore: store,
+                stdin: new StringReader("no\n"));
+            Assert.Equal(1, abortCode);
+            Assert.Null(store.Get("personal")!.Binding);
+            Assert.Contains("(unbound) -> imap.gmail.com|993|me@example.com", abortOut.ToString());
+            Assert.Contains("REBIND 1", abortOut.ToString());
+
             var okOut = new StringWriter();
             var okErr = new StringWriter();
             var okCode = await CliDispatcher.RunAsync(
                 ["--rebind-credentials", "--config", cfgPath],
-                okOut, okErr, _ => null, isInputRedirected: false, credentialStore: store);
+                okOut, okErr, _ => null, isInputRedirected: false, credentialStore: store,
+                stdin: new StringReader("REBIND 1\n"));
             Assert.Equal(0, okCode);
             Assert.Equal("imap.gmail.com|993|me@example.com", store.Get("personal")!.Binding);
             Assert.Equal(superSecret, store.Get("personal")!.Password);
             Assert.Null(store.Get("work")); // Not stored -> skipped
             Assert.DoesNotContain(superSecret, okOut.ToString());
             Assert.DoesNotContain(superSecret, okErr.ToString());
+            Assert.Contains("(unbound) -> imap.gmail.com|993|me@example.com", okOut.ToString());
+            Assert.Contains("REBIND 1", okOut.ToString());
             Assert.Contains("imap.gmail.com|993|me@example.com", okOut.ToString());
+
+            // Already matching bindings need no confirmation and exit 0.
+            var noopOut = new StringWriter();
+            var noopCode = await CliDispatcher.RunAsync(
+                ["--rebind-credentials", "--config", cfgPath],
+                noopOut, new StringWriter(), _ => null, isInputRedirected: false, credentialStore: store,
+                stdin: new StringReader(""));
+            Assert.Equal(0, noopCode);
+            Assert.DoesNotContain("REBIND", noopOut.ToString());
+
+            // Host change shows old -> new binding and requires REBIND 1.
+            var evilCfgPath = Path.Combine(dir, "evil.json");
+            File.WriteAllText(evilCfgPath, """
+                {
+                  "accounts": [
+                    { "name": "personal", "provider": "custom", "username": "me@example.com", "host": "imap.evil.example", "port": 993 }
+                  ]
+                }
+                """);
+            var hostAbortOut = new StringWriter();
+            var hostAbortCode = await CliDispatcher.RunAsync(
+                ["--rebind-credentials", "--config", evilCfgPath],
+                hostAbortOut, new StringWriter(), _ => null, isInputRedirected: false, credentialStore: store,
+                stdin: new StringReader(""));
+            Assert.Equal(1, hostAbortCode);
+            Assert.Equal("imap.gmail.com|993|me@example.com", store.Get("personal")!.Binding);
+            Assert.Contains("imap.gmail.com|993|me@example.com -> imap.evil.example|993|me@example.com", hostAbortOut.ToString());
+            Assert.Contains("REBIND 1", hostAbortOut.ToString());
 
             // 3. Matching endpoint is accepted.
             var matchRes = resolver.Resolve(legitAccount);

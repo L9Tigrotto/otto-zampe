@@ -888,16 +888,48 @@ public static class CliDispatcher
             if (!TryLoadAccounts(cli.ConfigPath, ui, out var configuredAccounts))
                 return 1;
 
+            WarnIfNonDefaultConfig(cli.ConfigPath, configuredAccounts, ui);
+
             try
             {
+                var pendingRebinds = new List<(AccountConfig Account, string Normalized, string? OldBinding, string NewBinding)>();
                 foreach (var account in configuredAccounts)
                 {
                     var normalized = PasswordResolver.NormalizeAccountName(account.Name);
-                    var (rebound, binding) = resolver.RebindCredential(account);
-                    if (rebound)
-                        ui.WriteSuccess($"Rebound credential for '{normalized}' to {binding}.");
-                    else
+                    var (hasCredential, storedBinding, targetBinding) = resolver.InspectBinding(account);
+                    if (!hasCredential)
+                    {
                         ui.WriteInfo($"No stored credential found for '{normalized}'; skipped.");
+                        continue;
+                    }
+                    if (string.Equals(storedBinding, targetBinding, StringComparison.Ordinal))
+                    {
+                        ui.WriteInfo($"Credential for '{normalized}' is already bound to {targetBinding}; unchanged.");
+                        continue;
+                    }
+                    pendingRebinds.Add((account, normalized, storedBinding, targetBinding));
+                }
+
+                if (pendingRebinds.Count == 0)
+                {
+                    ui.WriteInfo("No credentials need rebinding.");
+                    return 0;
+                }
+
+                ui.WriteRebindPreview(pendingRebinds.Select(r => (r.Normalized, r.OldBinding, r.NewBinding)).ToList());
+                var expectedToken = $"REBIND {pendingRebinds.Count.ToString(System.Globalization.CultureInfo.InvariantCulture)}";
+                ui.WriteConfirmationPrompt(expectedToken);
+                var typed = inReader.ReadLine();
+                if (!string.Equals(typed, expectedToken, StringComparison.Ordinal))
+                {
+                    ui.WriteWarning("Aborted; no changes made.");
+                    return 1;
+                }
+
+                foreach (var (account, normalized, _, _) in pendingRebinds)
+                {
+                    var (_, binding) = resolver.RebindCredential(account);
+                    ui.WriteSuccess($"Rebound credential for '{normalized}' to {binding}.");
                 }
                 return 0;
             }
@@ -924,15 +956,7 @@ public static class CliDispatcher
             accounts = filtered;
         }
 
-        if (ConfigLoader.IsNonDefaultConfigPath(cli.ConfigPath))
-        {
-            var resolvedHosts = string.Join(", ", accounts.Select(a =>
-            {
-                var ep = ConfigLoader.ResolveEndpoint(a);
-                return $"{a.Name}->{ep.Host}:{ep.Port}";
-            }));
-            ui.WriteWarning($"Using non-default config '{cli.ConfigPath}'; resolved host(s): {resolvedHosts}");
-        }
+        WarnIfNonDefaultConfig(cli.ConfigPath, accounts, ui);
 
         if (cli.ListFolders)
         {
@@ -1167,6 +1191,19 @@ public static class CliDispatcher
             Out = new AnsiConsoleOutput(errWriter)
         });
         return new ConsoleUi(outConsole, errConsole, plain: true, verbose: verbose, plainOut: outWriter, plainErr: errWriter);
+    }
+
+    private static void WarnIfNonDefaultConfig(string configPath, IReadOnlyList<AccountConfig> accounts, ConsoleUi ui)
+    {
+        if (!ConfigLoader.IsNonDefaultConfigPath(configPath))
+            return;
+
+        var resolvedHosts = string.Join(", ", accounts.Select(a =>
+        {
+            var ep = ConfigLoader.ResolveEndpoint(a);
+            return $"{a.Name}->{ep.Host}:{ep.Port}";
+        }));
+        ui.WriteWarning($"Using non-default config '{configPath}'; resolved host(s): {resolvedHosts}");
     }
 
     private static bool TryLoadAccounts(string path, ConsoleUi ui, out List<AccountConfig> accounts)

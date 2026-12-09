@@ -179,6 +179,23 @@ public sealed class PasswordResolver
         _store.Set(normalized, cleaned, normalizedBinding);
     }
 
+    public (bool HasCredential, string? StoredBinding, string TargetBinding) InspectBinding(AccountConfig account)
+    {
+        if (!_store.IsAvailable)
+            throw new PlatformNotSupportedException("Windows Credential Manager is only available on Windows.");
+
+        var normalized = NormalizeAccountName(account.Name);
+        var targetBinding = ComputeBinding(account);
+        var stored = _store.Get(normalized);
+        if (stored is null || string.IsNullOrEmpty(stored.Password))
+            return (false, null, targetBinding);
+
+        var storedBinding = string.IsNullOrWhiteSpace(stored.Binding)
+            ? null
+            : stored.Binding.Trim().ToLowerInvariant();
+        return (true, storedBinding, targetBinding);
+    }
+
     public (bool Rebound, string Binding) RebindCredential(AccountConfig account)
     {
         if (!_store.IsAvailable)

@@ -1749,6 +1749,22 @@ public sealed class ConsoleUi
             _out.MarkupLine($"  [dim]... and {junkSenders.Count - shown} more sender(s).[/]");
     }
 
+    public void WriteRebindPreview(IReadOnlyList<(string Account, string? OldBinding, string NewBinding)> changes)
+    {
+        var header = $"About to rebind {changes.Count} stored credential(s):";
+        if (_plain)
+        {
+            _plainOut.WriteLine(header);
+            foreach (var (account, oldBinding, newBinding) in changes)
+                _plainOut.WriteLine(SanitizeForTerminal($"  {account}: {oldBinding ?? "(unbound)"} -> {newBinding}"));
+            return;
+        }
+
+        _out.MarkupLine($"[yellow]{Markup.Escape(header)}[/]");
+        foreach (var (account, oldBinding, newBinding) in changes)
+            _out.MarkupLine($"  {EscapeMarkup(account)}: {EscapeMarkup(oldBinding ?? "(unbound)")} -> [cyan]{EscapeMarkup(newBinding)}[/]");
+    }
+
     public void WriteConfirmationPrompt(string expectedToken)
     {
         var clean = SanitizeForTerminal(expectedToken);
