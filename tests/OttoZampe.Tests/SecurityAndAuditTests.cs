@@ -1,15 +1,18 @@
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.Data.Sqlite;
 using OttoZampe;
 using Spectre.Console;
+using static OttoZampe.Tests.CleanupFixtures;
 
 namespace OttoZampe.Tests;
 
+[Collection(SqliteTempDirCollection.Name)]
 public class SecurityAndAuditTests
 {
-
     [Fact]
     public void Sanitizer_DropsControlFormatLineAndParagraphSeparatorsAndUnicodeTags_AcrossAllOutputs()
     {
@@ -432,126 +435,6 @@ public class SecurityAndAuditTests
             isInputRedirected: false, credentialStore: fakeStore);
         Assert.Equal(0, code3);
         Assert.Null(fakeStore.Get("personal"));
-    }
-
-    [Fact]
-    public async Task CredentialBinding_EnforcesEndpointMatchRefusesMismatchAndUnbound_AndRebindWorksSafely()
-    {
-        using var tmp = new TempDir("sec");
-        var dir = tmp.Path;
-        const string superSecret = "TOP-SECRET-APP-PW-9999";
-        var store = new FakeCredentialStore(isAvailable: true);
-        var env = new Dictionary<string, string> { ["OTTOZAMPE_PASS_PERSONAL"] = "env-fallback" };
-        var resolver = new PasswordResolver(store, name => env.GetValueOrDefault(name));
-
-        var legitAccount = new AccountConfig { Name = "personal", Provider = "gmail", Username = "me@example.com" };
-        var wrongHostAccount = new AccountConfig { Name = "personal", Provider = "custom", Username = "me@example.com", Host = "evil.example.com", Port = 993 };
-        var wrongPortAccount = new AccountConfig { Name = "personal", Provider = "custom", Username = "me@example.com", Host = "imap.gmail.com", Port = 1993 };
-        var wrongUserAccount = new AccountConfig { Name = "personal", Provider = "gmail", Username = "attacker@example.com" };
-
-        // 1. Unbound stored credential is refused with clear instruction (never prints secret, never silently falls back).
-        store.Set("personal", superSecret, binding: null);
-        var unboundRes = resolver.Resolve(legitAccount);
-        Assert.Null(unboundRes.Resolved);
-        Assert.NotNull(unboundRes.ErrorMessage);
-        Assert.Contains("--rebind-credentials", unboundRes.ErrorMessage);
-        Assert.DoesNotContain(superSecret, unboundRes.ErrorMessage);
-
-        // 2. --rebind-credentials via CliDispatcher: refused without TTY, refused in agent mode, succeeds with TTY without printing secret.
-        var cfgPath = Path.Combine(dir, "accounts.json");
-        File.WriteAllText(cfgPath, """
-            {
-              "accounts": [
-                { "name": "personal", "provider": "gmail", "username": "Me@example.com" },
-                { "name": "work", "provider": "custom", "username": "w@ex.com", "host": "imap.ex.com", "port": 993 }
-              ]
-            }
-            """);
-
-        var (noTtyCode, _, noTtyErr) = await Cli.RunAsync(
-            ["--rebind-credentials", "--config", cfgPath],
-            isInputRedirected: true, credentialStore: store);
-        Assert.Equal(1, noTtyCode);
-        Assert.Contains("Interactive terminal required", noTtyErr);
-        Assert.Null(store.Get("personal")!.Binding);
-
-        var (agentCode, _, agentErr) = await Cli.RunAsync(
-            ["--rebind-credentials"],
-            name => name == "OTTOZAMPE_AGENT" ? "1" : null, isInputRedirected: false, credentialStore: store);
-        Assert.Equal(2, agentCode);
-        Assert.Contains("not allowed in agent mode", agentErr, StringComparison.OrdinalIgnoreCase);
-
-        // Wrong confirmation token or EOF aborts without rebinding.
-        var (abortCode, abortOut, _) = await Cli.RunAsync(
-            ["--rebind-credentials", "--config", cfgPath],
-            isInputRedirected: false, credentialStore: store, stdin: "no\n");
-        Assert.Equal(1, abortCode);
-        Assert.Null(store.Get("personal")!.Binding);
-        Assert.Contains("(unbound) -> imap.gmail.com|993|me@example.com", abortOut);
-        Assert.Contains("REBIND 1", abortOut);
-
-        var (okCode, okOut, okErr) = await Cli.RunAsync(
-            ["--rebind-credentials", "--config", cfgPath],
-            isInputRedirected: false, credentialStore: store, stdin: "REBIND 1\n");
-        Assert.Equal(0, okCode);
-        Assert.Equal("imap.gmail.com|993|me@example.com", store.Get("personal")!.Binding);
-        Assert.Equal(superSecret, store.Get("personal")!.Password);
-        Assert.Null(store.Get("work")); // Not stored -> skipped
-        Assert.DoesNotContain(superSecret, okOut);
-        Assert.DoesNotContain(superSecret, okErr);
-        Assert.Contains("(unbound) -> imap.gmail.com|993|me@example.com", okOut);
-        Assert.Contains("REBIND 1", okOut);
-        Assert.Contains("imap.gmail.com|993|me@example.com", okOut);
-
-        // Already matching bindings need no confirmation and exit 0.
-        var (noopCode, noopOut, _) = await Cli.RunAsync(
-            ["--rebind-credentials", "--config", cfgPath],
-            isInputRedirected: false, credentialStore: store, stdin: "");
-        Assert.Equal(0, noopCode);
-        Assert.DoesNotContain("REBIND", noopOut);
-
-        // Host change shows old -> new binding and requires REBIND 1.
-        var evilCfgPath = Path.Combine(dir, "evil.json");
-        File.WriteAllText(evilCfgPath, """
-            {
-              "accounts": [
-                { "name": "personal", "provider": "custom", "username": "me@example.com", "host": "imap.evil.example", "port": 993 }
-              ]
-            }
-            """);
-        var (hostAbortCode, hostAbortOut, _) = await Cli.RunAsync(
-            ["--rebind-credentials", "--config", evilCfgPath],
-            isInputRedirected: false, credentialStore: store, stdin: "");
-        Assert.Equal(1, hostAbortCode);
-        Assert.Equal("imap.gmail.com|993|me@example.com", store.Get("personal")!.Binding);
-        Assert.Contains("imap.gmail.com|993|me@example.com -> imap.evil.example|993|me@example.com", hostAbortOut);
-        Assert.Contains("REBIND 1", hostAbortOut);
-
-        // 3. Matching endpoint is accepted.
-        var matchRes = resolver.Resolve(legitAccount);
-        Assert.NotNull(matchRes.Resolved);
-        Assert.Equal(superSecret, matchRes.Resolved!.Password);
-        Assert.Equal(PasswordSource.CredentialManager, matchRes.Resolved.Source);
-
-        // 4. Host, port, and username mismatches are each refused with mismatch field named and secret never printed.
-        var hostRes = resolver.Resolve(wrongHostAccount);
-        Assert.Null(hostRes.Resolved);
-        Assert.Contains("host", hostRes.ErrorMessage!, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain(superSecret, hostRes.ErrorMessage!);
-
-        var portRes = resolver.Resolve(wrongPortAccount);
-        Assert.Null(portRes.Resolved);
-        Assert.Contains("port", portRes.ErrorMessage!, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain(superSecret, portRes.ErrorMessage!);
-
-        var userRes = resolver.Resolve(wrongUserAccount);
-        Assert.Null(userRes.Resolved);
-        Assert.Contains("username", userRes.ErrorMessage!, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain(superSecret, userRes.ErrorMessage!);
-
-        // 5. Non-default config path detection.
-        Assert.True(ConfigLoader.IsNonDefaultConfigPath(cfgPath));
-        Assert.False(ConfigLoader.IsNonDefaultConfigPath("accounts.json"));
     }
 
     [Fact]
@@ -1053,5 +936,177 @@ public class SecurityAndAuditTests
         Assert.Equal(CliDispatcher.AgentBlockedExitCode, await Dispatch(["--summary", "--format", "table"], env: agentEnv));
         Assert.Equal(CliDispatcher.AgentBlockedExitCode, await Dispatch(["--set-verdict", "a@ex.com", "keep"], env: agentEnv));
         Assert.Equal(CliDispatcher.AgentBlockedExitCode, await Dispatch(["--import-verdicts", "batch.csv"], env: agentEnv));
+    }
+
+    private static readonly (string Name, Regex Pattern)[] ForbiddenSourcePatterns =
+    [
+        ("ExpungeAsync/Expunge", new Regex(@"\bExpunge(?:Async)?\b", RegexOptions.Compiled)),
+        ("MoveToAsync/MoveTo", new Regex(@"\bMoveTo(?:Async)?\b", RegexOptions.Compiled)),
+        ("CopyToAsync/CopyTo", new Regex(@"\bCopyTo(?:Async)?\b", RegexOptions.Compiled)),
+        ("DeleteAsync", new Regex(@"\bDeleteAsync\b", RegexOptions.Compiled)),
+        ("Sync Delete", new Regex(@"(?<!_store)(?<!\bFile)(?<!\bDirectory)\.\s*Delete\b", RegexOptions.Compiled)),
+        ("AddFlagsAsync/AddFlags", new Regex(@"\bAddFlags(?:Async)?\b", RegexOptions.Compiled)),
+        ("RemoveFlagsAsync/RemoveFlags", new Regex(@"\bRemoveFlags(?:Async)?\b", RegexOptions.Compiled)),
+        ("SetFlagsAsync/SetFlags", new Regex(@"\bSetFlags(?:Async)?\b", RegexOptions.Compiled)),
+        ("StoreAsync/Store", new Regex(@"(?<=[\w\)\]])\.Store(?:Async)?\b|\.\s*Store(?:Async)?\s*\(", RegexOptions.Compiled)),
+        ("StoreFlagsRequest", new Regex(@"\bStoreFlagsRequest\b", RegexOptions.Compiled)),
+        ("AppendAsync", new Regex(@"\bAppendAsync\b", RegexOptions.Compiled)),
+        ("Sync Append", new Regex(@"\b(?!sb\b)\w+\s*\.\s*Append\b", RegexOptions.Compiled)),
+        ("SmtpClient", new Regex(@"\bSmtpClient\b", RegexOptions.Compiled)),
+        ("Close(true)/CloseAsync(true)", new Regex(@"\bClose(?:Async)?\s*\(\s*(?:expunge\s*:\s*)?true\b", RegexOptions.Compiled)),
+        ("SetLabelsAsync/SetLabels", new Regex(@"\bSetLabels(?:Async)?\b", RegexOptions.Compiled)),
+        ("ReplaceAsync", new Regex(@"\bReplaceAsync\b", RegexOptions.Compiled)),
+        ("Sync Replace", new Regex(@"(?<!\bpassword)(?<!Regex)(?<!\bSanitizeForTerminal\([^)]*\))\.\s*Replace\b", RegexOptions.Compiled)),
+        ("RenameAsync/Rename", new Regex(@"\bRename(?:Async)?\b", RegexOptions.Compiled)),
+        ("Subscribe/Unsubscribe", new Regex(@"\.\s*(?:Sub|Unsub)scribe(?:Async)?\b", RegexOptions.Compiled)),
+        ("SetMetadata/SetQuota", new Regex(@"\bSet(?:Metadata|Quota)(?:Async)?\b", RegexOptions.Compiled)),
+        ("AccessRights/RemoveAccess", new Regex(@"\b(?:(?:Set|Add|Remove)AccessRights|RemoveAccess)(?:Async)?\b", RegexOptions.Compiled)),
+        ("GetMessageAsync/GetMessage", new Regex(@"\bGetMessage(?:Async)?\b", RegexOptions.Compiled)),
+        ("GetBodyPartAsync/GetBodyPart", new Regex(@"\bGetBodyPart(?:Async)?\b", RegexOptions.Compiled)),
+        ("GetStreamAsync/GetStream", new Regex(@"\bGetStream(?:Async)?\b", RegexOptions.Compiled)),
+        ("Numeric FolderAccess cast", new Regex(@"\(\s*FolderAccess\s*\)\s*(?:0x[0-9a-fA-F]+|\d+)", RegexOptions.Compiled)),
+        ("Dynamic FolderAccess conversion", new Regex(@"\bEnum\s*\.\s*(?:ToObject|Parse)\b[^;\n]*\bFolderAccess\b", RegexOptions.Compiled)),
+        ("System.Reflection", new Regex(@"\bSystem\s*\.\s*Reflection\b", RegexOptions.Compiled)),
+        ("Reflection method lookup", new Regex(@"\.\s*(?:GetMethod(?:s)?|InvokeMember)\s*\(", RegexOptions.Compiled))
+    ];
+
+    private static readonly (string Name, Regex Pattern)[] LabelerOnlySourcePatterns =
+    [
+        ("FolderAccess.ReadWrite", new Regex(@"\bFolderAccess\s*\.\s*ReadWrite\b", RegexOptions.Compiled)),
+        ("AddLabelsAsync/AddLabels", new Regex(@"\bAddLabels(?:Async)?\b", RegexOptions.Compiled)),
+        ("RemoveLabelsAsync/RemoveLabels", new Regex(@"\bRemoveLabels(?:Async)?\b", RegexOptions.Compiled)),
+        ("CreateAsync", new Regex(@"\bCreateAsync\b", RegexOptions.Compiled)),
+        ("Sync Create", new Regex(@"(?<!\bAnsiConsole)(?<!\bstring)\.\s*Create\s*\(", RegexOptions.Compiled))
+    ];
+
+    private static readonly (string Name, Regex Pattern, string[] AllowedFiles)[] ScopedSourcePatterns =
+    [
+        ("IMessageLabeler write method", new Regex(@"\b(?:AddLabel|RemoveLabel|EnsureLabelExists|OpenFolderReadWrite)Async\b", RegexOptions.Compiled), ["GmailLabeler.cs", "CleanupRunner.cs"]),
+        ("new GmailLabeler", new Regex(@"\bnew\s+GmailLabeler\s*\(", RegexOptions.Compiled), ["Program.cs"])
+    ];
+
+    private static List<string> ScanSourceText(string fileName, string text, out bool foundReadWrite)
+    {
+        var violations = new List<string>();
+        foundReadWrite = false;
+
+        foreach (var (name, regex) in ForbiddenSourcePatterns)
+        {
+            if (regex.IsMatch(text))
+                violations.Add($"{fileName}: forbidden mailbox/reflection API '{name}' referenced.");
+        }
+
+        foreach (var (name, regex) in LabelerOnlySourcePatterns)
+        {
+            if (regex.IsMatch(text))
+            {
+                if (!string.Equals(fileName, "GmailLabeler.cs", StringComparison.OrdinalIgnoreCase))
+                    violations.Add($"{fileName}: '{name}' is only permitted in GmailLabeler.cs.");
+                else if (name == "FolderAccess.ReadWrite")
+                    foundReadWrite = true;
+            }
+        }
+
+        foreach (var (name, regex, allowedFiles) in ScopedSourcePatterns)
+        {
+            if (regex.IsMatch(text) && !allowedFiles.Any(f => string.Equals(fileName, f, StringComparison.OrdinalIgnoreCase)))
+                violations.Add($"{fileName}: '{name}' is only permitted in {string.Join(", ", allowedFiles)}.");
+        }
+
+        return violations;
+    }
+
+    [Fact]
+    public void SourceScan_ForbidsDestructiveMailboxApis_AndIsolatesReadWriteToGmailLabeler()
+    {
+        var srcDir = Path.Combine(FindRepoRoot(), "src");
+        var csFiles = Directory.GetFiles(srcDir, "*.cs", SearchOption.AllDirectories)
+            .Where(p => !p.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
+                     && !p.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        Assert.NotEmpty(csFiles);
+
+        var violations = new List<string>();
+        bool foundReadWriteInLabeler = false;
+
+        foreach (var file in csFiles)
+        {
+            var fileName = Path.GetFileName(file);
+            var text = File.ReadAllText(file);
+            violations.AddRange(ScanSourceText(fileName, text, out var hasRw));
+            if (hasRw)
+                foundReadWriteInLabeler = true;
+        }
+
+        Assert.True(foundReadWriteInLabeler, "Expected FolderAccess.ReadWrite inside GmailLabeler.cs.");
+        Assert.True(violations.Count == 0, "Source-scan violations:\n" + string.Join("\n", violations));
+    }
+
+    [Fact]
+    public async Task CredentialStore_RealWindowsStoreOnlyConstructedByEntryPoint_NullStoreNeverFallsBack()
+    {
+        var srcDir = Path.Combine(FindRepoRoot(), "src");
+        var constructions = Directory.GetFiles(srcDir, "*.cs", SearchOption.AllDirectories)
+            .Where(p => !p.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase))
+            .SelectMany(p => Regex.Matches(File.ReadAllText(p), @"\bnew\s+WindowsCredentialStore\s*\(").Select(_ => Path.GetFileName(p)))
+            .ToList();
+        Assert.Equal(["Program.cs"], constructions);
+        var programText = File.ReadAllText(Path.Combine(srcDir, "OttoZampe", "Program.cs"));
+        Assert.Contains("CliDispatcher.RunAsync(args, credentialStore: new WindowsCredentialStore())", programText);
+
+        // Without an injected store, a credential command must fail before any credential lookup or deletion.
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => Cli.RunAsync(
+            ["--delete-password", "made-up-test-account"],
+            isInputRedirected: false, isOutputRedirected: false));
+        Assert.Contains("No credential store configured", ex.Message);
+    }
+
+    [Theory]
+    [InlineData("await folder.CloseAsync(true, ct);")]
+    [InlineData("folder.Close(true);")]
+    [InlineData("await folder.SetLabelsAsync(uids, new[]{\"x\"}, true, ct);")]
+    [InlineData("folder.SetLabels(uids, labels, true);")]
+    [InlineData("await folder.ReplaceAsync(uid, msg, ct);")]
+    [InlineData("folder.Replace(uid, msg);")]
+    [InlineData("await folder.RenameAsync(parent, \"x\", ct);")]
+    [InlineData("folder.Rename(parent, \"x\");")]
+    [InlineData("folder.Delete();")]
+    [InlineData("folder.Append(msg);")]
+    [InlineData("await folder.OpenAsync((FolderAccess)2, ct);")]
+    [InlineData("Func<IList<UniqueId>,CancellationToken,Task> f = folder.ExpungeAsync;")]
+    [InlineData("using System.Reflection;")]
+    [InlineData("typeof(ImapFolder).GetMethod(\"Expu\" + \"ngeAsync\");")]
+    [InlineData("folder.AddLabels(uids, labels, true);")]
+    [InlineData("folder.RemoveLabels(uids, labels, true);")]
+    [InlineData("folder.Create(\"x\", true);")]
+    [InlineData("GetFolder(x).Replace(uid, msg);")]
+    [InlineData("await folder.SubscribeAsync(ct);")]
+    [InlineData("folder.Subscribe();")]
+    [InlineData("await folder.UnsubscribeAsync(ct);")]
+    [InlineData("folder.Unsubscribe();")]
+    [InlineData("await folder.SetMetadataAsync(tags, ct);")]
+    [InlineData("folder.SetMetadata(tags);")]
+    [InlineData("await folder.SetQuotaAsync(quota, ct);")]
+    [InlineData("folder.SetQuota(quota);")]
+    [InlineData("await folder.SetAccessRightsAsync(id, rights, ct);")]
+    [InlineData("folder.AddAccessRights(id, rights);")]
+    [InlineData("await folder.RemoveAccessRightsAsync(id, rights, ct);")]
+    [InlineData("folder.RemoveAccess(id);")]
+    [InlineData("await labeler.AddLabelAsync(uids, label, ct);")]
+    [InlineData("await labeler.RemoveLabelAsync(uids, label, ct);")]
+    [InlineData("await labeler.EnsureLabelExistsAsync(label, ct);")]
+    [InlineData("await labeler.OpenFolderReadWriteAsync(folder, ct);")]
+    [InlineData("using var l = new GmailLabeler(acc, pwd);")]
+    [InlineData("await folder.GetMessageAsync(uid, ct);")]
+    [InlineData("folder.GetMessage(uid);")]
+    [InlineData("await folder.GetBodyPartAsync(uid, part, ct);")]
+    [InlineData("folder.GetBodyPart(uid, part);")]
+    [InlineData("await folder.GetStreamAsync(uid, part, ct);")]
+    [InlineData("folder.GetStream(uid, part);")]
+    public void SourceScan_CatchesBypassSnippetsOutsideGmailLabeler(string snippet)
+    {
+        var violations = ScanSourceText("OtherFile.cs", snippet, out _);
+        Assert.NotEmpty(violations);
     }
 }

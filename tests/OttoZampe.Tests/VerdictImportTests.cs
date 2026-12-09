@@ -6,6 +6,7 @@ using Xunit;
 
 namespace OttoZampe.Tests;
 
+[Collection(SqliteTempDirCollection.Name)]
 public class VerdictImportTests
 {
 

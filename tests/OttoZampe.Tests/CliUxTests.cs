@@ -1,0 +1,347 @@
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using MailKit;
+using OttoZampe;
+using static OttoZampe.Tests.CleanupFixtures;
+
+namespace OttoZampe.Tests;
+
+[Collection(SqliteTempDirCollection.Name)]
+public class CliUxTests
+{
+    [Fact]
+    public async Task Hints_SelfCommandHints_IgnoredFlagWarnings_AndPlainApplyProgress()
+    {
+        using var tmp = new TempDir("cleanup");
+        var dir = tmp.Path;
+        var dbPath = Path.Combine(dir, "state.db");
+        var cfgPath = WriteAccountsConfig(dir, "my account", "me@example.com");
+
+        using (var store = new StateStore(dbPath, TextWriter.Null))
+        {
+            var msgs = Enumerable.Range(1, 5)
+                .Select(i => MakePromoMessage("my account", "promo@shop.example", (uint)i))
+                .ToList();
+            store.ApplyUpdates([new PendingStateUpdate("my account", AllFolder, 100, 1, 5, 5)], msgs);
+            store.SetVerdict("promo@shop.example", "junk", null, source: "agent");
+        }
+
+        // --help and credential hints use SelfCommand() and clarify flag scopes.
+        var (helpCode, helpText, _) = await Cli.RunAsync(["--help"]);
+        Assert.Equal(0, helpCode);
+        Assert.Contains(CliDispatcher.SelfCommand(), helpText);
+        Assert.DoesNotContain("dotnet run --project src/OttoZampe --", helpText);
+        Assert.Contains("--sender applies only to --apply", helpText);
+        Assert.Contains("--apply --dry-run still requires an interactive terminal", helpText);
+
+        // Credentials error hints use SelfCommand().
+        var resolver = new PasswordResolver(new FakeCredentialStore(isAvailable: true), _ => null);
+        var missingRes = resolver.Resolve("personal", "gmail", "imap.gmail.com|993|me@example.com");
+        Assert.Contains($"{CliDispatcher.SelfCommand()} --set-password", missingRes.ErrorMessage!);
+
+        // Plan table prints a copyable Next (dry run) hint when one eligible account is persisted, and incomplete-backfill hint carries --config.
+        var (planTableCode, planTableOut, _) = await Cli.RunAsync(
+            ["--plan", "--config", cfgPath], clock: () => NowUtc);
+        Assert.Equal(0, planTableCode);
+        Assert.Contains($"Next (dry run): {CliDispatcher.SelfCommand()} --apply plan-", planTableOut);
+        Assert.Contains("--account \"my account\" --dry-run", planTableOut);
+
+        // Incomplete-backfill refusal message uses SelfCommand() and preserves non-default --config.
+        using (var incTmp = new TempDir("cleanup"))
+        {
+            var incDir = incTmp.Path;
+            var incDb = Path.Combine(incDir, "state.db");
+            var incCfg = Path.Combine(incDir, "custom.json");
+            using (var s = new StateStore(incDb, TextWriter.Null))
+            {
+                s.ApplyUpdates(
+                    [new PendingStateUpdate("personal", AllFolder, 100, 50, 55, 5, SpecialUse: "All")],
+                    Enumerable.Range(50, 5).Select(i => MakePromoMessage("personal", "promo@shop.example", (uint)i)).ToList());
+                s.SetVerdict("promo@shop.example", "junk", null, source: "agent");
+            }
+            var incPlan = CleanupPlanner.CreatePlan(incDb, CleanupPolicy.Default, new PlanOptions(ConfigPath: incCfg), NowUtc);
+            var refusal = Assert.Single(incPlan.Accounts).RefusalReason!;
+            Assert.Contains($"{CliDispatcher.SelfCommand()} --backfill --account \"personal\" --config \"{incCfg}\"", refusal);
+        }
+
+        // Ignored flags warn clearly on stderr (without doubling "Warning:") and keep --format json stdout valid.
+        var (planCode, planOut, planErr) = await Cli.RunAsync(
+            ["--plan", "--sender", "x@y.com", "--approve", "--overwrite-human", "--dry-run", "--format", "json", "--config", cfgPath],
+            clock: () => NowUtc);
+        Assert.Equal(0, planCode);
+        Assert.Contains("Warning: --sender is ignored", planErr);
+        Assert.Contains("Warning: --approve is ignored", planErr);
+        Assert.Contains("Warning: --overwrite-human is ignored", planErr);
+        Assert.Contains("Warning: --dry-run is ignored", planErr);
+        Assert.DoesNotContain("Warning: Warning:", planErr);
+        using (var planDoc = JsonDocument.Parse(planOut))
+            Assert.True(planDoc.RootElement.TryGetProperty("accounts", out _));
+
+        // "prune skipped" renders as Skipped (yellow) even when new messages were fetched.
+        Assert.Equal((ProgressStatusKind.Skipped, "prune skipped"), ConsoleUi.NormalizeFinishedStatus("prune skipped", fetchedMessages: true));
+
+        // Apply undo hint quotes account name with spaces and points at the running build's OttoZampe.dll.
+        var plan = CleanupPlanner.CreatePlan(dbPath, CleanupPolicy.Default, new PlanOptions(), NowUtc);
+        var creds = new FakeCredentialStore(isAvailable: true);
+        creds.Set("my account", "app-pw", "imap.gmail.com|993|me@example.com");
+        var fake = new FakeMessageLabeler { LiveUidValidity = 100 };
+        for (uint u = 1; u <= 5; u++)
+            fake.LiveMessages[u] = new LiveMessageMetadata(u, 10_000UL + u, 20_000UL + u, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox"], "Weekly deals 50% off");
+
+        var (applyCode, applyOut, _) = await Cli.RunAsync(
+            ["--apply", plan.PlanId!, "--account", "my account", "--config", cfgPath],
+            isInputRedirected: false, isOutputRedirected: false,
+            credentialStore: creds, clock: () => NowUtc,
+            stdin: "LABEL 5\n",
+            labelerFactory: (_, _) => fake);
+        Assert.Equal(0, applyCode);
+        var expectedDll = Path.Combine(AppContext.BaseDirectory, "OttoZampe.dll");
+        Assert.Contains($"To undo: dotnet \"{expectedDll}\" --undo run-", applyOut);
+        Assert.Equal($"dotnet \"{expectedDll}\"", CliDispatcher.SelfCommand());
+        Assert.DoesNotContain("dotnet run --project src/OttoZampe -- --undo", applyOut);
+        Assert.Contains("--account \"my account\"", applyOut);
+        // Plain mode gains a throttled labelling line; no live widgets or ANSI codes.
+        Assert.Contains("Labelling: 5/5", applyOut);
+        Assert.Contains("Applied label 'OttoZampe/junk-", applyOut);
+        Assert.DoesNotContain('\u001b', applyOut);
+    }
+
+    [Fact]
+    public void ResolveAgentStatePath_UsesParentOfAppBaseDirectoryWhenHomeUnset_AndNoCmdLauncherExists()
+    {
+        // No cmd.exe batch wrapper should exist: cmd re-parses %* and allows command injection.
+        Assert.False(File.Exists(Path.Combine(FindRepoRoot(), "scripts", "ottozampe-agent.cmd")));
+
+        // When OTTOZAMPE_HOME is unset and no defaultDir is passed, resolve state.db from the parent of AppContext.BaseDirectory.
+        var baseDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(AppContext.BaseDirectory));
+        var expectedParent = Path.GetDirectoryName(baseDir) ?? baseDir;
+        var resolved = ConfigLoader.ResolveAgentStatePath(_ => null);
+        Assert.Equal(Path.Combine(expectedParent, "state.db"), resolved);
+
+        // OTTOZAMPE_HOME still takes precedence when set.
+        var customHome = Path.Combine(Path.GetTempPath(), "ottozampe-custom-home");
+        Assert.Equal(
+            Path.Combine(Path.GetFullPath(customHome), "state.db"),
+            ConfigLoader.ResolveAgentStatePath(name => name == "OTTOZAMPE_HOME" ? customHome : null));
+
+        // Explicit defaultDir (used by test harness) takes precedence over AppContext.BaseDirectory when home is unset.
+        var overrideDir = Path.Combine(Path.GetTempPath(), "ottozampe-default-dir");
+        Assert.Equal(
+            Path.Combine(Path.GetFullPath(overrideDir), "state.db"),
+            ConfigLoader.ResolveAgentStatePath(_ => null, defaultDir: overrideDir));
+    }
+
+    [Fact]
+    public async Task CliUx_ErrorMessagesAndEmptyOutcomes_UndoZeroApplyFilterAuthErrorMissingDbAndPlanUnknownAccount()
+    {
+        using var tmp = new TempDir("cleanup");
+        var dir = tmp.Path;
+        var cfgPath = Path.Combine(dir, "accounts.json");
+        var dbPath = Path.Combine(dir, "state.db");
+        File.WriteAllText(cfgPath, """
+            {
+              "accounts": [
+                { "name": "personal", "provider": "gmail", "username": "me@example.com", "folders": ["all"] },
+                { "name": "work", "provider": "gmail", "username": "work@example.com", "folders": ["all"] }
+              ]
+            }
+            """);
+
+        // Missing database tells the user to scan first or pass --config.
+        var (missCode, _, missErr) = await Cli.RunAsync(["--summary", "--config", cfgPath]);
+        Assert.Equal(1, missCode);
+        Assert.Contains("Run a scan first, or pass the same --config you scanned with.", missErr);
+
+        using (var store = new StateStore(dbPath, TextWriter.Null))
+        {
+            var msgs = Enumerable.Range(1, 5)
+                .Select(i => MakePromoMessage("personal", "promo@shop.example", (uint)i, gmMsgId: 10_000UL + (ulong)i, gmThreadId: 20_000UL + (ulong)i))
+                .ToList();
+            store.ApplyUpdates([new PendingStateUpdate("personal", AllFolder, 100, 1, 5, 5, SpecialUse: "All")], msgs);
+            store.SetVerdict("promo@shop.example", "junk", null, source: "agent");
+        }
+
+        // --plan --account <typo> exits 1 with a clear message.
+        var (typoCode, _, typoErr) = await Cli.RunAsync(["--plan", "--account", "nope", "--config", cfgPath]);
+        Assert.Equal(1, typoCode);
+        Assert.Contains("Account 'nope' has no scanned messages in state.db", typoErr);
+
+        var plan = CleanupPlanner.CreatePlan(dbPath, CleanupPolicy.Default, new PlanOptions(), NowUtc);
+        var creds = new FakeCredentialStore(isAvailable: true);
+        creds.Set("personal", "app-pw", "imap.gmail.com|993|me@example.com");
+        creds.Set("work", "app-pw", "imap.gmail.com|993|work@example.com");
+
+        var fake = new FakeMessageLabeler { LiveUidValidity = 100 };
+        for (uint u = 1; u <= 5; u++)
+            fake.LiveMessages[u] = LivePromo(u, 10_000UL + u, 20_000UL + u);
+
+        // --apply with account or --sender not in plan prints a notice.
+        var (wrongAccCode, _, wrongAccErr) = await Cli.RunAsync(
+            ["--apply", plan.PlanId!, "--account", "work", "--config", cfgPath],
+            isInputRedirected: false, isOutputRedirected: false,
+            credentialStore: creds, clock: () => NowUtc, labelerFactory: (_, _) => fake);
+        Assert.Equal(0, wrongAccCode);
+        Assert.Contains($"Plan '{plan.PlanId}' has no messages for account 'work'", wrongAccErr);
+
+        var (wrongSenderCode, _, wrongSenderErr) = await Cli.RunAsync(
+            ["--apply", plan.PlanId!, "--account", "personal", "--sender", "typo@shop.example", "--config", cfgPath],
+            isInputRedirected: false, isOutputRedirected: false,
+            credentialStore: creds, clock: () => NowUtc, labelerFactory: (_, _) => fake);
+        Assert.Equal(0, wrongSenderCode);
+        Assert.Contains($"Sender 'typo@shop.example' is not in plan '{plan.PlanId}' for account 'personal'", wrongSenderErr);
+
+        // --undo when label was already removed in Gmail prints "Nothing to undo" (not green Undone / Removed 0).
+        var (applyCode, applyOut, _) = await Cli.RunAsync(
+            ["--apply", plan.PlanId!, "--account", "personal", "--config", cfgPath],
+            isInputRedirected: false, isOutputRedirected: false,
+            credentialStore: creds, clock: () => NowUtc, stdin: "LABEL 5\n",
+            labelerFactory: (_, _) => fake);
+        Assert.Equal(0, applyCode);
+        var runId = Regex.Match(applyOut, @"run-\d{8}-\d{6}-[0-9a-f]{8}").Value;
+        Assert.NotEmpty(runId);
+        // Simulate user already removing the label in Gmail.
+        foreach (var uid in fake.LiveMessages.Keys.ToList())
+            fake.LiveMessages[uid] = fake.LiveMessages[uid] with { GmailLabels = ["\\Inbox"] };
+
+        var (undoCode, undoOut, _) = await Cli.RunAsync(
+            ["--undo", runId, "--account", "personal", "--config", cfgPath],
+            isInputRedirected: false, isOutputRedirected: false,
+            credentialStore: creds, clock: () => NowUtc, labelerFactory: (_, _) => fake);
+        Assert.Equal(0, undoCode);
+        Assert.Contains("Nothing to undo; see skipped reasons above.", undoOut);
+        Assert.DoesNotContain("Undo complete", undoOut);
+
+        // MailKit AuthenticationException appends next-step guidance.
+        var scanRes = await ImapScanner.ScanAccountsAsync(
+            [new AccountConfig { Name = "personal", Provider = "gmail", Username = "me@example.com" }],
+            (_, _, _) => throw new MailKit.Security.AuthenticationException("Invalid credentials (Failure)"),
+            maxDegreeOfParallelism: 1);
+        Assert.True(scanRes.HadError);
+        var scanErr = Assert.Single(scanRes.Errors);
+        Assert.Contains("--set-password personal", scanErr.Message);
+        Assert.Contains("IMAP is enabled in Gmail", scanErr.Message);
+    }
+
+    [Fact]
+    public async Task CliUx_ParseErrorPrintsShortHelpHint_RichUsageDropsPanelBorder_AndAgentPathErrorOmitsFakeStateFlag()
+    {
+        // Parse error prints error + "Run with --help for usage." instead of dumping the full usage text.
+        var (badCode, badOut, badErr) = await Cli.RunAsync(["--bogus"]);
+        Assert.Equal(1, badCode);
+        Assert.Contains("--bogus", badErr);
+        Assert.Contains("Run with --help for usage.", badOut);
+        Assert.DoesNotContain("--rebind-credentials", badOut);
+
+        // Rich --help omits Panel border characters and separates commands from indented options.
+        var (richUi, richOut, richErr) = CreateRichUi(width: 120);
+        var (helpCode, _, _) = await Cli.RunAsync(["--help"], consoleUi: richUi, stdout: richOut, stderr: richErr);
+        Assert.Equal(0, helpCode);
+        var richText = StripAnsi(richOut.ToString());
+        Assert.Contains("Usage:", richText);
+        Assert.Contains("--help | -h", richText);
+        Assert.DoesNotContain('│', richText);
+        Assert.DoesNotContain('┌', richText);
+
+        // Agent path error does not advertise nonexistent --state option.
+        var (agCode, _, agErr) = await Cli.RunAsync(["--agent", "--config", "other.json", "--summary"]);
+        Assert.Equal(2, agCode);
+        Assert.Contains("not allowed in agent mode", agErr, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("--state", agErr);
+    }
+
+    [Fact]
+    public async Task ConfirmationMismatch_ShowsExpectedAndSanitizedTypedText_AndKeepsExitCode1()
+    {
+        using var tmp = new TempDir("cleanup");
+        var dir = tmp.Path;
+        var dbPath = Path.Combine(dir, "state.db");
+        var cfgPath = WriteAccountsConfig(dir, "personal", "me@example.com");
+        using (var store = new StateStore(dbPath, TextWriter.Null))
+        {
+            var msgs = Enumerable.Range(1, 3)
+                .Select(i => MakePromoMessage("personal", "promo@shop.example", (uint)i, gmThreadId: 9100UL + (ulong)i))
+                .ToList();
+            store.ApplyUpdates([new PendingStateUpdate("personal", AllFolder, 100, 1, 3, 3)], msgs);
+        }
+
+        // 1. --set-verdict junk: trailing space stays visible inside quotes.
+        var (svCode, _, svErr) = await Cli.RunAsync(
+            ["--set-verdict", "promo@shop.example", "junk", "--config", cfgPath, "--plain"],
+            isInputRedirected: false, isOutputRedirected: false, stdin: "APPROVE 1 \n");
+        Assert.Equal(1, svCode);
+        Assert.Contains("Aborted; no changes made.", svErr);
+        Assert.Contains("Expected 'APPROVE 1' (got 'APPROVE 1 ')", svErr);
+
+        // 2. --import-verdicts --approve: control/bidi chars in typed text are stripped.
+        var csvPath = Path.Combine(dir, "verdicts.csv");
+        File.WriteAllText(csvPath, "sender_address,verdict,note\npromo@shop.example,junk,bulk\n");
+        var (impCode, _, impErrText) = await Cli.RunAsync(
+            ["--import-verdicts", csvPath, "--approve", "--config", cfgPath, "--plain"],
+            isInputRedirected: false, isOutputRedirected: false, stdin: "approve 1\u001b[31m\u202e\u0007\n");
+        Assert.Equal(1, impCode);
+        Assert.Contains("Aborted; no changes made.", impErrText);
+        Assert.Contains("Expected 'APPROVE 1'", impErrText);
+        Assert.Contains("approve 1[31m", impErrText);
+        Assert.DoesNotContain('\u001b', impErrText);
+        Assert.DoesNotContain('\u202e', impErrText);
+        Assert.DoesNotContain('\u0007', impErrText);
+
+        // Approve the verdict and create a plan so we can test --apply and --undo aborts.
+        using (var store = new StateStore(dbPath, TextWriter.Null, allowMigrate: false))
+            store.SetVerdict("promo@shop.example", "junk", null, source: "cli");
+        var plan = CleanupPlanner.CreatePlan(dbPath, CleanupPolicy.Default, new PlanOptions(), NowUtc);
+
+        var credStore = new FakeCredentialStore();
+        credStore.Set("personal", "app-pw-1234", "imap.gmail.com|993|me@example.com");
+
+        FakeMessageLabeler MakeFake()
+        {
+            var f = new FakeMessageLabeler { LiveUidValidity = 100 };
+            for (uint u = 1; u <= 3; u++)
+                f.LiveMessages[u] = new LiveMessageMetadata(u, 10_000UL + u, 9100UL + u, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox"], "Weekly deals 50% off");
+            return f;
+        }
+
+        // 3. --apply: lowercase token shows expected LABEL 3 and typed text.
+        var (applyCode, _, applyErr) = await Cli.RunAsync(
+            ["--apply", plan.PlanId!, "--account", "personal", "--config", cfgPath, "--plain"],
+            isInputRedirected: false, isOutputRedirected: false,
+            credentialStore: credStore, labelerFactory: (_, _) => MakeFake(),
+            stdin: "label 3\n", clock: () => NowUtc);
+        Assert.Equal(1, applyCode);
+        Assert.Contains("Aborted; no changes made.", applyErr);
+        Assert.Contains("Expected 'LABEL 3' (got 'label 3')", applyErr);
+
+        // Actually apply so we can test --undo abort on EOF.
+        var liveFake = MakeFake();
+        var (applyOk, applyOkOut, _) = await Cli.RunAsync(
+            ["--apply", plan.PlanId!, "--account", "personal", "--config", cfgPath, "--plain"],
+            isInputRedirected: false, isOutputRedirected: false,
+            credentialStore: credStore, labelerFactory: (_, _) => liveFake,
+            stdin: "LABEL 3\n", clock: () => NowUtc);
+        Assert.Equal(0, applyOk);
+        var runId = Regex.Match(applyOkOut, @"Run ID:\s*(\S+)").Groups[1].Value;
+        Assert.False(string.IsNullOrEmpty(runId));
+
+        // 4. --undo: EOF shows expected UNDO 3 and end of input.
+        var (undoCode, _, undoErr) = await Cli.RunAsync(
+            ["--undo", runId, "--account", "personal", "--config", cfgPath, "--plain"],
+            isInputRedirected: false, isOutputRedirected: false,
+            credentialStore: credStore, labelerFactory: (_, _) => liveFake,
+            stdin: "", clock: () => NowUtc);
+        Assert.Equal(1, undoCode);
+        Assert.Contains("Aborted; no changes made.", undoErr);
+        Assert.Contains("Expected 'UNDO 3' (end of input)", undoErr);
+
+        // 5. --rebind-credentials: invisible char in matching text is called out instead of showing identical strings.
+        var rebindStore = new FakeCredentialStore();
+        rebindStore.Set("personal", "app-pw-1234", "imap.old.example|993|me@example.com");
+        var (rebindCode, _, rebindErr) = await Cli.RunAsync(
+            ["--rebind-credentials", "--config", cfgPath, "--plain"],
+            isInputRedirected: false, isOutputRedirected: false,
+            credentialStore: rebindStore, stdin: "REBIND 1\u200b\n");
+        Assert.Equal(1, rebindCode);
+        Assert.Contains("Aborted; no changes made.", rebindErr);
+        Assert.Contains("Expected 'REBIND 1' (input contained hidden characters)", rebindErr);
+    }
+}

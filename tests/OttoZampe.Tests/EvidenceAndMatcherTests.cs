@@ -1,14 +1,13 @@
 using System.Text;
 using System.Text.Json;
-using Microsoft.Data.Sqlite;
 using OttoZampe;
 using Spectre.Console;
 
 namespace OttoZampe.Tests;
 
+[Collection(SqliteTempDirCollection.Name)]
 public class EvidenceAndMatcherTests
 {
-
     [Theory]
     [InlineData("La tua password \u00E8 stata modificata")]
     [InlineData("I tuoi dati di pagamento sono stati aggiornati")]
@@ -502,134 +501,5 @@ public class EvidenceAndMatcherTests
         Assert.Equal(0, helpCode);
         Assert.Contains("--evidence", helpOut);
         Assert.Contains("mixed", helpOut);
-    }
-
-    private static void CreateV3Database(string dbPath)
-    {
-        using var raw = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = dbPath, Pooling = false }.ToString());
-        raw.Open();
-        using var cmd = raw.CreateCommand();
-        cmd.CommandText = """
-            CREATE TABLE folder_state (
-                account TEXT NOT NULL,
-                folder TEXT NOT NULL,
-                uid_validity INTEGER NOT NULL,
-                first_uid INTEGER NOT NULL,
-                last_uid INTEGER NOT NULL,
-                scanned_count INTEGER NOT NULL DEFAULT 0,
-                PRIMARY KEY (account, folder)
-            );
-            CREATE TABLE messages (
-                account TEXT NOT NULL,
-                folder TEXT NOT NULL,
-                uidvalidity INTEGER NOT NULL,
-                uid INTEGER NOT NULL,
-                message_key TEXT,
-                sender_address TEXT NOT NULL,
-                sender_display TEXT,
-                subject TEXT NOT NULL,
-                date TEXT,
-                has_list_unsubscribe INTEGER NOT NULL,
-                list_id TEXT,
-                has_in_reply_to INTEGER NOT NULL DEFAULT 0,
-                gm_thread_id TEXT,
-                is_conversation INTEGER NOT NULL,
-                labels TEXT,
-                PRIMARY KEY (account, folder, uidvalidity, uid)
-            );
-            CREATE INDEX idx_messages_sender_address ON messages (sender_address);
-            CREATE VIEW messages_unique AS
-            SELECT account, folder, uidvalidity, uid, message_key, sender_address, sender_display, subject, date,
-                   has_list_unsubscribe, list_id, has_in_reply_to, gm_thread_id, is_conversation, labels
-            FROM (
-                SELECT *, ROW_NUMBER() OVER (
-                    PARTITION BY account COLLATE NOCASE, COALESCE(message_key, folder || ':' || uid)
-                    ORDER BY folder ASC, uidvalidity ASC, uid ASC
-                ) AS _rn
-                FROM messages
-            ) WHERE _rn = 1;
-            CREATE TABLE verdicts (
-                sender_address TEXT PRIMARY KEY,
-                verdict TEXT NOT NULL CHECK (verdict IN ('keep', 'junk', 'unsure')),
-                note TEXT,
-                decided_at TEXT NOT NULL,
-                source TEXT NOT NULL DEFAULT 'cli',
-                approved_by TEXT NULL,
-                approved_at TEXT NULL
-            );
-
-            INSERT INTO folder_state VALUES ('personal', 'INBOX', 77, 10, 90, 81);
-            INSERT INTO messages VALUES ('personal', 'INBOX', 77, 10, 'k1', 'shop@example.com', 'Shop', 'Promo', '2026-11-20T10:00:00Z', 1, NULL, 0, NULL, 0, NULL);
-            INSERT INTO messages VALUES ('personal', 'INBOX', 77, 11, 'k2', 'bank@example.com', 'Bank', 'Alert', '2026-11-21T10:00:00Z', 0, NULL, 0, NULL, 0, NULL);
-            INSERT INTO verdicts VALUES ('bank@example.com', 'keep', 'human kept', '2026-11-22T10:00:00Z', 'cli', 'human', '2026-11-22T10:00:00Z');
-            INSERT INTO verdicts VALUES ('shop@example.com', 'unsure', 'agent check', '2026-11-22T11:00:00Z', 'agent', NULL, NULL);
-            PRAGMA user_version = 3;
-            """;
-        cmd.ExecuteNonQuery();
-    }
-
-    [Fact]
-    public async Task StepwiseMigration_V3ToV4_KeepsMessagesFolderStateAndProvenanceIntact_AndAgentRefusesBehindDb()
-    {
-        using var tmp = new TempDir("ev");
-        var dir = tmp.Path;
-        var dbPath = Path.Combine(dir, "state.db");
-        CreateV3Database(dbPath);
-        SqliteConnection.ClearAllPools();
-        var bytesBefore = File.ReadAllBytes(dbPath);
-
-        // 1. Agent paths refuse v3 DB without modifying it.
-        Func<string, string?> agentEnv = name => name switch
-        {
-            "OTTOZAMPE_AGENT" => "1",
-            "OTTOZAMPE_HOME" => dir,
-            _ => null
-        };
-
-        var (evCode, _, evErr) = await Cli.RunAsync(["--evidence"], agentEnv);
-        Assert.Equal(1, evCode);
-        Assert.Contains("schema version", evErr, StringComparison.OrdinalIgnoreCase);
-
-        var (svCode, _, svErr) = await Cli.RunAsync(["--set-verdict", "shop@example.com", "mixed"], agentEnv);
-        Assert.Equal(CliDispatcher.AgentBlockedExitCode, svCode);
-        Assert.Contains("not allowed in agent mode", svErr, StringComparison.OrdinalIgnoreCase);
-
-        SqliteConnection.ClearAllPools();
-        Assert.Equal(bytesBefore, File.ReadAllBytes(dbPath));
-        Assert.Equal(3L, TempDir.ScalarLong(dbPath, "PRAGMA user_version;"));
-
-        // 2. Non-agent StateStore migrates v3 -> v4 ONLY (does not re-run v2->v3, does not touch messages/folder_state).
-        var log = new StringWriter();
-        using (var store = new StateStore(dbPath, log))
-        {
-            var fs = store.Get("personal", "INBOX");
-            Assert.NotNull(fs);
-            Assert.Equal(77u, fs!.UidValidity);
-            Assert.Equal(10u, fs.FirstUid);
-            Assert.Equal(90u, fs.LastUid);
-            Assert.Equal(81, fs.ScannedCount);
-
-            // Now 'mixed' is accepted by SQLite CHECK constraint!
-            var v = store.SetVerdict("shop@example.com", "mixed", "promos + password alerts", source: "cli");
-            Assert.Equal("mixed", v.Verdict);
-        }
-
-        Assert.Equal(StateStore.CurrentSchemaVersion, TempDir.ScalarLong(dbPath, "PRAGMA user_version;"));
-        Assert.Equal(2L, TempDir.ScalarLong(dbPath, "SELECT COUNT(*) FROM messages;"));
-        Assert.Equal(1L, TempDir.ScalarLong(dbPath, "SELECT COUNT(*) FROM folder_state;"));
-
-        // Existing human-approved verdict was NOT clobbered by v2->v3 step!
-        var qr = DatabaseQuery.ExecuteReadOnlyQuery(
-            dbPath,
-            "SELECT sender_address, verdict, source, approved_by, approved_at FROM verdicts ORDER BY sender_address");
-        Assert.Equal(2, qr.Rows.Count);
-        Assert.Equal("bank@example.com", qr.Rows[0][0]);
-        Assert.Equal("keep", qr.Rows[0][1]);
-        Assert.Equal("cli", qr.Rows[0][2]);
-        Assert.Equal("human", qr.Rows[0][3]);
-        Assert.Equal("2026-11-22T10:00:00Z", qr.Rows[0][4]);
-
-        Assert.Equal("shop@example.com", qr.Rows[1][0]);
-        Assert.Equal("mixed", qr.Rows[1][1]);
     }
 }

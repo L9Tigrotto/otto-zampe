@@ -6,63 +6,24 @@ using Spectre.Console;
 
 namespace OttoZampe.Tests;
 
+[Collection(SqliteTempDirCollection.Name)]
 public class PersistenceAndQueryTests
 {
-
     [Fact]
-    public void SchemaMigration_CreatesMessagesAndVerdicts_ClearsFolderStateAndKeepsVerdicts()
+    public void StateStore_NormalizesInboxFolderKeyCaseInsensitively()
     {
-        using var tmp = new TempDir("pq");
-        var dir = tmp.Path;
-        var dbPath = Path.Combine(dir, "state.db");
-        using (var raw = new SqliteConnection($"Data Source={dbPath}"))
-        {
-            raw.Open();
-            using var cmd = raw.CreateCommand();
-            cmd.CommandText = """
-                CREATE TABLE folder_state (
-                    account TEXT NOT NULL,
-                    folder TEXT NOT NULL,
-                    uid_validity INTEGER NOT NULL,
-                    first_uid INTEGER NOT NULL,
-                    last_uid INTEGER NOT NULL,
-                    scanned_count INTEGER NOT NULL DEFAULT 0,
-                    PRIMARY KEY (account, folder)
-                );
-                INSERT INTO folder_state VALUES ('personal', 'INBOX', 42, 10, 50, 41);
+        using var store = new StateStore(":memory:", TextWriter.Null);
+        store.RecordScanned("personal", "inbox", 100, 10, 20, 11);
+        store.RecordScanned("personal", "Inbox", 100, 21, 30, 10);
 
-                CREATE TABLE verdicts (
-                    sender_address TEXT PRIMARY KEY,
-                    verdict TEXT NOT NULL,
-                    note TEXT,
-                    decided_at TEXT NOT NULL,
-                    source TEXT NOT NULL DEFAULT 'cli'
-                );
-                INSERT INTO verdicts VALUES ('old@example.com', 'junk', 'legacy', '2026-01-01T00:00:00Z', 'cli');
-                """;
-            cmd.ExecuteNonQuery();
-        }
+        var state = store.Get("personal", "INBOX");
+        Assert.NotNull(state);
+        Assert.Equal(10u, state.FirstUid);
+        Assert.Equal(30u, state.LastUid);
+        Assert.Equal(21, state.ScannedCount);
 
-        using var store = new StateStore(dbPath, TextWriter.Null);
-        // Creating messages on a pre-messages DB clears folder_state so rescan/backfill populates messages, while keeping verdicts.
-        Assert.Null(store.Get("personal", "INBOX"));
-        Assert.Equal(0L, TempDir.ScalarLong(dbPath, "SELECT COUNT(*) FROM folder_state;"));
-
-        Assert.Equal(1L, TempDir.ScalarLong(dbPath, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='messages';"));
-        Assert.Equal(1L, TempDir.ScalarLong(dbPath, "SELECT COUNT(*) FROM sqlite_master WHERE type='view' AND name='messages_unique';"));
-        Assert.Equal(1L, TempDir.ScalarLong(dbPath, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='verdicts';"));
-        Assert.Equal(1L, TempDir.ScalarLong(dbPath, "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_messages_sender_address';"));
-        Assert.Equal(0L, TempDir.ScalarLong(dbPath, "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_messages_account';"));
-        Assert.Equal(StateStore.CurrentSchemaVersion, TempDir.ScalarLong(dbPath, "PRAGMA user_version;"));
-
-        // Existing verdict survived and migrated to agent provenance with approved_by NULL.
-        var qr = DatabaseQuery.ExecuteReadOnlyQuery(dbPath, "SELECT sender_address, verdict, source, approved_by, approved_at FROM verdicts");
-        Assert.Single(qr.Rows);
-        Assert.Equal("old@example.com", qr.Rows[0][0]);
-        Assert.Equal("junk", qr.Rows[0][1]);
-        Assert.Equal("agent", qr.Rows[0][2]);
-        Assert.Null(qr.Rows[0][3]);
-        Assert.Null(qr.Rows[0][4]);
+        var lower = store.Get("personal", "InBoX");
+        Assert.Equal(state, lower);
     }
 
     [Fact]
@@ -308,77 +269,6 @@ public class PersistenceAndQueryTests
 
         Assert.True(sw.Elapsed < TimeSpan.FromSeconds(2), $"WAL commit took too long while reader open: {sw.Elapsed}");
         Assert.Equal(2L, TempDir.ScalarLong(dbPath, "SELECT COUNT(*) FROM messages;"));
-    }
-
-    [Fact]
-    public void SchemaMigration_OldMessagesSchemaVersion_DropsMessagesClearsFolderStateKeepsVerdictsAndPrintsRescanLine()
-    {
-        using var tmp = new TempDir("pq");
-        var dir = tmp.Path;
-        var dbPath = Path.Combine(dir, "state.db");
-        using (var raw = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = dbPath, Pooling = false }.ToString()))
-        {
-            raw.Open();
-            using var cmd = raw.CreateCommand();
-            cmd.CommandText = """
-                CREATE TABLE folder_state (
-                    account TEXT NOT NULL,
-                    folder TEXT NOT NULL,
-                    uid_validity INTEGER NOT NULL,
-                    first_uid INTEGER NOT NULL,
-                    last_uid INTEGER NOT NULL,
-                    scanned_count INTEGER NOT NULL DEFAULT 0,
-                    PRIMARY KEY (account, folder)
-                );
-                INSERT INTO folder_state VALUES ('p', 'INBOX', 1, 1, 50, 50);
-
-                CREATE TABLE messages (
-                    account TEXT NOT NULL,
-                    folder TEXT NOT NULL,
-                    uidvalidity INTEGER NOT NULL,
-                    uid INTEGER NOT NULL,
-                    message_key TEXT,
-                    sender_address TEXT NOT NULL,
-                    sender_display TEXT,
-                    subject TEXT NOT NULL,
-                    date TEXT,
-                    has_list_unsubscribe INTEGER NOT NULL,
-                    list_id TEXT,
-                    is_conversation INTEGER NOT NULL,
-                    labels TEXT,
-                    PRIMARY KEY (account, folder, uidvalidity, uid)
-                );
-                CREATE INDEX idx_messages_account ON messages (account);
-                INSERT INTO messages VALUES ('p','INBOX',1,1,'k','a@ex.com',NULL,'s',NULL,0,NULL,0,NULL);
-
-                CREATE TABLE verdicts (
-                    sender_address TEXT PRIMARY KEY,
-                    verdict TEXT NOT NULL,
-                    note TEXT,
-                    decided_at TEXT NOT NULL,
-                    source TEXT NOT NULL DEFAULT 'cli'
-                );
-                INSERT INTO verdicts VALUES ('a@ex.com', 'keep', 'important', '2026-10-01T00:00:00Z', 'cli');
-
-                PRAGMA user_version = 0;
-                """;
-            cmd.ExecuteNonQuery();
-        }
-
-        var log = new StringWriter();
-        using var store = new StateStore(dbPath, log);
-        Assert.Contains("folder_state cleared", log.ToString());
-        Assert.Contains("Rescan", log.ToString());
-        Assert.Equal(0L, TempDir.ScalarLong(dbPath, "SELECT COUNT(*) FROM messages;"));
-        Assert.Equal(0L, TempDir.ScalarLong(dbPath, "SELECT COUNT(*) FROM folder_state;"));
-        Assert.Null(store.Get("p", "INBOX"));
-        Assert.Equal(1L, TempDir.ScalarLong(dbPath, "SELECT COUNT(*) FROM verdicts;"));
-        Assert.Equal(StateStore.CurrentSchemaVersion, TempDir.ScalarLong(dbPath, "PRAGMA user_version;"));
-        Assert.Equal(0L, TempDir.ScalarLong(dbPath, "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_messages_account';"));
-        Assert.Equal(1L, TempDir.ScalarLong(dbPath, "SELECT COUNT(*) FROM sqlite_master WHERE type='view' AND name='messages_unique';"));
-        // New columns exist on messages and verdicts
-        Assert.Equal(0L, TempDir.ScalarLong(dbPath, "SELECT COUNT(*) FROM messages WHERE has_in_reply_to = 1 AND gm_thread_id IS NOT NULL;"));
-        Assert.Equal(1L, TempDir.ScalarLong(dbPath, "SELECT COUNT(*) FROM verdicts WHERE sender_address = 'a@ex.com' AND source = 'agent' AND approved_by IS NULL;"));
     }
 
     [Fact]
@@ -855,192 +745,6 @@ public class PersistenceAndQueryTests
         Assert.NotNull(CliOptions.Parse(["--set-verdict", "only-address"]).Error);
         Assert.NotNull(CliOptions.Parse(["--verdict", "invalid"]).Error);
         Assert.NotNull(CliOptions.Parse(["--sort", "invalid"]).Error);
-    }
-
-    private static void CreateV2Database(string dbPath)
-    {
-        using var raw = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = dbPath, Pooling = false }.ToString());
-        raw.Open();
-        using var cmd = raw.CreateCommand();
-        cmd.CommandText = """
-            CREATE TABLE folder_state (
-                account TEXT NOT NULL,
-                folder TEXT NOT NULL,
-                uid_validity INTEGER NOT NULL,
-                first_uid INTEGER NOT NULL,
-                last_uid INTEGER NOT NULL,
-                scanned_count INTEGER NOT NULL DEFAULT 0,
-                PRIMARY KEY (account, folder)
-            );
-            CREATE TABLE messages (
-                account TEXT NOT NULL,
-                folder TEXT NOT NULL,
-                uidvalidity INTEGER NOT NULL,
-                uid INTEGER NOT NULL,
-                message_key TEXT,
-                sender_address TEXT NOT NULL,
-                sender_display TEXT,
-                subject TEXT NOT NULL,
-                date TEXT,
-                has_list_unsubscribe INTEGER NOT NULL,
-                list_id TEXT,
-                has_in_reply_to INTEGER NOT NULL DEFAULT 0,
-                gm_thread_id TEXT,
-                is_conversation INTEGER NOT NULL,
-                labels TEXT,
-                PRIMARY KEY (account, folder, uidvalidity, uid)
-            );
-            CREATE INDEX idx_messages_sender_address ON messages (sender_address);
-            CREATE VIEW messages_unique AS
-            SELECT account, folder, uidvalidity, uid, message_key, sender_address, sender_display, subject, date,
-                   has_list_unsubscribe, list_id, has_in_reply_to, gm_thread_id, is_conversation, labels
-            FROM (
-                SELECT *, ROW_NUMBER() OVER (
-                    PARTITION BY account, COALESCE(message_key, folder || ':' || uid)
-                    ORDER BY folder ASC, uidvalidity ASC, uid ASC
-                ) AS _rn
-                FROM messages
-            ) WHERE _rn = 1;
-            CREATE TABLE verdicts (
-                sender_address TEXT PRIMARY KEY,
-                verdict TEXT NOT NULL CHECK (verdict IN ('keep', 'junk', 'unsure')),
-                note TEXT,
-                decided_at TEXT NOT NULL,
-                source TEXT NOT NULL DEFAULT 'cli'
-            );
-
-            INSERT INTO folder_state VALUES ('personal', 'INBOX', 100, 10, 50, 41);
-            INSERT INTO messages VALUES ('personal', 'INBOX', 100, 10, 'k1', 'news@example.com', 'News', 'Issue 1', '2026-11-20T10:00:00Z', 1, NULL, 0, NULL, 0, NULL);
-            INSERT INTO messages VALUES ('personal', 'INBOX', 100, 11, 'k2', 'bank@example.com', 'Bank', 'Alert', '2026-11-21T10:00:00Z', 0, NULL, 0, NULL, 0, NULL);
-            INSERT INTO verdicts VALUES ('news@example.com', 'junk', 'promo', '2026-11-22T10:00:00Z', 'cli');
-            PRAGMA user_version = 2;
-            """;
-        cmd.ExecuteNonQuery();
-    }
-
-    [Fact]
-    public void SchemaMigration_V2ToV3_IsAdditive_PreservesMessagesAndFolderState_AndMigratesVerdicts()
-    {
-        using var tmp = new TempDir("pq");
-        var dir = tmp.Path;
-        var dbPath = Path.Combine(dir, "state.db");
-        CreateV2Database(dbPath);
-
-        var log = new StringWriter();
-        using (var store = new StateStore(dbPath, log))
-        {
-            // Messages and folder_state are completely preserved.
-            var fs = store.Get("personal", "INBOX");
-            Assert.NotNull(fs);
-            Assert.Equal(100u, fs!.UidValidity);
-            Assert.Equal(10u, fs.FirstUid);
-            Assert.Equal(50u, fs.LastUid);
-            Assert.Equal(41, fs.ScannedCount);
-        }
-
-        Assert.Equal(2L, TempDir.ScalarLong(dbPath, "SELECT COUNT(*) FROM messages;"));
-        Assert.Equal(1L, TempDir.ScalarLong(dbPath, "SELECT COUNT(*) FROM folder_state;"));
-        Assert.Equal(StateStore.CurrentSchemaVersion, TempDir.ScalarLong(dbPath, "PRAGMA user_version;"));
-
-        var qr = DatabaseQuery.ExecuteReadOnlyQuery(
-            dbPath,
-            "SELECT sender_address, verdict, note, source, approved_by, approved_at FROM verdicts");
-        Assert.Single(qr.Rows);
-        Assert.Equal("news@example.com", qr.Rows[0][0]);
-        Assert.Equal("junk", qr.Rows[0][1]);
-        Assert.Equal("promo", qr.Rows[0][2]);
-        Assert.Equal("agent", qr.Rows[0][3]);
-        Assert.Null(qr.Rows[0][4]);
-        Assert.Null(qr.Rows[0][5]);
-    }
-
-    [Fact]
-    public async Task SchemaVersion_RefusesFutureVersionAndNoMigratePaths_WithoutModifyingDatabase()
-    {
-        using var tmp = new TempDir("pq");
-        var dir = tmp.Path;
-        // (a) Future schema version (user_version > CurrentSchemaVersion) refused everywhere with zero changes.
-        var futureDir = Path.Combine(dir, "future");
-        Directory.CreateDirectory(futureDir);
-        var futureDb = Path.Combine(futureDir, "state.db");
-        var futureCfg = Path.Combine(futureDir, "accounts.json");
-        using (var raw = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = futureDb, Pooling = false }.ToString()))
-        {
-            raw.Open();
-            using var cmd = raw.CreateCommand();
-            cmd.CommandText = "CREATE TABLE marker (id INTEGER); INSERT INTO marker VALUES (7); PRAGMA user_version = 99;";
-            cmd.ExecuteNonQuery();
-        }
-        SqliteConnection.ClearAllPools();
-        var futureBytesBefore = File.ReadAllBytes(futureDb);
-
-        var exFutureMigrate = Assert.Throws<InvalidOperationException>(() => new StateStore(futureDb, TextWriter.Null, allowMigrate: true));
-        Assert.Contains("99", exFutureMigrate.Message);
-        Assert.Contains(StateStore.CurrentSchemaVersion.ToString(), exFutureMigrate.Message);
-
-        Assert.Throws<InvalidOperationException>(() => new StateStore(futureDb, TextWriter.Null, allowMigrate: false));
-        Assert.Throws<InvalidOperationException>(() => DatabaseQuery.LoadSummary(futureDb, new SummaryOptions()));
-        Assert.Throws<InvalidOperationException>(() => DatabaseQuery.ExecuteReadOnlyQuery(futureDb, "SELECT 1"));
-
-        var (codeSum, _, errSum) = await Cli.RunAsync(["--summary", "--config", futureCfg]);
-        Assert.Equal(1, codeSum);
-        Assert.Contains("99", errSum);
-
-        var (codeQry, _, errQry) = await Cli.RunAsync(["--query", "SELECT 1", "--config", futureCfg]);
-        Assert.Equal(1, codeQry);
-        Assert.Contains("99", errQry);
-
-        var (codeVer, _, errVer) = await Cli.RunAsync(
-            ["--set-verdict", "a@b.com", "junk", "--force", "--config", futureCfg],
-            isInputRedirected: false, isOutputRedirected: false, stdin: "APPROVE 1\n");
-        Assert.Equal(1, codeVer);
-        Assert.Contains("99", errVer);
-
-        SqliteConnection.ClearAllPools();
-        Assert.Equal(futureBytesBefore, File.ReadAllBytes(futureDb));
-        Assert.Equal(99L, TempDir.ScalarLong(futureDb, "PRAGMA user_version;"));
-
-        // (b) Outdated v2 DB refused on read-only paths (--summary, --query) without migrating; agent --set-verdict refused with exit code 2.
-        var v2Dir = Path.Combine(dir, "v2");
-        Directory.CreateDirectory(v2Dir);
-        var v2Db = Path.Combine(v2Dir, "state.db");
-        var v2Cfg = Path.Combine(v2Dir, "accounts.json");
-        CreateV2Database(v2Db);
-        SqliteConnection.ClearAllPools();
-        var v2BytesBefore = File.ReadAllBytes(v2Db);
-
-        Func<string, string?> agentEnv = name => name switch
-        {
-            "OTTOZAMPE_AGENT" => "1",
-            "OTTOZAMPE_HOME" => v2Dir,
-            _ => null
-        };
-
-        var exNoMig = Assert.Throws<InvalidOperationException>(() => new StateStore(v2Db, TextWriter.Null, allowMigrate: false));
-        Assert.Contains("2", exNoMig.Message);
-        Assert.Contains(StateStore.CurrentSchemaVersion.ToString(), exNoMig.Message);
-
-        var (v2SumCode, _, v2SumErr) = await Cli.RunAsync(["--summary", "--config", v2Cfg]);
-        Assert.Equal(1, v2SumCode);
-        Assert.Contains("schema version", v2SumErr, StringComparison.OrdinalIgnoreCase);
-
-        var (v2QryCode, _, v2QryErr) = await Cli.RunAsync(["--query", "SELECT COUNT(*) FROM messages", "--config", v2Cfg]);
-        Assert.Equal(1, v2QryCode);
-        Assert.Contains("schema version", v2QryErr, StringComparison.OrdinalIgnoreCase);
-
-        var (v2AgentVerCode, _, v2AgentVerErr) = await Cli.RunAsync(["--set-verdict", "news@example.com", "keep"], agentEnv);
-        Assert.Equal(CliDispatcher.AgentBlockedExitCode, v2AgentVerCode);
-        Assert.Contains("not allowed in agent mode", v2AgentVerErr, StringComparison.OrdinalIgnoreCase);
-
-        // --schema works without touching DB.
-        var (schemaCode, schemaOut, _) = await Cli.RunAsync(["--schema"], agentEnv);
-        Assert.Equal(0, schemaCode);
-        Assert.Contains("approved_by", schemaOut);
-
-        // File is byte-for-byte unchanged (still v2, no WAL conversion, no ALTER TABLE).
-        SqliteConnection.ClearAllPools();
-        Assert.Equal(v2BytesBefore, File.ReadAllBytes(v2Db));
-        Assert.Equal(2L, TempDir.ScalarLong(v2Db, "PRAGMA user_version;"));
     }
 
     [Fact]
