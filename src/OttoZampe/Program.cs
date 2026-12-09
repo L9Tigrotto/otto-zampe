@@ -361,7 +361,7 @@ public static class CliDispatcher
                     var typed = inReader.ReadLine();
                     if (!string.Equals(typed, expectedToken, StringComparison.Ordinal))
                     {
-                        ui.WriteWarning("Aborted; no changes made.");
+                        ui.WriteWarning(FormatAbortMessage(expectedToken, typed));
                         return 1;
                     }
                 }
@@ -428,7 +428,7 @@ public static class CliDispatcher
                         var typed = inReader.ReadLine();
                         if (!string.Equals(typed, expectedToken, StringComparison.Ordinal))
                         {
-                            ui.WriteWarning("Aborted; no changes made.");
+                            ui.WriteWarning(FormatAbortMessage(expectedToken, typed));
                             return 1;
                         }
                     }
@@ -613,6 +613,8 @@ public static class CliDispatcher
                     DryRun: cli.DryRun,
                     ThoroughThreads: cli.ThoroughThreads);
 
+                string? expectedApplyToken = null;
+                string? typedApplyToken = null;
                 var result = await CleanupRunner.ApplyAsync(
                     applyStore,
                     matchedAccount,
@@ -622,8 +624,10 @@ public static class CliDispatcher
                     readConfirmation: expectedToken =>
                     {
                         applySteps?.Stop();
+                        expectedApplyToken = expectedToken;
                         ui.WriteConfirmationPrompt(expectedToken);
-                        return inReader.ReadLine();
+                        typedApplyToken = inReader.ReadLine();
+                        return typedApplyToken;
                     },
                     nowUtc: nowUtc,
                     batchDelay: batchDelay,
@@ -647,7 +651,7 @@ public static class CliDispatcher
 
                 if (result.Aborted)
                 {
-                    ui.WriteWarning("Aborted; no changes made.");
+                    ui.WriteWarning(FormatAbortMessage(expectedApplyToken, typedApplyToken));
                     return 1;
                 }
 
@@ -727,6 +731,8 @@ public static class CliDispatcher
                     ui.WriteInfo(undoSchemaMsg);
 
                 var undoOptions = new UndoOptions(cli.UndoRunId, cli.AccountFilter);
+                string? expectedUndoToken = null;
+                string? typedUndoToken = null;
                 var result = await CleanupRunner.UndoAsync(
                     undoStore,
                     undoAccounts,
@@ -742,8 +748,10 @@ public static class CliDispatcher
                     readConfirmation: expectedToken =>
                     {
                         undoSteps?.Stop();
+                        expectedUndoToken = expectedToken;
                         ui.WriteConfirmationPrompt(expectedToken);
-                        return inReader.ReadLine();
+                        typedUndoToken = inReader.ReadLine();
+                        return typedUndoToken;
                     },
                     batchDelay: batchDelay,
                     cancellationToken: undoCts.Token,
@@ -757,7 +765,7 @@ public static class CliDispatcher
 
                 if (result.AnyAborted)
                 {
-                    ui.WriteWarning("Aborted; no changes made.");
+                    ui.WriteWarning(FormatAbortMessage(expectedUndoToken, typedUndoToken));
                     return 1;
                 }
 
@@ -945,7 +953,7 @@ public static class CliDispatcher
                 var typed = inReader.ReadLine();
                 if (!string.Equals(typed, expectedToken, StringComparison.Ordinal))
                 {
-                    ui.WriteWarning("Aborted; no changes made.");
+                    ui.WriteWarning(FormatAbortMessage(expectedToken, typed));
                     return 1;
                 }
 
@@ -1177,6 +1185,23 @@ public static class CliDispatcher
         {
             Console.CancelKeyPress -= cancelHandler;
         }
+    }
+
+    private static string FormatAbortMessage(string? expectedToken, string? typed)
+    {
+        if (string.IsNullOrEmpty(expectedToken))
+            return "Aborted; no changes made.";
+
+        var cleanExpected = ConsoleUi.SanitizeForTerminal(expectedToken);
+        if (typed is null)
+            return $"Aborted; no changes made. Expected '{cleanExpected}' (end of input).";
+
+        // Keep leading/trailing spaces so a trailing space mismatch stays visible inside quotes.
+        var cleanTyped = ConsoleUi.Truncate(ConsoleUi.SanitizeForTerminal(typed, trim: false), 40);
+        if (string.Equals(cleanTyped, cleanExpected, StringComparison.Ordinal))
+            return $"Aborted; no changes made. Expected '{cleanExpected}' (input contained hidden characters).";
+
+        return $"Aborted; no changes made. Expected '{cleanExpected}' (got '{cleanTyped}').";
     }
 
     private static void WarnIgnoredCommandFlags(CliOptions cli, ConsoleUi ui)

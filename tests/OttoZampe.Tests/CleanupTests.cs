@@ -3291,4 +3291,116 @@ public class CleanupTests
             TryDeleteDir(dir);
         }
     }
+
+    [Fact]
+    public async Task ConfirmationMismatch_ShowsExpectedAndSanitizedTypedText_AndKeepsExitCode1()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var dbPath = Path.Combine(dir, "state.db");
+            var cfgPath = WriteAccountsConfig(dir, "personal", "me@example.com");
+            using (var store = new StateStore(dbPath, TextWriter.Null))
+            {
+                var msgs = Enumerable.Range(1, 3)
+                    .Select(i => MakePromoMessage("personal", "promo@shop.example", (uint)i, gmThreadId: 9100UL + (ulong)i))
+                    .ToList();
+                store.ApplyUpdates([new PendingStateUpdate("personal", AllFolder, 100, 1, 3, 3)], msgs);
+            }
+
+            // 1. --set-verdict junk: trailing space stays visible inside quotes.
+            var svErr = new StringWriter();
+            var svCode = await CliDispatcher.RunAsync(
+                ["--set-verdict", "promo@shop.example", "junk", "--config", cfgPath, "--plain"],
+                new StringWriter(), svErr, _ => null, isInputRedirected: false, isOutputRedirected: false,
+                stdin: new StringReader("APPROVE 1 \n"));
+            Assert.Equal(1, svCode);
+            Assert.Contains("Aborted; no changes made.", svErr.ToString());
+            Assert.Contains("Expected 'APPROVE 1' (got 'APPROVE 1 ')", svErr.ToString());
+
+            // 2. --import-verdicts --approve: control/bidi chars in typed text are stripped.
+            var csvPath = Path.Combine(dir, "verdicts.csv");
+            File.WriteAllText(csvPath, "sender_address,verdict,note\npromo@shop.example,junk,bulk\n");
+            var impErr = new StringWriter();
+            var impCode = await CliDispatcher.RunAsync(
+                ["--import-verdicts", csvPath, "--approve", "--config", cfgPath, "--plain"],
+                new StringWriter(), impErr, _ => null, isInputRedirected: false, isOutputRedirected: false,
+                stdin: new StringReader("approve 1\u001b[31m\u202e\u0007\n"));
+            Assert.Equal(1, impCode);
+            var impErrText = impErr.ToString();
+            Assert.Contains("Aborted; no changes made.", impErrText);
+            Assert.Contains("Expected 'APPROVE 1'", impErrText);
+            Assert.Contains("approve 1[31m", impErrText);
+            Assert.DoesNotContain('\u001b', impErrText);
+            Assert.DoesNotContain('\u202e', impErrText);
+            Assert.DoesNotContain('\u0007', impErrText);
+
+            // Approve the verdict and create a plan so we can test --apply and --undo aborts.
+            using (var store = new StateStore(dbPath, TextWriter.Null, allowMigrate: false))
+                store.SetVerdict("promo@shop.example", "junk", null, source: "cli");
+            var plan = CleanupPlanner.CreatePlan(dbPath, CleanupPolicy.Default, new PlanOptions(), NowUtc);
+
+            var credStore = new FakeCredentialStore();
+            credStore.Set("personal", "app-pw-1234", "imap.gmail.com|993|me@example.com");
+
+            FakeMessageLabeler MakeFake()
+            {
+                var f = new FakeMessageLabeler { LiveUidValidity = 100 };
+                for (uint u = 1; u <= 3; u++)
+                    f.LiveMessages[u] = new LiveMessageMetadata(u, 10_000UL + u, 9100UL + u, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox"], "Weekly deals 50% off");
+                return f;
+            }
+
+            // 3. --apply: lowercase token shows expected LABEL 3 and typed text.
+            var applyErr = new StringWriter();
+            var applyCode = await CliDispatcher.RunAsync(
+                ["--apply", plan.PlanId!, "--account", "personal", "--config", cfgPath, "--plain"],
+                new StringWriter(), applyErr, _ => null, isInputRedirected: false, isOutputRedirected: false,
+                credentialStore: credStore, labelerFactory: (_, _) => MakeFake(),
+                stdin: new StringReader("label 3\n"), clock: () => NowUtc, batchDelay: TimeSpan.Zero);
+            Assert.Equal(1, applyCode);
+            Assert.Contains("Aborted; no changes made.", applyErr.ToString());
+            Assert.Contains("Expected 'LABEL 3' (got 'label 3')", applyErr.ToString());
+
+            // Actually apply so we can test --undo abort on EOF.
+            var liveFake = MakeFake();
+            var applyOkOut = new StringWriter();
+            var applyOk = await CliDispatcher.RunAsync(
+                ["--apply", plan.PlanId!, "--account", "personal", "--config", cfgPath, "--plain"],
+                applyOkOut, new StringWriter(), _ => null, isInputRedirected: false, isOutputRedirected: false,
+                credentialStore: credStore, labelerFactory: (_, _) => liveFake,
+                stdin: new StringReader("LABEL 3\n"), clock: () => NowUtc, batchDelay: TimeSpan.Zero);
+            Assert.Equal(0, applyOk);
+            var runId = Regex.Match(applyOkOut.ToString(), @"Run ID:\s*(\S+)").Groups[1].Value;
+            Assert.False(string.IsNullOrEmpty(runId));
+
+            // 4. --undo: EOF shows expected UNDO 3 and end of input.
+            var undoErr = new StringWriter();
+            var undoCode = await CliDispatcher.RunAsync(
+                ["--undo", runId, "--account", "personal", "--config", cfgPath, "--plain"],
+                new StringWriter(), undoErr, _ => null, isInputRedirected: false, isOutputRedirected: false,
+                credentialStore: credStore, labelerFactory: (_, _) => liveFake,
+                stdin: new StringReader(""), clock: () => NowUtc, batchDelay: TimeSpan.Zero);
+            Assert.Equal(1, undoCode);
+            Assert.Contains("Aborted; no changes made.", undoErr.ToString());
+            Assert.Contains("Expected 'UNDO 3' (end of input)", undoErr.ToString());
+
+            // 5. --rebind-credentials: invisible char in matching text is called out instead of showing identical strings.
+            var rebindStore = new FakeCredentialStore();
+            rebindStore.Set("personal", "app-pw-1234", "imap.old.example|993|me@example.com");
+            var rebindErr = new StringWriter();
+            var rebindCode = await CliDispatcher.RunAsync(
+                ["--rebind-credentials", "--config", cfgPath, "--plain"],
+                new StringWriter(), rebindErr, _ => null, isInputRedirected: false, isOutputRedirected: false,
+                credentialStore: rebindStore,
+                stdin: new StringReader("REBIND 1\u200b\n"));
+            Assert.Equal(1, rebindCode);
+            Assert.Contains("Aborted; no changes made.", rebindErr.ToString());
+            Assert.Contains("Expected 'REBIND 1' (input contained hidden characters)", rebindErr.ToString());
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
 }

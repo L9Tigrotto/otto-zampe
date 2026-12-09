@@ -140,7 +140,9 @@ public sealed class ConsoleUi
             or (>= 0x180B and <= 0x180F)
             or (>= 0x17B4 and <= 0x17B5);
 
-    public static string SanitizeForTerminal(string? value)
+    public static string SanitizeForTerminal(string? value) => SanitizeForTerminal(value, trim: true);
+
+    internal static string SanitizeForTerminal(string? value, bool trim)
     {
         if (string.IsNullOrEmpty(value))
             return "";
@@ -212,7 +214,7 @@ public sealed class ConsoleUi
             sb.Append(buf[..written]);
         }
 
-        return sb.ToString().Trim();
+        return trim ? sb.ToString().Trim() : sb.ToString();
     }
 
     public static string FormatSenderForDisplay(string? sender, int maxLength = 0)
