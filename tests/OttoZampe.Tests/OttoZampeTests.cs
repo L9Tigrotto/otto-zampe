@@ -621,47 +621,40 @@ public class OttoZampeTests
         Assert.Null(store.Get("personal", "Archive"));
         Assert.Null(store.Get("personal", "Receipts"));
 
-        var reportsDir = Path.Combine(Path.GetTempPath(), $"OttoZampe-fail-{Guid.NewGuid():N}");
-        try
-        {
-            Reporter.WriteReportAndCommit(
-                reportsDir,
-                new DateTimeOffset(2026, 11, 27, 12, 0, 0, TimeSpan.Zero),
-                accountResult.Messages,
-                accountResult.FolderProgress,
-                store,
-                accountResult.PendingStateUpdates);
+        using var reportsTmp = new TempDir("fail");
+        var reportsDir = reportsTmp.Path;
+        Reporter.WriteReportAndCommit(
+            reportsDir,
+            new DateTimeOffset(2026, 11, 27, 12, 0, 0, TimeSpan.Zero),
+            accountResult.Messages,
+            accountResult.FolderProgress,
+            store,
+            accountResult.PendingStateUpdates);
 
-            // Finished folders advanced.
-            var archiveState = store.Get("personal", "Archive")!;
-            Assert.Equal(1u, archiveState.FirstUid);
-            Assert.Equal(10u, archiveState.LastUid);
-            Assert.Equal(10, archiveState.ScannedCount);
+        // Finished folders advanced.
+        var archiveState = store.Get("personal", "Archive")!;
+        Assert.Equal(1u, archiveState.FirstUid);
+        Assert.Equal(10u, archiveState.LastUid);
+        Assert.Equal(10, archiveState.ScannedCount);
 
-            var receiptsState = store.Get("personal", "Receipts")!;
-            Assert.Equal(1u, receiptsState.FirstUid);
-            Assert.Equal(5u, receiptsState.LastUid);
+        var receiptsState = store.Get("personal", "Receipts")!;
+        Assert.Equal(1u, receiptsState.FirstUid);
+        Assert.Equal(5u, receiptsState.LastUid);
 
-            // INBOX kept batch 1 (UIDs 11..210) contiguously above prior last_uid 10.
-            var inboxState = store.Get("personal", "INBOX")!;
-            Assert.Equal(1u, inboxState.FirstUid);
-            Assert.Equal(210u, inboxState.LastUid);
-            Assert.Equal(210, inboxState.ScannedCount);
+        // INBOX kept batch 1 (UIDs 11..210) contiguously above prior last_uid 10.
+        var inboxState = store.Get("personal", "INBOX")!;
+        Assert.Equal(1u, inboxState.FirstUid);
+        Assert.Equal(210u, inboxState.LastUid);
+        Assert.Equal(210, inboxState.ScannedCount);
 
-            // Sent kept batch 1 (descending UIDs 250..51) WITHOUT promoting first_uid to 1.
-            var sentState = store.Get("personal", "Sent")!;
-            Assert.Equal(51u, sentState.FirstUid);
-            Assert.Equal(250u, sentState.LastUid);
-            Assert.Equal(200, sentState.ScannedCount);
+        // Sent kept batch 1 (descending UIDs 250..51) WITHOUT promoting first_uid to 1.
+        var sentState = store.Get("personal", "Sent")!;
+        Assert.Equal(51u, sentState.FirstUid);
+        Assert.Equal(250u, sentState.LastUid);
+        Assert.Equal(200, sentState.ScannedCount);
 
-            // Spam failed on batch 1 (0 completed batches) -> no state written.
-            Assert.Null(store.Get("personal", "Spam"));
-        }
-        finally
-        {
-            if (Directory.Exists(reportsDir))
-                Directory.Delete(reportsDir, recursive: true);
-        }
+        // Spam failed on batch 1 (0 completed batches) -> no state written.
+        Assert.Null(store.Get("personal", "Spam"));
     }
 
     [Fact]
@@ -766,26 +759,19 @@ public class OttoZampeTests
         Assert.NotNull(folderResult.PendingUpdate);
 
         // Point reportsDir at an existing regular file so Directory.CreateDirectory throws IOException.
-        var blockingFile = Path.Combine(Path.GetTempPath(), $"OttoZampe-block-{Guid.NewGuid():N}.tmp");
+        using var tmp = new TempDir("block");
+        var blockingFile = tmp.Combine("blocking.tmp");
         File.WriteAllText(blockingFile, "not a directory");
-        try
-        {
-            Assert.Throws<IOException>(() =>
-                Reporter.WriteReportAndCommit(
-                    blockingFile,
-                    new DateTimeOffset(2026, 11, 27, 12, 0, 0, TimeSpan.Zero),
-                    folderResult.Messages,
-                    [folderResult.Progress],
-                    store,
-                    [folderResult.PendingUpdate!]));
+        Assert.Throws<IOException>(() =>
+            Reporter.WriteReportAndCommit(
+                blockingFile,
+                new DateTimeOffset(2026, 11, 27, 12, 0, 0, TimeSpan.Zero),
+                folderResult.Messages,
+                [folderResult.Progress],
+                store,
+                [folderResult.PendingUpdate!]));
 
-            Assert.Null(store.Get("personal", "INBOX"));
-        }
-        finally
-        {
-            if (File.Exists(blockingFile))
-                File.Delete(blockingFile);
-        }
+        Assert.Null(store.Get("personal", "INBOX"));
     }
 
     [Fact]
@@ -848,45 +834,37 @@ public class OttoZampeTests
     [Fact]
     public void StateStore_MigratesLegacySchema_ByDroppingAndPrintingResetLine()
     {
-        var dbPath = Path.Combine(Path.GetTempPath(), $"OttoZampe-legacy-{Guid.NewGuid():N}.db");
-        try
+        using var tmp = new TempDir("legacy");
+        var dbPath = tmp.Combine("legacy.db");
+        using (var conn = new SqliteConnection($"Data Source={dbPath}"))
         {
-            using (var conn = new SqliteConnection($"Data Source={dbPath}"))
-            {
-                conn.Open();
-                using var cmd = conn.CreateCommand();
-                cmd.CommandText = """
-                    CREATE TABLE folder_state (
-                        account TEXT NOT NULL,
-                        folder TEXT NOT NULL,
-                        uid_validity INTEGER NOT NULL,
-                        last_uid INTEGER NOT NULL,
-                        PRIMARY KEY (account, folder)
-                    );
-                    INSERT INTO folder_state (account, folder, uid_validity, last_uid)
-                    VALUES ('personal', 'INBOX', 100, 500);
-                    """;
-                cmd.ExecuteNonQuery();
-            }
-
-            var log = new StringWriter();
-            using (var store = new StateStore(dbPath, log))
-            {
-                Assert.Contains("reset", log.ToString(), StringComparison.OrdinalIgnoreCase);
-                Assert.Null(store.Get("personal", "INBOX"));
-
-                store.RecordScanned("personal", "INBOX", 100, 10, 20, 11);
-                var saved = store.Get("personal", "INBOX")!;
-                Assert.Equal(10u, saved.FirstUid);
-                Assert.Equal(20u, saved.LastUid);
-                Assert.Equal(11, saved.ScannedCount);
-            }
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                CREATE TABLE folder_state (
+                    account TEXT NOT NULL,
+                    folder TEXT NOT NULL,
+                    uid_validity INTEGER NOT NULL,
+                    last_uid INTEGER NOT NULL,
+                    PRIMARY KEY (account, folder)
+                );
+                INSERT INTO folder_state (account, folder, uid_validity, last_uid)
+                VALUES ('personal', 'INBOX', 100, 500);
+                """;
+            cmd.ExecuteNonQuery();
         }
-        finally
+
+        var log = new StringWriter();
+        using (var store = new StateStore(dbPath, log))
         {
-            SqliteConnection.ClearAllPools();
-            if (File.Exists(dbPath))
-                File.Delete(dbPath);
+            Assert.Contains("reset", log.ToString(), StringComparison.OrdinalIgnoreCase);
+            Assert.Null(store.Get("personal", "INBOX"));
+
+            store.RecordScanned("personal", "INBOX", 100, 10, 20, 11);
+            var saved = store.Get("personal", "INBOX")!;
+            Assert.Equal(10u, saved.FirstUid);
+            Assert.Equal(20u, saved.LastUid);
+            Assert.Equal(11, saved.ScannedCount);
         }
     }
 
@@ -979,31 +957,24 @@ public class OttoZampeTests
     [Fact]
     public void Reporter_WriteReport_FilenameCollision_ProducesDistinctFiles()
     {
-        var reportsDir = Path.Combine(Path.GetTempPath(), $"OttoZampe-reports-{Guid.NewGuid():N}");
+        using var tmp = new TempDir("reports");
+        var reportsDir = tmp.Path;
         var ts = new DateTimeOffset(2026, 11, 27, 10, 15, 30, TimeSpan.Zero);
-        try
-        {
-            var m1 = new[] { new ScannedMessage("a", "INBOX", 1, "one@example.com", "First", ts, null, null) };
-            var m2 = new[] { new ScannedMessage("a", "INBOX", 2, "two@example.com", "Second", ts, null, null) };
-            var m3 = new[] { new ScannedMessage("a", "INBOX", 3, "three@example.com", "Third", ts, null, null) };
+        var m1 = new[] { new ScannedMessage("a", "INBOX", 1, "one@example.com", "First", ts, null, null) };
+        var m2 = new[] { new ScannedMessage("a", "INBOX", 2, "two@example.com", "Second", ts, null, null) };
+        var m3 = new[] { new ScannedMessage("a", "INBOX", 3, "three@example.com", "Third", ts, null, null) };
 
-            var p1 = Reporter.WriteReport(reportsDir, ts, m1);
-            var p2 = Reporter.WriteReport(reportsDir, ts, m2);
-            var p3 = Reporter.WriteReport(reportsDir, ts, m3);
+        var p1 = Reporter.WriteReport(reportsDir, ts, m1);
+        var p2 = Reporter.WriteReport(reportsDir, ts, m2);
+        var p3 = Reporter.WriteReport(reportsDir, ts, m3);
 
-            Assert.Equal("2026-11-27-101530.md", Path.GetFileName(p1));
-            Assert.Equal("2026-11-27-101530-2.md", Path.GetFileName(p2));
-            Assert.Equal("2026-11-27-101530-3.md", Path.GetFileName(p3));
+        Assert.Equal("2026-11-27-101530.md", Path.GetFileName(p1));
+        Assert.Equal("2026-11-27-101530-2.md", Path.GetFileName(p2));
+        Assert.Equal("2026-11-27-101530-3.md", Path.GetFileName(p3));
 
-            Assert.Contains("First", File.ReadAllText(p1));
-            Assert.Contains("Second", File.ReadAllText(p2));
-            Assert.Contains("Third", File.ReadAllText(p3));
-        }
-        finally
-        {
-            if (Directory.Exists(reportsDir))
-                Directory.Delete(reportsDir, recursive: true);
-        }
+        Assert.Contains("First", File.ReadAllText(p1));
+        Assert.Contains("Second", File.ReadAllText(p2));
+        Assert.Contains("Third", File.ReadAllText(p3));
     }
 
     [Fact]
@@ -1028,96 +999,72 @@ public class OttoZampeTests
     [Fact]
     public void ConfigLoader_Load_HandlesRootsDefaultsDuplicatesAndCustomValidation()
     {
-        var dir = Path.Combine(Path.GetTempPath(), $"OttoZampe-cfg-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(dir);
-        try
-        {
-            // Array root with omitted folders -> defaults to INBOX.
-            var arrayPath = Path.Combine(dir, "array.json");
-            File.WriteAllText(arrayPath, """
-                [
-                  { "name": "personal", "provider": "gmail", "username": "u@example.com" },
-                  { "name": "custom1", "provider": "custom", "username": "u@ex.com", "host": "imap.ex.com", "port": 143, "useSsl": false, "folders": [] }
-                ]
-                """);
-            var arrayAccounts = ConfigLoader.Load(arrayPath);
-            Assert.Equal(2, arrayAccounts.Count);
-            Assert.Equal(["INBOX"], arrayAccounts[0].Folders!);
-            Assert.Equal(["INBOX"], arrayAccounts[1].Folders!);
-            Assert.Equal(new ServerEndpoint("imap.ex.com", 143, false), ConfigLoader.ResolveEndpoint(arrayAccounts[1]));
+        using var tmp = new TempDir("cfg");
+        var dir = tmp.Path;
+        // Array root with omitted folders -> defaults to INBOX.
+        var arrayPath = Path.Combine(dir, "array.json");
+        File.WriteAllText(arrayPath, """
+            [
+              { "name": "personal", "provider": "gmail", "username": "u@example.com" },
+              { "name": "custom1", "provider": "custom", "username": "u@ex.com", "host": "imap.ex.com", "port": 143, "useSsl": false, "folders": [] }
+            ]
+            """);
+        var arrayAccounts = ConfigLoader.Load(arrayPath);
+        Assert.Equal(2, arrayAccounts.Count);
+        Assert.Equal(["INBOX"], arrayAccounts[0].Folders!);
+        Assert.Equal(["INBOX"], arrayAccounts[1].Folders!);
+        Assert.Equal(new ServerEndpoint("imap.ex.com", 143, false), ConfigLoader.ResolveEndpoint(arrayAccounts[1]));
 
-            // Object root.
-            var objectPath = Path.Combine(dir, "object.json");
-            File.WriteAllText(objectPath, """
-                {
-                  "accounts": [
-                    { "name": "work", "provider": "outlook", "username": "w@ex.com", "folders": ["INBOX", "Archive"] }
-                  ]
-                }
-                """);
-            var objectAccounts = ConfigLoader.Load(objectPath);
-            Assert.Single(objectAccounts);
-            Assert.Equal(["INBOX", "Archive"], objectAccounts[0].Folders!);
+        // Object root.
+        var objectPath = Path.Combine(dir, "object.json");
+        File.WriteAllText(objectPath, """
+            {
+              "accounts": [
+                { "name": "work", "provider": "outlook", "username": "w@ex.com", "folders": ["INBOX", "Archive"] }
+              ]
+            }
+            """);
+        var objectAccounts = ConfigLoader.Load(objectPath);
+        Assert.Single(objectAccounts);
+        Assert.Equal(["INBOX", "Archive"], objectAccounts[0].Folders!);
 
-            // Duplicate names rejected case-insensitively.
-            var dupPath = Path.Combine(dir, "dup.json");
-            File.WriteAllText(dupPath, """
-                {
-                  "accounts": [
-                    { "name": "personal", "provider": "gmail", "username": "a@example.com" },
-                    { "name": " PERSONAL ", "provider": "gmail", "username": "b@example.com" }
-                  ]
-                }
-                """);
-            var dupEx = Assert.Throws<InvalidOperationException>(() => ConfigLoader.Load(dupPath));
-            Assert.Contains("Duplicate", dupEx.Message, StringComparison.OrdinalIgnoreCase);
+        // Duplicate names rejected case-insensitively.
+        var dupPath = Path.Combine(dir, "dup.json");
+        File.WriteAllText(dupPath, """
+            {
+              "accounts": [
+                { "name": "personal", "provider": "gmail", "username": "a@example.com" },
+                { "name": " PERSONAL ", "provider": "gmail", "username": "b@example.com" }
+              ]
+            }
+            """);
+        var dupEx = Assert.Throws<InvalidOperationException>(() => ConfigLoader.Load(dupPath));
+        Assert.Contains("Duplicate", dupEx.Message, StringComparison.OrdinalIgnoreCase);
 
-            // Custom provider requires host.
-            var noHostPath = Path.Combine(dir, "nohost.json");
-            File.WriteAllText(noHostPath, """
-                [{ "name": "c", "provider": "custom", "username": "u@ex.com", "port": 993 }]
-                """);
-            Assert.Throws<InvalidOperationException>(() => ConfigLoader.Load(noHostPath));
+        // Custom provider requires host.
+        var noHostPath = Path.Combine(dir, "nohost.json");
+        File.WriteAllText(noHostPath, """
+            [{ "name": "c", "provider": "custom", "username": "u@ex.com", "port": 993 }]
+            """);
+        Assert.Throws<InvalidOperationException>(() => ConfigLoader.Load(noHostPath));
 
-            // Custom provider requires valid port.
-            var noPortPath = Path.Combine(dir, "noport.json");
-            File.WriteAllText(noPortPath, """
-                [{ "name": "c", "provider": "custom", "username": "u@ex.com", "host": "imap.ex.com" }]
-                """);
-            Assert.Throws<InvalidOperationException>(() => ConfigLoader.Load(noPortPath));
+        // Custom provider requires valid port.
+        var noPortPath = Path.Combine(dir, "noport.json");
+        File.WriteAllText(noPortPath, """
+            [{ "name": "c", "provider": "custom", "username": "u@ex.com", "host": "imap.ex.com" }]
+            """);
+        Assert.Throws<InvalidOperationException>(() => ConfigLoader.Load(noPortPath));
 
-            var badPortPath = Path.Combine(dir, "badport.json");
-            File.WriteAllText(badPortPath, """
-                [{ "name": "c", "provider": "custom", "username": "u@ex.com", "host": "imap.ex.com", "port": 70000 }]
-                """);
-            Assert.Throws<InvalidOperationException>(() => ConfigLoader.Load(badPortPath));
+        var badPortPath = Path.Combine(dir, "badport.json");
+        File.WriteAllText(badPortPath, """
+            [{ "name": "c", "provider": "custom", "username": "u@ex.com", "host": "imap.ex.com", "port": 70000 }]
+            """);
+        Assert.Throws<InvalidOperationException>(() => ConfigLoader.Load(badPortPath));
 
-            // Output paths live next to the config file, not CWD.
-            var (statePath, reportsDir) = ConfigLoader.ResolveOutputPaths(objectPath);
-            Assert.Equal(Path.Combine(dir, "state.db"), statePath);
-            Assert.Equal(Path.Combine(dir, "reports"), reportsDir);
-        }
-        finally
-        {
-            if (Directory.Exists(dir))
-                Directory.Delete(dir, recursive: true);
-        }
-    }
-
-    private sealed class FakeCredentialStore(bool isAvailable = true) : ICredentialStore
-    {
-        private readonly Dictionary<string, StoredCredential> _entries = new(StringComparer.Ordinal);
-
-        public bool IsAvailable { get; } = isAvailable;
-
-        public StoredCredential? Get(string accountName) =>
-            _entries.TryGetValue(accountName, out var value) ? value : null;
-
-        public void Set(string accountName, string password, string? binding = null) =>
-            _entries[accountName] = new StoredCredential(password, binding);
-
-        public bool Delete(string accountName) =>
-            _entries.Remove(accountName);
+        // Output paths live next to the config file, not CWD.
+        var (statePath, reportsDir) = ConfigLoader.ResolveOutputPaths(objectPath);
+        Assert.Equal(Path.Combine(dir, "state.db"), statePath);
+        Assert.Equal(Path.Combine(dir, "reports"), reportsDir);
     }
 
     [Fact]
@@ -1412,26 +1359,6 @@ public class OttoZampeTests
         var verboseErr = verboseErrWriter.ToString();
         Assert.Contains("bad [red]header[/] [", verboseErr);
         Assert.Contains(nameof(ConsoleUi_RenderSummaryAndErrors_ToStringWriterConsole_EscapesHostileMarkup), verboseErr);
-    }
-
-    private sealed class RecordingScanReporter : IScanReporter
-    {
-        public List<(string Account, string? Folder, string Message)> Statuses { get; } = [];
-        public List<(string Account, string Folder, int Done, int Total)> Progress { get; } = [];
-        public List<(string Account, string Folder, string? Note)> Finished { get; } = [];
-        public List<(string Account, string Folder, Exception Exception)> Failed { get; } = [];
-
-        public void ReportStatus(string account, string? folder, string message) =>
-            Statuses.Add((account, folder, message));
-
-        public void ReportProgress(string account, string folder, int done, int total) =>
-            Progress.Add((account, folder, done, total));
-
-        public void ReportFolderFinished(string account, string folder, string? note = null) =>
-            Finished.Add((account, folder, note));
-
-        public void ReportFolderFailed(string account, string folder, Exception exception) =>
-            Failed.Add((account, folder, exception));
     }
 
     [Fact]
@@ -1824,33 +1751,26 @@ public class OttoZampeTests
         Assert.Null(store.Get("first", "INBOX"));
         Assert.Null(store.Get("third", "INBOX"));
 
-        var reportsDir = Path.Combine(Path.GetTempPath(), $"OttoZampe-parfail-{Guid.NewGuid():N}");
-        try
-        {
-            Reporter.WriteReportAndCommit(
-                reportsDir,
-                new DateTimeOffset(2026, 11, 27, 12, 0, 0, TimeSpan.Zero),
-                result.Messages,
-                result.FolderProgress,
-                store,
-                result.PendingStateUpdates);
+        using var reportsTmp = new TempDir("parfail");
+        var reportsDir = reportsTmp.Path;
+        Reporter.WriteReportAndCommit(
+            reportsDir,
+            new DateTimeOffset(2026, 11, 27, 12, 0, 0, TimeSpan.Zero),
+            result.Messages,
+            result.FolderProgress,
+            store,
+            result.PendingStateUpdates);
 
-            Assert.Equal(20u, store.Get("first", "INBOX")!.LastUid);
-            Assert.Equal(20u, store.Get("third", "INBOX")!.LastUid);
-            Assert.Null(store.Get("third", "BadFolder"));
+        Assert.Equal(20u, store.Get("first", "INBOX")!.LastUid);
+        Assert.Equal(20u, store.Get("third", "INBOX")!.LastUid);
+        Assert.Null(store.Get("third", "BadFolder"));
 
-            // Failed account kept its exact prior state and did not advance Archive.
-            var brokenInbox = store.Get("broken", "INBOX")!;
-            Assert.Equal(1u, brokenInbox.FirstUid);
-            Assert.Equal(10u, brokenInbox.LastUid);
-            Assert.Equal(10, brokenInbox.ScannedCount);
-            Assert.Null(store.Get("broken", "Archive"));
-        }
-        finally
-        {
-            if (Directory.Exists(reportsDir))
-                Directory.Delete(reportsDir, recursive: true);
-        }
+        // Failed account kept its exact prior state and did not advance Archive.
+        var brokenInbox = store.Get("broken", "INBOX")!;
+        Assert.Equal(1u, brokenInbox.FirstUid);
+        Assert.Equal(10u, brokenInbox.LastUid);
+        Assert.Equal(10, brokenInbox.ScannedCount);
+        Assert.Null(store.Get("broken", "Archive"));
     }
 
     [Fact]
@@ -2042,28 +1962,6 @@ public class OttoZampeTests
         var rendered = richOut.ToString();
         foreach (var account in accounts)
             Assert.Contains($"{account.Name}/INBOX", rendered);
-    }
-
-    private sealed class FakeFolderClient(
-        bool supportsSpecialUse,
-        IReadOnlyList<FolderEntry> folders,
-        Dictionary<SpecialFolder, string>? specialMap = null,
-        string inboxFullName = "INBOX") : IImapFolderClient
-    {
-        public bool SupportsSpecialUse { get; } = supportsSpecialUse;
-        public string InboxFullName { get; } = inboxFullName;
-        public int ListCalls { get; private set; }
-
-        public string? TryGetSpecialFolderFullName(SpecialFolder specialFolder) =>
-            SupportsSpecialUse && specialMap is not null && specialMap.TryGetValue(specialFolder, out var name)
-                ? name
-                : null;
-
-        public Task<IReadOnlyList<FolderEntry>> ListFoldersAsync(CancellationToken cancellationToken = default)
-        {
-            ListCalls++;
-            return Task.FromResult(folders);
-        }
     }
 
     [Fact]
