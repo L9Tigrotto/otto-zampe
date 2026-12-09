@@ -127,7 +127,8 @@ public static class CleanupRunner
         CleanupPolicy? currentPolicy = null,
         Action<string>? onProgress = null,
         Action<string>? onNotice = null,
-        ICleanupProgress? reporter = null)
+        ICleanupProgress? reporter = null,
+        Action<string>? onRunStarted = null)
     {
         var progress = onProgress ?? (_ => { });
         var notice = onNotice ?? progress;
@@ -437,6 +438,7 @@ public static class CleanupRunner
         }
 
         var runId = GenerateRunId(utcNow, options.PlanId, account.Name, runLabel, readyToLabel);
+        onRunStarted?.Invoke(runId);
         var labelStep = LabelStep(runLabel);
         reporter?.Start([labelStep]);
         reporter?.Status(labelStep, "creating label");

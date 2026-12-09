@@ -70,6 +70,7 @@ public class CleanupTests
         public List<uint> UidFromSearches { get; } = [];
         public List<IReadOnlyList<uint>> FetchedBatches { get; } = [];
         public int FailAfterAddBatchIndex { get; set; } = -1;
+        public Action? OnBeforeAddLabel { get; set; }
         private int _addBatchCounter;
 
         public Task<uint> OpenFolderReadWriteAsync(string folderName, CancellationToken cancellationToken = default)
@@ -139,6 +140,7 @@ public class CleanupTests
 
         public Task AddLabelAsync(IReadOnlyList<uint> uids, string labelName, CancellationToken cancellationToken = default)
         {
+            OnBeforeAddLabel?.Invoke();
             AddedBatches.Add((uids.ToList(), labelName));
             foreach (var uid in uids)
             {
@@ -2214,6 +2216,60 @@ public class CleanupTests
         Assert.Equal(
             Path.Combine(Path.GetFullPath(overrideDir), "state.db"),
             ConfigLoader.ResolveAgentStatePath(_ => null, defaultDir: overrideDir));
+    }
+
+    [Fact]
+    public async Task Apply_PrintsRunIdAndUndoCommandBeforeFirstLabelStore_SoFailureStillLeavesUndoHint()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var cfgPath = Path.Combine(dir, "accounts.json");
+            var dbPath = Path.Combine(dir, "state.db");
+            File.WriteAllText(cfgPath, """{"accounts":[{"name":"personal","provider":"gmail","username":"me@example.com","folders":["all"]}]}""");
+
+            using (var store = new StateStore(dbPath, TextWriter.Null))
+            {
+                var msgs = Enumerable.Range(1, 5)
+                    .Select(i => MakePromoMessage("personal", "promo@shop.example", (uint)i, gmMsgId: 10_000UL + (ulong)i, gmThreadId: 20_000UL + (ulong)i))
+                    .ToList();
+                store.ApplyUpdates([new PendingStateUpdate("personal", AllFolder, 100, 1, 5, 5, SpecialUse: "All")], msgs);
+                store.SetVerdict("promo@shop.example", "junk", null, source: "agent");
+            }
+
+            var plan = CleanupPlanner.CreatePlan(dbPath, CleanupPolicy.Default, new PlanOptions(), NowUtc);
+            var creds = new FakeCredentialStore(isAvailable: true);
+            creds.Set("personal", "app-pw", "imap.gmail.com|993|me@example.com");
+
+            var applyOut = new StringWriter();
+            var applyErr = new StringWriter();
+            string outputBeforeStore = string.Empty;
+            var fake = new FakeMessageLabeler
+            {
+                LiveUidValidity = 100,
+                FailAfterAddBatchIndex = 0,
+                OnBeforeAddLabel = () => outputBeforeStore = applyOut.ToString()
+            };
+            for (uint u = 1; u <= 5; u++)
+                fake.LiveMessages[u] = LivePromo(u, 10_000UL + u, 20_000UL + u);
+
+            var code = await CliDispatcher.RunAsync(
+                ["--apply", plan.PlanId!, "--account", "personal", "--config", cfgPath],
+                applyOut, applyErr, _ => null,
+                isInputRedirected: false, isOutputRedirected: false,
+                credentialStore: creds, clock: () => NowUtc,
+                stdin: new StringReader("LABEL 5\n"),
+                labelerFactory: (_, _) => fake, batchDelay: TimeSpan.Zero);
+
+            Assert.Equal(1, code);
+            Assert.Contains("Run ID: run-", outputBeforeStore);
+            Assert.Contains($"To undo: {CliDispatcher.SelfCommand()} --undo run-", outputBeforeStore);
+            Assert.Contains("--account \"personal\"", outputBeforeStore);
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
     }
 
     private static LiveMessageMetadata LivePromo(uint uid, ulong gmMsgId, ulong threadId, string sender = "promo@shop.example", DateTimeOffset? date = null) =>

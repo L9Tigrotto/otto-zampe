@@ -571,6 +571,9 @@ public static class CliDispatcher
             };
             Console.CancelKeyPress += applyCancelHandler;
             var applyClock = Stopwatch.StartNew();
+            string? startedRunId = null;
+            var quotedAccount = ConsoleUi.SanitizeForTerminal(matchedAccount.Name);
+            string FormatUndoCommand(string runId) => $"{SelfCommand()} --undo {runId} --account \"{quotedAccount}\"";
 
             try
             {
@@ -610,7 +613,13 @@ public static class CliDispatcher
                     currentPolicy: applyPolicy,
                     onProgress: applySteps is null ? ui.WriteInfo : null,
                     onNotice: ui.WriteWarning,
-                    reporter: applySteps);
+                    reporter: applySteps,
+                    onRunStarted: runId =>
+                    {
+                        startedRunId = runId;
+                        ui.WriteInfo($"Run ID: {runId}");
+                        ui.WriteCommandHint("To undo:", FormatUndoCommand(runId));
+                    });
 
                 if (result.DryRun)
                 {
@@ -631,18 +640,21 @@ public static class CliDispatcher
                 }
 
                 ui.WriteApplyResult(result, applyClock.Elapsed);
-                var quotedAccount = ConsoleUi.SanitizeForTerminal(matchedAccount.Name);
-                ui.WriteCommandHint("To undo:", $"{SelfCommand()} --undo {result.RunId} --account \"{quotedAccount}\"");
+                ui.WriteCommandHint("To undo:", FormatUndoCommand(result.RunId!));
                 return 0;
             }
             catch (OperationCanceledException) when (applyCts.IsCancellationRequested)
             {
                 ui.WriteWarning("Apply cancelled.");
+                if (startedRunId is not null)
+                    ui.WriteCommandHint("To undo:", FormatUndoCommand(startedRunId));
                 return 130;
             }
             catch (Exception ex)
             {
                 ui.WriteError(ex.Message, ex);
+                if (startedRunId is not null)
+                    ui.WriteCommandHint("To undo:", FormatUndoCommand(startedRunId));
                 return 1;
             }
             finally
