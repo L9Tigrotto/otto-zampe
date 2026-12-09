@@ -344,4 +344,39 @@ public class CliUxTests
         Assert.Contains("Aborted; no changes made.", rebindErr);
         Assert.Contains("Expected 'REBIND 1' (input contained hidden characters)", rebindErr);
     }
+
+    [Fact]
+    public async Task Query_MissingDatabase_UsesSameErrorFormatAsOtherCommands()
+    {
+        using var tmp = new TempDir("cli");
+        var cfgPath = WriteAccountsConfig(tmp.Path);
+
+        var (code, _, err) = await Cli.RunAsync(["--query", "SELECT 1", "--config", cfgPath]);
+
+        Assert.Equal(1, code);
+        Assert.StartsWith("[error] Database not found:", err);
+    }
+
+    [Fact]
+    public async Task DatabaseReadCommands_ReportFailuresWithErrorPrefix()
+    {
+        using var tmp = new TempDir("cli");
+        var cfgPath = WriteAccountsConfig(tmp.Path);
+        var dbPath = tmp.Combine("state.db");
+        using (new StateStore(dbPath, TextWriter.Null)) { }
+
+        var (queryCode, _, queryErr) = await Cli.RunAsync(["--query", "SELECT * FROM no_such_table", "--config", cfgPath]);
+        Assert.Equal(1, queryCode);
+        Assert.StartsWith("[error] ", queryErr);
+
+        using var corruptTmp = new TempDir("cli");
+        var corruptCfg = WriteAccountsConfig(corruptTmp.Path);
+        File.WriteAllText(corruptTmp.Combine("state.db"), "this is not a sqlite database, padded to look like a real file header........");
+        foreach (var command in new[] { "--summary", "--evidence" })
+        {
+            var (code, _, err) = await Cli.RunAsync([command, "--config", corruptCfg]);
+            Assert.Equal(1, code);
+            Assert.StartsWith("[error] ", err);
+        }
+    }
 }

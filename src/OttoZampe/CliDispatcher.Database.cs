@@ -1,4 +1,3 @@
-using Microsoft.Data.Sqlite;
 using OttoZampe;
 
 public static partial class CliDispatcher
@@ -45,11 +44,6 @@ public static partial class CliDispatcher
             }
             return 0;
         }
-        catch (SqliteException ex)
-        {
-            ctx.ErrWriter.WriteLine(ex.Message);
-            return 1;
-        }
         catch (Exception ex)
         {
             ctx.Ui.WriteError(ex.Message, ex);
@@ -89,11 +83,6 @@ public static partial class CliDispatcher
             }
             return 0;
         }
-        catch (SqliteException ex)
-        {
-            ctx.ErrWriter.WriteLine(ex.Message);
-            return 1;
-        }
         catch (Exception ex)
         {
             ctx.Ui.WriteError(ex.Message, ex);
@@ -105,7 +94,7 @@ public static partial class CliDispatcher
     {
         var cli = ctx.Cli;
         var queryStatePath = ctx.ResolveDbPath();
-        if (!TryRequireDatabase(queryStatePath, ctx.ErrWriter.WriteLine))
+        if (!TryRequireDatabase(queryStatePath, msg => ctx.Ui.WriteError(msg)))
             return 1;
 
         try
@@ -132,7 +121,7 @@ public static partial class CliDispatcher
         }
         catch (Exception ex)
         {
-            ctx.ErrWriter.WriteLine(ex.Message);
+            ctx.Ui.WriteError(ex.Message, ex);
             return 1;
         }
     }
