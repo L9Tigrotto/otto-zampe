@@ -63,6 +63,10 @@ public sealed record CliOptions(
     private static bool HasValueToken(string[] args, int index) =>
         index < args.Length && !args[index].StartsWith("--", StringComparison.Ordinal);
 
+    private static bool SupportsInlineValue(string key) => key is
+        "--note" or "--query" or "--config" or "--state" or
+        "--import-verdicts" or "--apply" or "--undo" or "--sender";
+
     public static int ResolveParallelism(int? requested, int accountCount)
     {
         if (requested is int explicitValue)
@@ -129,97 +133,53 @@ public sealed record CliOptions(
         for (int i = 0; i < args.Length; i++)
         {
             var token = args[i];
-
-            if (token.StartsWith("--note=", StringComparison.Ordinal))
+            var key = token;
+            string? inlineValue = null;
+            if (token.StartsWith("--", StringComparison.Ordinal))
             {
-                note = token["--note=".Length..];
-                continue;
+                var eq = token.IndexOf('=');
+                if (eq > 2 && SupportsInlineValue(token[..eq]))
+                {
+                    key = token[..eq];
+                    inlineValue = token[(eq + 1)..];
+                }
             }
 
-            if (token.StartsWith("--query=", StringComparison.Ordinal))
+            // Inline --key=value bypasses HasValueToken so values starting with '--' (e.g. --note=--x, --query=-- SQL) work.
+            bool TryTakeValue(out string val, bool allowEmptyInline = false)
             {
-                query = token["--query=".Length..];
-                continue;
+                if (inlineValue is not null)
+                {
+                    if (inlineValue.Length > 0 || allowEmptyInline)
+                    {
+                        val = inlineValue;
+                        return true;
+                    }
+                    val = "";
+                    return false;
+                }
+                if (HasValueToken(args, i + 1))
+                {
+                    val = args[++i];
+                    return true;
+                }
+                val = "";
+                return false;
             }
 
-            if (token.StartsWith("--config=", StringComparison.Ordinal))
+            switch (key)
             {
-                configSpecified = true;
-                var val = token["--config=".Length..];
-                if (val.Length == 0)
-                    argError ??= "Unknown or incomplete argument: --config";
-                else
-                    configPath = val;
-                continue;
-            }
-
-            if (token.StartsWith("--state=", StringComparison.Ordinal))
-            {
-                stateSpecified = true;
-                argError ??= "Unknown or incomplete argument: --state";
-                continue;
-            }
-
-            if (token.StartsWith("--import-verdicts=", StringComparison.Ordinal))
-            {
-                hasDisallowedAgentCommand = true;
-                var val = token["--import-verdicts=".Length..];
-                if (val.Length == 0)
-                    argError ??= "--import-verdicts requires <file.csv>.";
-                else
-                    importVerdictsPath = val;
-                continue;
-            }
-
-            if (token.StartsWith("--apply=", StringComparison.Ordinal))
-            {
-                hasDisallowedAgentCommand = true;
-                var val = token["--apply=".Length..];
-                if (val.Length == 0)
-                    argError ??= "--apply requires <plan_id>.";
-                else
-                    applyPlanId = val;
-                continue;
-            }
-
-            if (token.StartsWith("--undo=", StringComparison.Ordinal))
-            {
-                hasDisallowedAgentCommand = true;
-                var val = token["--undo=".Length..];
-                if (val.Length == 0)
-                    argError ??= "--undo requires <run_id>.";
-                else
-                    undoRunId = val;
-                continue;
-            }
-
-            if (token.StartsWith("--sender=", StringComparison.Ordinal))
-            {
-                var val = token["--sender=".Length..];
-                if (val.Length == 0)
-                    argError ??= "--sender requires <address>.";
-                else
-                    senderFilter = val;
-                continue;
-            }
-
-            switch (token)
-            {
-                case "--config" when HasValueToken(args, i + 1):
-                    configSpecified = true;
-                    configPath = args[++i];
-                    break;
                 case "--config":
                     configSpecified = true;
-                    argError ??= "Unknown or incomplete argument: --config";
-                    break;
-                case "--state" when HasValueToken(args, i + 1):
-                    stateSpecified = true;
-                    i++;
-                    argError ??= "Unknown or incomplete argument: --state";
+                    if (TryTakeValue(out var cfgVal))
+                        configPath = cfgVal;
+                    else
+                        argError ??= "Unknown or incomplete argument: --config";
                     break;
                 case "--state":
                     stateSpecified = true;
+                    if (inlineValue is null && HasValueToken(args, i + 1))
+                        i++;
                     argError ??= "Unknown or incomplete argument: --state";
                     break;
                 case "--agent":
@@ -309,27 +269,25 @@ public sealed record CliOptions(
                 case "--thorough-threads":
                     thoroughThreads = true;
                     break;
-                case "--apply" when HasValueToken(args, i + 1):
-                    hasDisallowedAgentCommand = true;
-                    applyPlanId = args[++i];
-                    break;
                 case "--apply":
                     hasDisallowedAgentCommand = true;
-                    argError ??= "--apply requires <plan_id>.";
-                    break;
-                case "--undo" when HasValueToken(args, i + 1):
-                    hasDisallowedAgentCommand = true;
-                    undoRunId = args[++i];
+                    if (TryTakeValue(out var applyVal))
+                        applyPlanId = applyVal;
+                    else
+                        argError ??= "--apply requires <plan_id>.";
                     break;
                 case "--undo":
                     hasDisallowedAgentCommand = true;
-                    argError ??= "--undo requires <run_id>.";
-                    break;
-                case "--sender" when HasValueToken(args, i + 1):
-                    senderFilter = args[++i];
+                    if (TryTakeValue(out var undoVal))
+                        undoRunId = undoVal;
+                    else
+                        argError ??= "--undo requires <run_id>.";
                     break;
                 case "--sender":
-                    argError ??= "--sender requires <address>.";
+                    if (TryTakeValue(out var senderVal))
+                        senderFilter = senderVal;
+                    else
+                        argError ??= "--sender requires <address>.";
                     break;
                 case "--min-age-days" when HasValueToken(args, i + 1):
                     if (!int.TryParse(args[++i], out var parsedMinAge) || parsedMinAge <= 0)
@@ -371,8 +329,11 @@ public sealed record CliOptions(
                 case "--schema":
                     schema = true;
                     break;
-                case "--query" when HasValueToken(args, i + 1):
-                    query = args[++i];
+                case "--query":
+                    if (TryTakeValue(out var queryVal, allowEmptyInline: true))
+                        query = queryVal;
+                    else
+                        argError ??= $"Unknown or incomplete argument: {token}";
                     break;
                 case "--rows" when HasValueToken(args, i + 1):
                     if (!int.TryParse(args[++i], out rows) || rows <= 0 || rows > MaxQueryRows)
@@ -387,13 +348,12 @@ public sealed record CliOptions(
                     hasDisallowedAgentCommand = true;
                     argError ??= "--set-verdict requires <sender_address> and <keep|junk|unsure|mixed>.";
                     break;
-                case "--import-verdicts" when HasValueToken(args, i + 1):
-                    hasDisallowedAgentCommand = true;
-                    importVerdictsPath = args[++i];
-                    break;
                 case "--import-verdicts":
                     hasDisallowedAgentCommand = true;
-                    argError ??= "--import-verdicts requires <file.csv>.";
+                    if (TryTakeValue(out var importVal))
+                        importVerdictsPath = importVal;
+                    else
+                        argError ??= "--import-verdicts requires <file.csv>.";
                     break;
                 case "--dry-run":
                     dryRun = true;
@@ -404,11 +364,11 @@ public sealed record CliOptions(
                 case "--overwrite-human":
                     overwriteHuman = true;
                     break;
-                case "--note" when HasValueToken(args, i + 1):
-                    note = args[++i];
-                    break;
                 case "--note":
-                    argError ??= "Missing or invalid value for --note (values starting with '--' must use --note=...).";
+                    if (TryTakeValue(out var noteVal, allowEmptyInline: true))
+                        note = noteVal;
+                    else
+                        argError ??= "Missing or invalid value for --note (values starting with '--' must use --note=...).";
                     break;
                 case "-h":
                 case "--help":
