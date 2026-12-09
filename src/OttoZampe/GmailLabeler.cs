@@ -52,7 +52,7 @@ public sealed class GmailLabeler(AccountConfig account, string password) : IMess
 
     private async Task<uint> OpenFolderAsync(string folderName, FolderAccess access, CancellationToken cancellationToken)
     {
-        var client = await EnsureConnectedAsync(cancellationToken);
+        var client = await GetConnectedClientAsync(cancellationToken);
         var folder = string.Equals(folderName, "INBOX", StringComparison.OrdinalIgnoreCase)
             ? client.Inbox
             : await client.GetFolderAsync(folderName, cancellationToken);
@@ -125,7 +125,7 @@ public sealed class GmailLabeler(AccountConfig account, string password) : IMess
     public async Task EnsureLabelExistsAsync(string labelName, CancellationToken cancellationToken = default)
     {
         ValidateToolLabelName(labelName);
-        var client = await EnsureConnectedAsync(cancellationToken);
+        var client = await GetConnectedClientAsync(cancellationToken);
 
         var personalNs = client.PersonalNamespaces.Count > 0
             ? client.PersonalNamespaces[0]
@@ -183,7 +183,7 @@ public sealed class GmailLabeler(AccountConfig account, string password) : IMess
         await folder.RemoveLabelsAsync(uniqueIds, [labelName], silent: true, cancellationToken);
     }
 
-    private async Task<ImapClient> EnsureConnectedAsync(CancellationToken cancellationToken)
+    private async Task<ImapClient> GetConnectedClientAsync(CancellationToken cancellationToken)
     {
         if (_client is not null && _client.IsConnected && _client.IsAuthenticated)
             return _client;

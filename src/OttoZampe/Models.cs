@@ -70,7 +70,7 @@ public sealed record ScanOptions(
     bool IncludeConversations = false);
 
 public sealed record AccountScanResult(
-    List<ScannedMessage> Messages,
+    List<ScannedMessage> KeptMessages,
     List<FolderProgress> FolderProgress,
     List<PendingStateUpdate> PendingStateUpdates,
     List<string> FailedFolders,

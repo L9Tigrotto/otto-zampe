@@ -605,7 +605,7 @@ public class ScanTests
         Assert.Contains(reporter.Failed, f => f.Folder == "Spam");
 
         // Finished folders + completed batches from mid-fetch failures are returned (10 + 200 + 200 + 5 = 415).
-        Assert.Equal(415, accountResult.Messages.Count);
+        Assert.Equal(415, accountResult.KeptMessages.Count);
         Assert.Null(store.Get("personal", "Archive"));
         Assert.Null(store.Get("personal", "Receipts"));
 
@@ -614,7 +614,7 @@ public class ScanTests
         Reporter.WriteReportAndCommit(
             reportsDir,
             new DateTimeOffset(2026, 11, 27, 12, 0, 0, TimeSpan.Zero),
-            accountResult.Messages,
+            accountResult.KeptMessages,
             accountResult.FolderProgress,
             store,
             accountResult.PendingStateUpdates);
@@ -1331,7 +1331,7 @@ public class ScanTests
         Assert.Equal("work", reporter.Failed[0].Account);
 
         // Other folders still scanned and produced pending state updates.
-        Assert.Equal(5, result.Messages.Count);
+        Assert.Equal(5, result.KeptMessages.Count);
         Assert.Single(result.PendingStateUpdates);
         Assert.Equal("INBOX", result.PendingStateUpdates[0].Folder);
     }
@@ -1456,7 +1456,7 @@ public class ScanTests
         Assert.Equal(4, allState.ScannedCount);
 
         // Dedupe collapses gm:9001 and mid:<m2@ex>, keeps distinct (folder, uid) for bare messages and gm:9002.
-        var deduped = ImapScanner.DeduplicateMessages(folderScan.Messages);
+        var deduped = ImapScanner.DeduplicateMessages(folderScan.KeptMessages);
         Assert.Equal(5, deduped.Count);
         Assert.Single(deduped, m => m.FromAddress == "news@example.com");
         Assert.Single(deduped, m => m.FromAddress == "shop@example.com");

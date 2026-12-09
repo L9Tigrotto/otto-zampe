@@ -283,6 +283,19 @@ public static partial class CliDispatcher
         return store;
     }
 
+    private static StateStore? TryOpenStore(string path, ConsoleUi ui, Action<string> writeNotice)
+    {
+        try
+        {
+            return OpenStore(path, writeNotice);
+        }
+        catch (Exception ex)
+        {
+            ui.WriteError(ex.Message, ex);
+            return null;
+        }
+    }
+
     private static bool TryResolvePassword(PasswordResolver resolver, AccountConfig account, ConsoleUi ui, out ResolvedPassword? resolved)
     {
         PasswordResolutionResult resolution;

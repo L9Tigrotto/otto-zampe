@@ -155,13 +155,13 @@ public static partial class ImapScanner
         cancellationToken.ThrowIfCancellationRequested();
 
         var ownerAddresses = GetOwnerAddresses(account);
-        var classifiedAll = ClassifyConversations(rawResult.Messages, ownerAddresses);
+        var classifiedAll = ClassifyConversations(rawResult.KeptMessages, ownerAddresses);
         var deduped = DeduplicateMessages(classifiedAll);
         var (kept, skippedConversations) = FilterClassifiedConversations(deduped, options.IncludeConversations);
 
         return rawResult with
         {
-            Messages = kept,
+            KeptMessages = kept,
             PersistedMessages = classifiedAll,
             SkippedConversations = skippedConversations
         };
@@ -243,8 +243,8 @@ public static partial class ImapScanner
             {
                 var result = await scanSingleAccountAsync(account, trackingReporter, ct);
                 slots[index] = new AccountSlot(
-                    result.Messages,
-                    result.PersistedMessages ?? result.Messages,
+                    result.KeptMessages,
+                    result.PersistedMessages ?? result.KeptMessages,
                     result.FolderProgress,
                     result.PendingStateUpdates,
                     accountErrors,
