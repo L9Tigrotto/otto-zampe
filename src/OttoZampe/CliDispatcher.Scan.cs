@@ -38,7 +38,7 @@ public static partial class CliDispatcher
                 accounts,
                 async (account, ct) =>
                 {
-                    var resolved = ResolvePasswordOrThrow(resolver, account, wrapLookupException: true);
+                    var resolved = ResolvePasswordOrThrow(resolver, account);
                     return await ImapScanner.ListAccountFoldersAsync(account, resolved.Password, ct);
                 },
                 listParallel,
@@ -95,7 +95,7 @@ public static partial class CliDispatcher
                     accounts,
                     async (account, accountReporter, ct) =>
                     {
-                        var resolved = ResolvePasswordOrThrow(resolver, account, wrapLookupException: true);
+                        var resolved = ResolvePasswordOrThrow(resolver, account);
                         accountReporter.ReportStatus(account.Name, null, $"password from {resolved.SourceLabel}");
 
                         return await ImapScanner.ScanAccountAsync(

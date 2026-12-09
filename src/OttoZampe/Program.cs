@@ -321,23 +321,16 @@ public static partial class CliDispatcher
         return true;
     }
 
-    private static ResolvedPassword ResolvePasswordOrThrow(PasswordResolver resolver, AccountConfig account, bool wrapLookupException)
+    private static ResolvedPassword ResolvePasswordOrThrow(PasswordResolver resolver, AccountConfig account)
     {
         PasswordResolutionResult resolution;
-        if (wrapLookupException)
-        {
-            try
-            {
-                resolution = resolver.Resolve(account);
-            }
-            catch (Exception ex)
-            {
-                throw new InvalidOperationException($"Credential lookup failed: {ex.Message}", ex);
-            }
-        }
-        else
+        try
         {
             resolution = resolver.Resolve(account);
+        }
+        catch (Exception ex)
+        {
+            throw new InvalidOperationException($"Credential lookup failed: {ex.Message}", ex);
         }
 
         if (resolution.Resolved is null)

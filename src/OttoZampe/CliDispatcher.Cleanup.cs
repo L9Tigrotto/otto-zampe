@@ -223,7 +223,7 @@ public static partial class CliDispatcher
                 undoAccounts,
                 openLabelerAsync: (account, _) =>
                 {
-                    var resolved = ResolvePasswordOrThrow(resolver, account, wrapLookupException: false);
+                    var resolved = ResolvePasswordOrThrow(resolver, account);
                     return Task.FromResult(ctx.CreateLabeler(account, resolved.Password));
                 },
                 undoOptions,

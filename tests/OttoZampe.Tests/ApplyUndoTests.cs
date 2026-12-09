@@ -1021,4 +1021,36 @@ public class ApplyUndoTests
         Assert.Empty(thoroughFake.UidFromSearches);
         Assert.InRange(thoroughProgress.Count(l => l.StartsWith("Per-thread check:", StringComparison.Ordinal)), 5, 11);
     }
+
+    [Fact]
+    public async Task Undo_CredentialStoreFailure_UsesSameMessageAsApply()
+    {
+        using var tmp = new TempDir("cleanup");
+        var (cfgPath, planId, credStore, fake) = await SeedSixMessageCliPlanAsync(tmp.Path);
+        var (applyCode, applyOut, _) = await Cli.RunAsync(
+            ["--apply", planId, "--account", "personal", "--config", cfgPath],
+            isInputRedirected: false, isOutputRedirected: false,
+            credentialStore: credStore, clock: () => NowUtc, stdin: "LABEL 6\n",
+            labelerFactory: (_, _) => fake);
+        Assert.Equal(0, applyCode);
+        var runId = Regex.Match(applyOut, @"run-\d{8}-\d{6}-[0-9a-f]{8}").Value;
+
+        var (undoCode, _, undoErr) = await Cli.RunAsync(
+            ["--undo", runId, "--account", "personal", "--config", cfgPath],
+            isInputRedirected: false, isOutputRedirected: false,
+            credentialStore: new ThrowingCredentialStore(), stdin: "UNDO 6\n",
+            labelerFactory: (_, _) => fake);
+
+        Assert.Equal(1, undoCode);
+        Assert.Contains("Credential lookup failed: credential store unavailable", undoErr);
+        Assert.Empty(fake.RemovedBatches);
+    }
+
+    private sealed class ThrowingCredentialStore : ICredentialStore
+    {
+        public bool IsAvailable => true;
+        public StoredCredential? Get(string accountName) => throw new InvalidOperationException("credential store unavailable");
+        public void Set(string accountName, string password, string? binding = null) => throw new InvalidOperationException("credential store unavailable");
+        public bool Delete(string accountName) => throw new InvalidOperationException("credential store unavailable");
+    }
 }
