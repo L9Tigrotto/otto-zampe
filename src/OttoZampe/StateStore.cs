@@ -538,7 +538,7 @@ public sealed class StateStore : IDisposable
 
     public static string NormalizeSenderAddress(string? raw)
     {
-        var sanitized = ConsoleUi.SanitizeForTerminal(raw);
+        var sanitized = TerminalText.SanitizeForTerminal(raw);
         if (sanitized.Length == 0)
             return "";
 
@@ -788,7 +788,7 @@ public sealed class StateStore : IDisposable
                     var normalizedVerdict = row.RawVerdict.Trim().ToLowerInvariant();
                     if (!IsValidVerdict(normalizedVerdict))
                     {
-                        var cleanRaw = ConsoleUi.SanitizeForTerminal(row.RawVerdict);
+                        var cleanRaw = TerminalText.SanitizeForTerminal(row.RawVerdict);
                         rejected.Add(new VerdictImportRejection(
                             row.LineNumber,
                             $"invalid verdict '{cleanRaw}' (use keep, junk, mixed, or unsure)"));
@@ -807,10 +807,10 @@ public sealed class StateStore : IDisposable
                         }
                     }
 
-                    var sanitizedNote = ConsoleUi.SanitizeForTerminal(row.RawNote);
+                    var sanitizedNote = TerminalText.SanitizeForTerminal(row.RawNote);
                     var normalizedNote = sanitizedNote.Length == 0
                         ? null
-                        : ConsoleUi.Truncate(sanitizedNote, MaxVerdictNoteLength);
+                        : TerminalText.Truncate(sanitizedNote, MaxVerdictNoteLength);
 
                     if (senderIndex.TryGetValue(normalizedAddress, out var prevIdx))
                     {
@@ -965,10 +965,10 @@ public sealed class StateStore : IDisposable
         if (!IsValidVerdict(normalizedVerdict))
             throw new ArgumentException($"Invalid verdict '{verdict}'. Use keep, junk, unsure, or mixed.", nameof(verdict));
 
-        var sanitizedNote = ConsoleUi.SanitizeForTerminal(note);
+        var sanitizedNote = TerminalText.SanitizeForTerminal(note);
         var normalizedNote = sanitizedNote.Length == 0
             ? null
-            : ConsoleUi.Truncate(sanitizedNote, MaxVerdictNoteLength);
+            : TerminalText.Truncate(sanitizedNote, MaxVerdictNoteLength);
 
         var rawSource = string.IsNullOrWhiteSpace(source) ? "cli" : source.Trim().ToLowerInvariant();
         var isAgent = string.Equals(rawSource, "agent", StringComparison.OrdinalIgnoreCase);

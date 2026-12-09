@@ -35,7 +35,7 @@ public class SecurityAndAuditTests
             "\0\u0007\u001B\u0085", // Control
             "\tWorld\r\nOK");
 
-        var sanitized = ConsoleUi.SanitizeForTerminal(hostile);
+        var sanitized = TerminalText.SanitizeForTerminal(hostile);
         Assert.Equal("Hello World  OK", sanitized);
         Assert.Equal("Hello World  OK", Reporter.EscapeCell(hostile));
 
@@ -68,7 +68,7 @@ public class SecurityAndAuditTests
         var summary = DatabaseQuery.LoadSummary(dbPath, new SummaryOptions());
         var sumCompact = DatabaseQuery.FormatSummaryCompact(summary);
         var sumJson = DatabaseQuery.FormatSummaryJson(summary);
-        Assert.StartsWith(DatabaseQuery.UntrustedCompactHeader, sumCompact);
+        Assert.StartsWith(TerminalText.UntrustedCompactHeader, sumCompact);
         Assert.DoesNotContain(tagA, sumCompact, StringComparison.Ordinal);
         Assert.DoesNotContain(tagA, sumJson, StringComparison.Ordinal);
         Assert.DoesNotContain("\u202E", sumJson, StringComparison.Ordinal);
@@ -79,22 +79,22 @@ public class SecurityAndAuditTests
     {
         // Emoji (UTF-16 surrogate pair, length 2) right across boundary: maxLength=5 -> budget=2.
         var emojiStr = "a\U0001F680bcde"; // 'a'(1) + rocket(2) + ...
-        var truncatedEmoji = ConsoleUi.Truncate(emojiStr, 5);
+        var truncatedEmoji = TerminalText.Truncate(emojiStr, 5);
         Assert.Equal("a...", truncatedEmoji);
         Assert.All(truncatedEmoji, ch => Assert.False(char.IsSurrogate(ch)));
 
         // Emoji fits cleanly within budget: maxLength=6 -> budget=3 -> 'a'(1) + rocket(2) = 3.
-        var fitsEmoji = ConsoleUi.Truncate(emojiStr, 6);
+        var fitsEmoji = TerminalText.Truncate(emojiStr, 6);
         Assert.Equal("a\U0001F680...", fitsEmoji);
         Assert.Equal(6, fitsEmoji.Length);
 
         // Combining grapheme e + acute accent (\u0301) is not split: maxLength=5 -> budget=2.
         var combining = "ae\u0301bcde";
-        var truncatedCombining = ConsoleUi.Truncate(combining, 5);
+        var truncatedCombining = TerminalText.Truncate(combining, 5);
         Assert.Equal("a...", truncatedCombining);
 
         // Very small maxLength where first surrogate pair alone exceeds budget.
-        var tiny = ConsoleUi.Truncate("\U0001F43Eabcdef", 4);
+        var tiny = TerminalText.Truncate("\U0001F43Eabcdef", 4);
         Assert.Equal("...", tiny);
     }
 
@@ -315,7 +315,7 @@ public class SecurityAndAuditTests
 
         var (sumCode, sumOut, _) = await Run(["--summary", "--format", "compact"], agentEnv);
         Assert.Equal(0, sumCode);
-        Assert.StartsWith(DatabaseQuery.UntrustedCompactHeader, sumOut);
+        Assert.StartsWith(TerminalText.UntrustedCompactHeader, sumOut);
         Assert.Contains("known@ex.com", sumOut);
 
         var (qryCode, qryOut, _) = await Run(["--query", "SELECT sender_address FROM messages", "--format", "json"], agentEnv);
@@ -337,7 +337,7 @@ public class SecurityAndAuditTests
         // Agent mode defaults --summary to compact and rejects table/md for summary and query
         var (defaultSumCode, defaultSumOut, _) = await Run(["--summary"], agentEnv);
         Assert.Equal(0, defaultSumCode);
-        Assert.StartsWith(DatabaseQuery.UntrustedCompactHeader, defaultSumOut);
+        Assert.StartsWith(TerminalText.UntrustedCompactHeader, defaultSumOut);
 
         foreach (var badFmt in new[] { "table", "md" })
         {
@@ -490,7 +490,7 @@ public class SecurityAndAuditTests
     {
         Assert.NotEmpty(rangeName);
         var injected = string.Concat(codePoints.Select(cp => new Rune(cp).ToString()));
-        var result = ConsoleUi.SanitizeForTerminal("A" + injected + "B");
+        var result = TerminalText.SanitizeForTerminal("A" + injected + "B");
         Assert.Equal("AB", result);
     }
 
@@ -498,20 +498,20 @@ public class SecurityAndAuditTests
     public void Sanitizer_KeepsOneEmojiPresentationSelectorAfterEmojiButDropsSmugglingRuns()
     {
         // A normal emoji with its presentation selector keeps its look.
-        Assert.Equal("✈️ go", ConsoleUi.SanitizeForTerminal("✈️ go"));
-        Assert.Equal("1️⃣", ConsoleUi.SanitizeForTerminal("1️⃣"));
+        Assert.Equal("✈️ go", TerminalText.SanitizeForTerminal("✈️ go"));
+        Assert.Equal("1️⃣", TerminalText.SanitizeForTerminal("1️⃣"));
 
         // A run of selectors after an emoji (hidden bytes) collapses to a single one.
-        Assert.Equal("✈️", ConsoleUi.SanitizeForTerminal("✈️️️︀︁︎"));
-        Assert.Equal("✈", ConsoleUi.SanitizeForTerminal("✈" + string.Concat(Enumerable.Range(0xE0100, 40).Select(cp => new Rune(cp).ToString()))));
+        Assert.Equal("✈️", TerminalText.SanitizeForTerminal("✈️️️︀︁︎"));
+        Assert.Equal("✈", TerminalText.SanitizeForTerminal("✈" + string.Concat(Enumerable.Range(0xE0100, 40).Select(cp => new Rune(cp).ToString()))));
 
         // Selectors after letters, spaces or at the start are dropped.
-        Assert.Equal("a b", ConsoleUi.SanitizeForTerminal("a️ ️b"));
-        Assert.Equal("x", ConsoleUi.SanitizeForTerminal("️x"));
+        Assert.Equal("a b", TerminalText.SanitizeForTerminal("a️ ️b"));
+        Assert.Equal("x", TerminalText.SanitizeForTerminal("️x"));
 
         // At most 8 kept per string, so one bit per emoji cannot carry a message.
         var many = string.Concat(Enumerable.Repeat("✈️", 20));
-        var cleaned = ConsoleUi.SanitizeForTerminal(many);
+        var cleaned = TerminalText.SanitizeForTerminal(many);
         Assert.Equal(8, cleaned.Count(ch => ch == '️'));
         Assert.Equal(20, cleaned.Count(ch => ch == '✈'));
     }
@@ -520,41 +520,41 @@ public class SecurityAndAuditTests
     public void Sanitizer_LimitsCombiningMarksToAtMostTwoPerBaseCharacter()
     {
         // Up to 2 NonSpacingMarks kept; 3rd+ dropped.
-        Assert.Equal("e\u0301", ConsoleUi.SanitizeForTerminal("e\u0301"));
-        Assert.Equal("e\u0301\u0302", ConsoleUi.SanitizeForTerminal("e\u0301\u0302"));
-        Assert.Equal("e\u0301\u0302", ConsoleUi.SanitizeForTerminal("e\u0301\u0302\u0303\u0304\u0305"));
+        Assert.Equal("e\u0301", TerminalText.SanitizeForTerminal("e\u0301"));
+        Assert.Equal("e\u0301\u0302", TerminalText.SanitizeForTerminal("e\u0301\u0302"));
+        Assert.Equal("e\u0301\u0302", TerminalText.SanitizeForTerminal("e\u0301\u0302\u0303\u0304\u0305"));
 
         // EnclosingMarks share the 2-mark budget per base character.
-        Assert.Equal("a\u20DD\u20DE", ConsoleUi.SanitizeForTerminal("a\u20DD\u20DE\u20DF"));
-        Assert.Equal("a\u0301\u20DD", ConsoleUi.SanitizeForTerminal("a\u0301\u20DD\u0302\u20DE"));
+        Assert.Equal("a\u20DD\u20DE", TerminalText.SanitizeForTerminal("a\u20DD\u20DE\u20DF"));
+        Assert.Equal("a\u0301\u20DD", TerminalText.SanitizeForTerminal("a\u0301\u20DD\u0302\u20DE"));
 
         // Dropped invisible characters between combining marks cannot reset the counter.
-        Assert.Equal("a\u0301\u0302", ConsoleUi.SanitizeForTerminal("a\u0301\u200B\u0302\uFE0F\u0303"));
+        Assert.Equal("a\u0301\u0302", TerminalText.SanitizeForTerminal("a\u0301\u200B\u0302\uFE0F\u0303"));
 
         // Leading combining marks without a base character are dropped; each new base gets its own budget.
-        Assert.Equal("a\u0301\u0302b\u0301\u0302", ConsoleUi.SanitizeForTerminal("\u0301\u0302a\u0301\u0302\u0303b\u0301\u0302\u0303"));
+        Assert.Equal("a\u0301\u0302b\u0301\u0302", TerminalText.SanitizeForTerminal("\u0301\u0302a\u0301\u0302\u0303b\u0301\u0302\u0303"));
     }
 
     [Fact]
     public void SenderDisplay_RendersPunycodeDomainAndMarksNonAsciiLocalPartAcrossSummaryOutputs()
     {
         // Pure ASCII stays unchanged.
-        Assert.Equal("alice@example.com", ConsoleUi.FormatSenderForDisplay("alice@example.com"));
+        Assert.Equal("alice@example.com", TerminalText.FormatSenderForDisplay("alice@example.com"));
 
         // Non-ASCII domain (Cyrillic look-alike 'а' U+0430) converts to punycode via IdnMapping.
         var homographDomain = "billing@p\u0430ypal.com";
-        Assert.Equal("billing@xn--pypal-4ve.com", ConsoleUi.FormatSenderForDisplay(homographDomain));
+        Assert.Equal("billing@xn--pypal-4ve.com", TerminalText.FormatSenderForDisplay(homographDomain));
 
         // Non-ASCII local part is visibly marked with [non-ascii].
         var nonAsciiLocal = "p\u0430ypal@example.com";
-        Assert.Equal("p\u0430ypal@example.com [non-ascii]", ConsoleUi.FormatSenderForDisplay(nonAsciiLocal));
+        Assert.Equal("p\u0430ypal@example.com [non-ascii]", TerminalText.FormatSenderForDisplay(nonAsciiLocal));
 
         // Both non-ASCII local and domain -> punycode domain + [non-ascii].
         var both = "p\u0430ypal@m\u00FCnchen.de";
-        Assert.Equal("p\u0430ypal@xn--mnchen-3ya.de [non-ascii]", ConsoleUi.FormatSenderForDisplay(both));
+        Assert.Equal("p\u0430ypal@xn--mnchen-3ya.de [non-ascii]", TerminalText.FormatSenderForDisplay(both));
 
         // Malformed non-ASCII domain falls back cleanly without throwing.
-        var malformed = ConsoleUi.FormatSenderForDisplay("user@bad..m\u00FCnchen.de");
+        var malformed = TerminalText.FormatSenderForDisplay("user@bad..m\u00FCnchen.de");
         Assert.Contains("[non-ascii]", malformed);
 
         // End-to-end across --summary (compact, md, json, plain, rich), scan summary, and report md.
@@ -657,7 +657,7 @@ public class SecurityAndAuditTests
         // --summary compact
         var sumCompact = DatabaseQuery.FormatSummaryCompact(summary);
         var compactLines = sumCompact.Split('\n').Select(l => l.TrimEnd('\r')).ToArray();
-        Assert.Equal(DatabaseQuery.UntrustedCompactHeader, compactLines[0]);
+        Assert.Equal(TerminalText.UntrustedCompactHeader, compactLines[0]);
         Assert.Equal(8, compactLines[1].Split(" | ").Length);
         Assert.Contains("evil/sender line2@example.com", compactLines[1]);
         Assert.Contains("Lead/pipe Line2", compactLines[1]);
@@ -665,7 +665,7 @@ public class SecurityAndAuditTests
         // --summary md
         var sumMd = DatabaseQuery.FormatSummaryMarkdown(summary);
         var mdLines = sumMd.Split('\n').Select(l => l.TrimEnd('\r')).ToArray();
-        Assert.Equal(DatabaseQuery.UntrustedCompactHeader, mdLines[0]);
+        Assert.Equal(TerminalText.UntrustedCompactHeader, mdLines[0]);
         Assert.Contains(@"evil\|sender line2@example.com", sumMd);
         Assert.Contains(@"Lead\|pipe Line2", sumMd);
 
@@ -674,7 +674,7 @@ public class SecurityAndAuditTests
         using (var doc = JsonDocument.Parse(sumJson))
         {
             Assert.True(doc.RootElement.GetProperty("untrusted_email_data").GetBoolean());
-            Assert.Equal(DatabaseQuery.UntrustedJsonNote, doc.RootElement.GetProperty("note").GetString());
+            Assert.Equal(TerminalText.UntrustedJsonNote, doc.RootElement.GetProperty("note").GetString());
         }
 
         // --summary plain table
@@ -689,7 +689,7 @@ public class SecurityAndAuditTests
         var plainUi = new ConsoleUi(plainConsole, plainConsole, plain: true, plainOut: plainDbOut);
         plainUi.WriteDatabaseSummaryTable(summary);
         var plainDbLines = plainDbOut.ToString().Split('\n').Select(l => l.TrimEnd('\r')).ToArray();
-        Assert.Equal(DatabaseQuery.UntrustedCompactHeader, plainDbLines[0]);
+        Assert.Equal(TerminalText.UntrustedCompactHeader, plainDbLines[0]);
         var senderDataLine = Assert.Single(plainDbLines, l => l.Contains("unsub:yes"));
         Assert.Equal(8, senderDataLine.Split(" | ").Length);
         Assert.Contains("evil/sender line2@example.com", senderDataLine);
@@ -707,7 +707,7 @@ public class SecurityAndAuditTests
         richConsole.Profile.Width = 160;
         var richUi = new ConsoleUi(richConsole, richConsole, plain: false);
         richUi.WriteDatabaseSummaryTable(summary);
-        Assert.StartsWith(DatabaseQuery.UntrustedCompactHeader, richDbOut.ToString().TrimStart());
+        Assert.StartsWith(TerminalText.UntrustedCompactHeader, richDbOut.ToString().TrimStart());
     }
 
     [Fact]
@@ -718,7 +718,7 @@ public class SecurityAndAuditTests
 
         var qr = DatabaseQuery.ExecuteReadOnlyQuery(dbPath, "SELECT sender_address, subject FROM messages");
         var qCompact = DatabaseQuery.FormatQueryCompact(qr);
-        Assert.StartsWith(DatabaseQuery.UntrustedCompactHeader, qCompact);
+        Assert.StartsWith(TerminalText.UntrustedCompactHeader, qCompact);
         Assert.Contains("evil/sender line2@example.com", qCompact);
 
         var qJson = DatabaseQuery.FormatQueryJson(qr);
@@ -735,7 +735,7 @@ public class SecurityAndAuditTests
         });
         var plainQUi = new ConsoleUi(plainConsole, plainConsole, plain: true, plainOut: plainQOut);
         plainQUi.WriteQueryTable(qr);
-        Assert.StartsWith(DatabaseQuery.UntrustedCompactHeader, plainQOut.ToString());
+        Assert.StartsWith(TerminalText.UntrustedCompactHeader, plainQOut.ToString());
 
         var richQOut = new StringWriter();
         var richQConsole = AnsiConsole.Create(new AnsiConsoleSettings
@@ -747,7 +747,7 @@ public class SecurityAndAuditTests
         });
         richQConsole.Profile.Width = 160;
         new ConsoleUi(richQConsole, richQConsole, plain: false).WriteQueryTable(qr);
-        Assert.StartsWith(DatabaseQuery.UntrustedCompactHeader, richQOut.ToString().TrimStart());
+        Assert.StartsWith(TerminalText.UntrustedCompactHeader, richQOut.ToString().TrimStart());
     }
 
     [Fact]
@@ -769,7 +769,7 @@ public class SecurityAndAuditTests
         new ConsoleUi(plainConsole, plainConsole, plain: true, plainOut: scanPlainOut)
             .WriteSummary(groups, totalMessages: 1, backfill: false, []);
         var scanPlainLines = scanPlainOut.ToString().Split('\n').Select(l => l.TrimEnd('\r')).ToArray();
-        Assert.Equal(DatabaseQuery.UntrustedCompactHeader, scanPlainLines[0]);
+        Assert.Equal(TerminalText.UntrustedCompactHeader, scanPlainLines[0]);
         var scanRowLine = Assert.Single(scanPlainLines, l => l.Contains("unsub:yes"));
         Assert.Equal(4, scanRowLine.Split(" | ").Length);
         Assert.Contains("evil/sender line2@example.com", scanRowLine);
@@ -786,13 +786,13 @@ public class SecurityAndAuditTests
         scanRichConsole.Profile.Width = 160;
         new ConsoleUi(scanRichConsole, scanRichConsole, plain: false)
             .WriteSummary(groups, totalMessages: 1, backfill: false, []);
-        Assert.StartsWith(DatabaseQuery.UntrustedCompactHeader, scanRichOut.ToString().TrimStart());
+        Assert.StartsWith(TerminalText.UntrustedCompactHeader, scanRichOut.ToString().TrimStart());
 
         // Generated report file in reports/ has notice at top, neutralized pipes/newlines, and 120-char subject cap.
         var reportPath = Reporter.WriteReport(reportsDir, t0, [msg]);
         var reportText = File.ReadAllText(reportPath);
         var reportLines = reportText.Split('\n').Select(l => l.TrimEnd('\r')).ToArray();
-        Assert.Equal(DatabaseQuery.UntrustedCompactHeader, reportLines[0]);
+        Assert.Equal(TerminalText.UntrustedCompactHeader, reportLines[0]);
         var reportTableRow = Assert.Single(reportLines, l => l.StartsWith(@"| evil\|sender line2@example.com |", StringComparison.Ordinal));
         Assert.Contains(@"Lead\|pipe Line2", reportTableRow);
         Assert.Contains("...", reportTableRow);
@@ -816,12 +816,12 @@ public class SecurityAndAuditTests
         };
         var (agentQCode, agentQOut, _) = await Cli.RunAsync(["--query", "SELECT 1 AS n"], agentEnv);
         Assert.Equal(0, agentQCode);
-        Assert.StartsWith(DatabaseQuery.UntrustedCompactHeader, agentQOut);
+        Assert.StartsWith(TerminalText.UntrustedCompactHeader, agentQOut);
 
         // Normal mode CLI --summary --format md starts with notice.
         var (normalMdCode, normalMdOut, _) = await Cli.RunAsync(["--summary", "--format", "md", "--config", cfgPath]);
         Assert.Equal(0, normalMdCode);
-        Assert.StartsWith(DatabaseQuery.UntrustedCompactHeader, normalMdOut);
+        Assert.StartsWith(TerminalText.UntrustedCompactHeader, normalMdOut);
     }
 
     [Fact]

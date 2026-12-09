@@ -503,7 +503,7 @@ public class PersistenceAndQueryTests
         // Compact: untrusted header on line 0, single line for sender on line 1, pipes neutralized, no raw newlines
         var compact = DatabaseQuery.FormatSummaryCompact(summary);
         var lines = compact.Split('\n').Select(l => l.TrimEnd('\r')).ToArray();
-        Assert.Equal(DatabaseQuery.UntrustedCompactHeader, lines[0]);
+        Assert.Equal(TerminalText.UntrustedCompactHeader, lines[0]);
         var firstLine = lines[1];
         var parts = firstLine.Split(" | ");
         Assert.Equal(8, parts.Length);
@@ -518,7 +518,7 @@ public class PersistenceAndQueryTests
         using var doc = JsonDocument.Parse(json);
         Assert.Equal(JsonValueKind.Object, doc.RootElement.ValueKind);
         Assert.True(doc.RootElement.GetProperty("untrusted_email_data").GetBoolean());
-        Assert.Equal(DatabaseQuery.UntrustedJsonNote, doc.RootElement.GetProperty("note").GetString());
+        Assert.Equal(TerminalText.UntrustedJsonNote, doc.RootElement.GetProperty("note").GetString());
         var rows = doc.RootElement.GetProperty("rows");
         Assert.Equal(JsonValueKind.Array, rows.ValueKind);
         Assert.Equal(1, rows.GetArrayLength());
@@ -619,13 +619,13 @@ public class PersistenceAndQueryTests
         Assert.EndsWith("...", firstSubject);
 
         var compact = DatabaseQuery.FormatQueryCompact(result);
-        Assert.StartsWith(DatabaseQuery.UntrustedCompactHeader, compact);
+        Assert.StartsWith(TerminalText.UntrustedCompactHeader, compact);
         Assert.Contains("truncated at 10 rows", compact);
 
         var json = DatabaseQuery.FormatQueryJson(result);
         using var doc = JsonDocument.Parse(json);
         Assert.True(doc.RootElement.GetProperty("untrusted_email_data").GetBoolean());
-        Assert.Equal(DatabaseQuery.UntrustedJsonNote, doc.RootElement.GetProperty("note").GetString());
+        Assert.Equal(TerminalText.UntrustedJsonNote, doc.RootElement.GetProperty("note").GetString());
         Assert.True(doc.RootElement.GetProperty("truncated").GetBoolean());
         var jsonRows = doc.RootElement.GetProperty("rows");
         Assert.Equal(10, jsonRows.GetArrayLength());
@@ -1098,7 +1098,7 @@ public class PersistenceAndQueryTests
 
         // Long sender (>120 chars) still matches its 254-char verdict in summary, while displayed truncated to 120 chars.
         var longRow = Assert.Single(summary.Senders, s => s.Sender.StartsWith("aaaa", StringComparison.Ordinal));
-        Assert.Equal(DatabaseQuery.MaxSenderFieldLength, longRow.Sender.Length);
+        Assert.Equal(TerminalText.MaxSenderFieldLength, longRow.Sender.Length);
         Assert.Equal("junk", longRow.Verdict);
         Assert.Equal("agent", longRow.VerdictSource);
         Assert.Null(longRow.ApprovedBy);

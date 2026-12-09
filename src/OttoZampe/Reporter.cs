@@ -66,7 +66,7 @@ public static class Reporter
         int skippedConversations = 0)
     {
         var sb = new StringBuilder();
-        sb.AppendLine(DatabaseQuery.UntrustedCompactHeader);
+        sb.AppendLine(TerminalText.UntrustedCompactHeader);
         sb.AppendLine();
         sb.AppendLine($"# OttoZampe Report ({generatedAt:yyyy-MM-dd HH:mm})");
         sb.AppendLine();
@@ -103,10 +103,10 @@ public static class Reporter
                 ? string.Join("; ", group.ListIds.Select(EscapeCell))
                 : "";
             var subjects = group.SampleSubjects.Count > 0
-                ? string.Join("; ", group.SampleSubjects.Select(s => EscapeCell(ConsoleUi.Truncate(ConsoleUi.SanitizeForTerminal(s), MaxReportSubjectLength))))
+                ? string.Join("; ", group.SampleSubjects.Select(s => EscapeCell(TerminalText.Truncate(TerminalText.SanitizeForTerminal(s), MaxReportSubjectLength))))
                 : "(no subject)";
 
-            sb.AppendLine($"| {EscapeCell(ConsoleUi.FormatSenderForDisplay(group.Sender))} | {group.Count} | {unsub} | {listId} | {subjects} |");
+            sb.AppendLine($"| {EscapeCell(TerminalText.FormatSenderForDisplay(group.Sender))} | {group.Count} | {unsub} | {listId} | {subjects} |");
         }
 
         return sb.ToString();
@@ -174,7 +174,7 @@ public static class Reporter
 
     public static string EscapeCell(string value)
     {
-        var clean = ConsoleUi.SanitizeForTerminal(value);
+        var clean = TerminalText.SanitizeForTerminal(value);
         var sb = new StringBuilder(clean.Length);
         foreach (var ch in clean)
         {

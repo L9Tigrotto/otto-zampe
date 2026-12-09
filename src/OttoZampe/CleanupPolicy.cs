@@ -493,7 +493,7 @@ public static class CleanupGate
         if (isConversation)
             return CleanupReasons.Conversation;
 
-        var cleanSubject = ConsoleUi.SanitizeForTerminal(subject);
+        var cleanSubject = TerminalText.SanitizeForTerminal(subject);
         if (TransactionalSubjectMatcher.IsTransactional(cleanSubject))
             return CleanupReasons.TransactionalSubject;
 

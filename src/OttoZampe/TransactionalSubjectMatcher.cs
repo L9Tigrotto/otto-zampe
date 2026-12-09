@@ -306,13 +306,13 @@ public static class TransactionalSubjectMatcher
 
     public static bool IsPromotional(string? subject)
     {
-        var clean = ConsoleUi.SanitizeForTerminal(subject);
+        var clean = TerminalText.SanitizeForTerminal(subject);
         return clean.Length > 0 && PromotionalRegex.IsMatch(clean);
     }
 
     public static bool IsTransactional(string? subject)
     {
-        var clean = ConsoleUi.SanitizeForTerminal(subject);
+        var clean = TerminalText.SanitizeForTerminal(subject);
         if (clean.Length == 0)
             return true; // empty subject: fail safe
 

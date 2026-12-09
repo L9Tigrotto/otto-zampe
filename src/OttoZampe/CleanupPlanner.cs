@@ -460,7 +460,7 @@ public static class CleanupPlanner
                     importantCount++;
                 if (IsEffectiveConversation(row))
                     convCount++;
-                if (TransactionalSubjectMatcher.IsTransactional(ConsoleUi.SanitizeForTerminal(row.Subject)))
+                if (TransactionalSubjectMatcher.IsTransactional(TerminalText.SanitizeForTerminal(row.Subject)))
                     txCount++;
             }
 
@@ -479,7 +479,7 @@ public static class CleanupPlanner
                 if (gateDecision.IsJunkCandidate)
                 {
                     skippedSenders.Add(new SkippedSenderPlanRow(
-                        Sender: ConsoleUi.FormatSenderForDisplay(sender, DatabaseQuery.MaxSenderFieldLength),
+                        Sender: TerminalText.FormatSenderForDisplay(sender, TerminalText.MaxSenderFieldLength),
                         TotalMessages: senderUniqueRows.Count,
                         Reasons: gateDecision.Reasons));
                 }
@@ -564,7 +564,7 @@ public static class CleanupPlanner
                     ? senderExcludedReasons.OrderBy(r => r, StringComparer.Ordinal).ToList()
                     : [CleanupReasons.ThreadUnsafe];
                 skippedSenders.Add(new SkippedSenderPlanRow(
-                    Sender: ConsoleUi.FormatSenderForDisplay(sender, DatabaseQuery.MaxSenderFieldLength),
+                    Sender: TerminalText.FormatSenderForDisplay(sender, TerminalText.MaxSenderFieldLength),
                     TotalMessages: senderUniqueRows.Count,
                     Reasons: reasons));
                 continue;
@@ -572,7 +572,7 @@ public static class CleanupPlanner
 
             var samples = BuildSampleSubjects(senderEligibleMessages.Select(x => x.Copy));
             var senderRow = new EligibleSenderPlanRow(
-                Sender: ConsoleUi.FormatSenderForDisplay(sender, DatabaseQuery.MaxSenderFieldLength),
+                Sender: TerminalText.FormatSenderForDisplay(sender, TerminalText.MaxSenderFieldLength),
                 EligibleMessages: senderEligibleMessages.Count,
                 TotalMessages: senderUniqueRows.Count,
                 SampleSubjects: samples,
@@ -719,7 +719,7 @@ public static class CleanupPlanner
             .Where(g => verdicts.TryGetValue(g.Key, out var v)
                 && string.Equals(v.Verdict, "junk", StringComparison.OrdinalIgnoreCase))
             .Select(g => new SkippedSenderPlanRow(
-                Sender: ConsoleUi.FormatSenderForDisplay(g.Key, DatabaseQuery.MaxSenderFieldLength),
+                Sender: TerminalText.FormatSenderForDisplay(g.Key, TerminalText.MaxSenderFieldLength),
                 TotalMessages: g.Count(),
                 Reasons: [reasonCode]))
             .OrderByDescending(s => s.TotalMessages)
@@ -739,11 +739,11 @@ public static class CleanupPlanner
             if (samples.Count >= MaxSampleSubjects)
                 break;
 
-            var clean = ConsoleUi.SanitizeForTerminal(copy.Subject);
+            var clean = TerminalText.SanitizeForTerminal(copy.Subject);
             if (clean.Length == 0)
                 continue;
 
-            var truncated = ConsoleUi.Truncate(clean, PlanSubjectMaxLength);
+            var truncated = TerminalText.Truncate(clean, PlanSubjectMaxLength);
             if (seen.Add(truncated))
                 samples.Add(truncated);
         }
@@ -845,7 +845,7 @@ public static class CleanupPlanner
     public static string FormatPlanCompact(CleanupPlanResult plan)
     {
         var sb = new StringBuilder();
-        sb.AppendLine(DatabaseQuery.UntrustedCompactHeader);
+        sb.AppendLine(TerminalText.UntrustedCompactHeader);
         sb.AppendLine(plan.PlanId is not null
             ? $"plan_id: {plan.PlanId} | created_at: {plan.CreatedAt} | expires_at: {plan.ExpiresAt}"
             : $"plan_id: (none - {DescribeNotPersistedReason(plan)}) | created_at: {plan.CreatedAt}");
@@ -859,15 +859,15 @@ public static class CleanupPlanner
         foreach (var acc in plan.Accounts)
         {
             sb.AppendLine();
-            sb.AppendLine($"Account: {DatabaseQuery.SanitizeCompactCell(acc.Account)}");
+            sb.AppendLine($"Account: {TerminalText.SanitizeCompactCell(acc.Account)}");
             if (acc.Refused)
             {
                 var refusalCode = acc.RefusalCode ?? CleanupReasons.NoAllFolder;
-                sb.AppendLine($"REFUSED ({refusalCode}): {DatabaseQuery.SanitizeCompactCell(acc.RefusalReason)}");
+                sb.AppendLine($"REFUSED ({refusalCode}): {TerminalText.SanitizeCompactCell(acc.RefusalReason)}");
             }
             else
             {
-                sb.AppendLine($"Folder: {DatabaseQuery.SanitizeCompactCell(acc.AllFolder)}");
+                sb.AppendLine($"Folder: {TerminalText.SanitizeCompactCell(acc.AllFolder)}");
                 sb.AppendLine("sender | eligible | total | sample_subjects");
                 if (acc.EligibleSenders.Count == 0)
                 {
@@ -877,17 +877,17 @@ public static class CleanupPlanner
                 {
                     foreach (var s in acc.EligibleSenders)
                     {
-                        var sender = DatabaseQuery.SanitizeCompactCell(s.Sender, DatabaseQuery.MaxSenderFieldLength);
+                        var sender = TerminalText.SanitizeCompactCell(s.Sender, TerminalText.MaxSenderFieldLength);
                         if (s.HumanOverride)
                             sender += " (human)";
                         var samples = s.SampleSubjects.Count > 0
-                            ? string.Join(" ; ", s.SampleSubjects.Select(subj => DatabaseQuery.SanitizeCompactCell(subj, PlanSubjectMaxLength)))
+                            ? string.Join(" ; ", s.SampleSubjects.Select(subj => TerminalText.SanitizeCompactCell(subj, PlanSubjectMaxLength)))
                             : "-";
                         sb.AppendLine($"{sender} | {s.EligibleMessages} | {s.TotalMessages} | {samples}");
                     }
                 }
 
-                sb.AppendLine($"Totals ({DatabaseQuery.SanitizeCompactCell(acc.Account)}): {acc.TotalEligibleMessages} eligible message(s) across {acc.TotalEligibleSenders} eligible sender(s) ({acc.HumanOverrideSenders} via human override)");
+                sb.AppendLine($"Totals ({TerminalText.SanitizeCompactCell(acc.Account)}): {acc.TotalEligibleMessages} eligible message(s) across {acc.TotalEligibleSenders} eligible sender(s) ({acc.HumanOverrideSenders} via human override)");
             }
 
             if (acc.SkippedSenders.Count > 0)
@@ -895,7 +895,7 @@ public static class CleanupPlanner
                 sb.AppendLine("Skipped senders:");
                 foreach (var sk in acc.SkippedSenders)
                 {
-                    var sender = DatabaseQuery.SanitizeCompactCell(sk.Sender, DatabaseQuery.MaxSenderFieldLength);
+                    var sender = TerminalText.SanitizeCompactCell(sk.Sender, TerminalText.MaxSenderFieldLength);
                     var reasons = string.Join(",", sk.Reasons);
                     sb.AppendLine($"  {sender} | {sk.TotalMessages} | {reasons}");
                 }
@@ -918,7 +918,7 @@ public static class CleanupPlanner
         var envelope = new
         {
             untrusted_email_data = true,
-            note = DatabaseQuery.UntrustedJsonNote,
+            note = TerminalText.UntrustedJsonNote,
             plan_id = plan.PlanId,
             created_at = plan.CreatedAt,
             expires_at = plan.ExpiresAt,

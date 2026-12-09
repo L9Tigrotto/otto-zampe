@@ -32,10 +32,7 @@ public sealed class ConsoleUi
 {
     public const int DefaultTopSenders = 15;
     public const int DefaultMaxSubjectLength = 60;
-    public const int MaxCombiningMarksPerBase = 2;
-    public const string NonAsciiMarker = "[non-ascii]";
     public const int DefaultProgressBarWidth = 24;
-    private static readonly IdnMapping SenderIdnMapping = new();
     public const int MinProgressBarWidth = 8;
     public const int MinProgressLabelWidth = 8;
     public const int ProgressPercentageWidth = 4;
@@ -126,167 +123,8 @@ public sealed class ConsoleUi
         return new ConsoleUi(outConsole, errConsole, plain, verbose, Console.Out, Console.Error);
     }
 
-    private const int MaxEmojiSelectorsPerString = 8;
-
-    private static bool IsDroppedInvisibleCodePoint(int v) =>
-        v is (>= 0xFE00 and <= 0xFE0F)
-            or (>= 0xE0100 and <= 0xE01EF)
-            or 0x034F
-            or 0x115F
-            or 0x1160
-            or 0x3164
-            or 0xFFA0
-            or 0x2800
-            or (>= 0x180B and <= 0x180F)
-            or (>= 0x17B4 and <= 0x17B5);
-
-    public static string SanitizeForTerminal(string? value) => SanitizeForTerminal(value, trim: true);
-
-    internal static string SanitizeForTerminal(string? value, bool trim)
-    {
-        if (string.IsNullOrEmpty(value))
-            return "";
-
-        var sb = new StringBuilder(value.Length);
-        Span<char> buf = stackalloc char[2];
-        int combiningRun = 0;
-        bool hasBase = false;
-        bool emojiBase = false;
-        bool selectorUsed = false;
-        int selectorTotal = 0;
-        foreach (var r in value.EnumerateRunes())
-        {
-            if (r.Value is '\r' or '\n' or '\t')
-            {
-                sb.Append(' ');
-                combiningRun = 0;
-                hasBase = false;
-                emojiBase = false;
-                selectorUsed = false;
-                continue;
-            }
-
-            // Keep the normal emoji presentation selector (U+FE0F) so emoji look right, but only
-            // one directly after an emoji-like base and at most a few per string: long runs or
-            // selectors after letters are the "hidden bytes in emoji" trick.
-            if (r.Value == 0xFE0F)
-            {
-                if (emojiBase && !selectorUsed && selectorTotal < MaxEmojiSelectorsPerString)
-                {
-                    selectorUsed = true;
-                    selectorTotal++;
-                    sb.Append('️');
-                }
-                continue;
-            }
-
-            if (IsDroppedInvisibleCodePoint(r.Value))
-                continue;
-
-            var c = Rune.GetUnicodeCategory(r);
-            if (c is UnicodeCategory.Control
-                or UnicodeCategory.Format
-                or UnicodeCategory.LineSeparator
-                or UnicodeCategory.ParagraphSeparator
-                or UnicodeCategory.OtherNotAssigned
-                or UnicodeCategory.PrivateUse)
-            {
-                continue;
-            }
-
-            if (c is UnicodeCategory.NonSpacingMark or UnicodeCategory.EnclosingMark)
-            {
-                if (!hasBase || combiningRun >= MaxCombiningMarksPerBase)
-                    continue;
-                combiningRun++;
-            }
-            else
-            {
-                combiningRun = 0;
-                hasBase = c is not UnicodeCategory.SpaceSeparator;
-                emojiBase = c is UnicodeCategory.OtherSymbol
-                    || r.Value is '#' or '*'
-                    || (r.Value is >= '0' and <= '9');
-                selectorUsed = false;
-            }
-
-            var written = r.EncodeToUtf16(buf);
-            sb.Append(buf[..written]);
-        }
-
-        return trim ? sb.ToString().Trim() : sb.ToString();
-    }
-
-    public static string FormatSenderForDisplay(string? sender, int maxLength = 0)
-    {
-        var clean = SanitizeForTerminal(sender);
-        if (clean.Length == 0)
-            return "";
-
-        var suffix = "";
-        var formatted = clean;
-        int at = clean.LastIndexOf('@');
-        if (at > 0 && at < clean.Length - 1)
-        {
-            var local = clean[..at];
-            var domain = clean[(at + 1)..];
-            bool nonAsciiLocal = !Ascii.IsValid(local);
-            bool nonAsciiDomain = !Ascii.IsValid(domain);
-            bool domainFallback = false;
-
-            if (nonAsciiDomain)
-            {
-                try
-                {
-                    domain = SenderIdnMapping.GetAscii(domain);
-                }
-                catch (ArgumentException)
-                {
-                    domainFallback = true;
-                }
-            }
-
-            formatted = $"{local}@{domain}";
-            if (nonAsciiLocal || domainFallback)
-                suffix = $" {NonAsciiMarker}";
-        }
-        else if (!Ascii.IsValid(clean))
-        {
-            suffix = $" {NonAsciiMarker}";
-        }
-
-        if (maxLength <= 0 || formatted.Length + suffix.Length <= maxLength)
-            return formatted + suffix;
-
-        if (suffix.Length > 0 && maxLength > suffix.Length + 3)
-            return Truncate(formatted, maxLength - suffix.Length) + suffix;
-
-        return Truncate(formatted + suffix, maxLength);
-    }
-
-    public static string Truncate(string value, int maxLength)
-    {
-        if (string.IsNullOrEmpty(value) || maxLength <= 0 || value.Length <= maxLength)
-            return value ?? "";
-
-        int budget = maxLength <= 3 ? maxLength : maxLength - 3;
-        var enumerator = StringInfo.GetTextElementEnumerator(value);
-        int end = 0;
-        while (enumerator.MoveNext())
-        {
-            var element = enumerator.GetTextElement();
-            if (end + element.Length > budget)
-                break;
-            end += element.Length;
-        }
-
-        return maxLength <= 3
-            ? value[..end]
-            : string.Concat(value.AsSpan(0, end), "...");
-    }
-
     public static string EscapeMarkup(string? value) =>
-        Markup.Escape(SanitizeForTerminal(value));
+        Markup.Escape(TerminalText.SanitizeForTerminal(value));
 
     public static IReadOnlyList<SenderSummaryRow> BuildTopSenderRows(
         IReadOnlyList<SenderGroup> groups,
@@ -302,16 +140,16 @@ public sealed class ConsoleUi
             .Take(topN)
             .Select(g =>
             {
-                var sender = FormatSenderForDisplay(g.Sender);
+                var sender = TerminalText.FormatSenderForDisplay(g.Sender);
                 if (sender.Length == 0)
                     sender = "(unknown)";
 
                 var rawSubject = g.SampleSubjects.FirstOrDefault();
-                var subject = SanitizeForTerminal(rawSubject);
+                var subject = TerminalText.SanitizeForTerminal(rawSubject);
                 if (subject.Length == 0)
                     subject = "(no subject)";
                 else
-                    subject = Truncate(subject, maxSubjectLength);
+                    subject = TerminalText.Truncate(subject, maxSubjectLength);
 
                 return new SenderSummaryRow(sender, g.Count, g.HasListUnsubscribe, subject);
             })
@@ -319,7 +157,7 @@ public sealed class ConsoleUi
     }
 
     public static string FormatBackfillProgressLine(FolderProgress progress) =>
-        $"[{SanitizeForTerminal(progress.Account)}/{SanitizeForTerminal(progress.Folder)}] scanned {progress.ScannedApprox} of {progress.TotalMessages}";
+        $"[{TerminalText.SanitizeForTerminal(progress.Account)}/{TerminalText.SanitizeForTerminal(progress.Folder)}] scanned {progress.ScannedApprox} of {progress.TotalMessages}";
 
     public static string FormatElapsed(TimeSpan elapsed) =>
         $"done in {elapsed.TotalSeconds.ToString("0.0", CultureInfo.InvariantCulture)}s";
@@ -333,7 +171,7 @@ public sealed class ConsoleUi
     public void WriteHeader(IReadOnlyList<AccountConfig> accounts, bool backfill)
     {
         var mode = backfill ? "backfill" : "scan";
-        var accountNames = string.Join(", ", accounts.Select(a => SanitizeForTerminal(a.Name)));
+        var accountNames = string.Join(", ", accounts.Select(a => TerminalText.SanitizeForTerminal(a.Name)));
 
         if (_plain)
         {
@@ -406,7 +244,7 @@ public sealed class ConsoleUi
 
     public void WriteWarning(string message)
     {
-        var clean = SanitizeForTerminal(message);
+        var clean = TerminalText.SanitizeForTerminal(message);
         if (_plain)
         {
             _plainErr.WriteLine($"Warning: {clean}");
@@ -418,7 +256,7 @@ public sealed class ConsoleUi
 
     public void WriteSuccess(string message)
     {
-        var clean = SanitizeForTerminal(message);
+        var clean = TerminalText.SanitizeForTerminal(message);
         if (_plain)
         {
             _plainOut.WriteLine(clean);
@@ -430,7 +268,7 @@ public sealed class ConsoleUi
 
     public void WriteInfo(string message)
     {
-        var clean = SanitizeForTerminal(message);
+        var clean = TerminalText.SanitizeForTerminal(message);
         if (_plain)
         {
             _plainOut.WriteLine(clean);
@@ -443,10 +281,10 @@ public sealed class ConsoleUi
     // A copyable command must stay on one line: Spectre would word-wrap it at the terminal width.
     public void WriteCommandHint(string label, string command)
     {
-        var clean = SanitizeForTerminal(command);
+        var clean = TerminalText.SanitizeForTerminal(command);
         if (_plain)
         {
-            _plainOut.WriteLine($"{SanitizeForTerminal(label)} {clean}");
+            _plainOut.WriteLine($"{TerminalText.SanitizeForTerminal(label)} {clean}");
             return;
         }
 
@@ -468,8 +306,8 @@ public sealed class ConsoleUi
         {
             foreach (var error in errors)
             {
-                var scope = SanitizeForTerminal(error.Scope);
-                var msg = SanitizeForTerminal(error.Message);
+                var scope = TerminalText.SanitizeForTerminal(error.Scope);
+                var msg = TerminalText.SanitizeForTerminal(error.Message);
                 _plainErr.WriteLine($"[{scope}] {msg}");
                 if (_verbose && error.Exception is not null)
                     _plainErr.WriteLine(error.Exception.ToString());
@@ -500,7 +338,7 @@ public sealed class ConsoleUi
 
     public void WritePasswordPrompt(string accountName)
     {
-        var clean = SanitizeForTerminal(accountName);
+        var clean = TerminalText.SanitizeForTerminal(accountName);
         if (_plain)
         {
             _plainOut.Write($"Password for '{clean}': ");
@@ -515,7 +353,7 @@ public sealed class ConsoleUi
         if (_plain)
         {
             foreach (var (account, stored) in entries)
-                _plainOut.WriteLine($"{SanitizeForTerminal(account)}: {(stored ? "yes" : "no")}");
+                _plainOut.WriteLine($"{TerminalText.SanitizeForTerminal(account)}: {(stored ? "yes" : "no")}");
             return;
         }
 
@@ -531,7 +369,7 @@ public sealed class ConsoleUi
         foreach (var (account, stored) in entries)
         {
             table.AddRow(
-                new Text(SanitizeForTerminal(account)),
+                new Text(TerminalText.SanitizeForTerminal(account)),
                 new Markup(stored ? "[green]yes[/]" : "[dim]no[/]"));
         }
 
@@ -544,7 +382,7 @@ public sealed class ConsoleUi
         {
             foreach (var account in accounts)
             {
-                _plainOut.WriteLine($"Account: {SanitizeForTerminal(account.Account)}");
+                _plainOut.WriteLine($"Account: {TerminalText.SanitizeForTerminal(account.Account)}");
                 if (account.Folders.Count == 0)
                 {
                     _plainOut.WriteLine("  (no folders)");
@@ -554,7 +392,7 @@ public sealed class ConsoleUi
                 foreach (var folder in account.Folders)
                 {
                     var role = ImapScanner.FormatSpecialUseRole(folder.Attributes);
-                    _plainOut.WriteLine($"  {SanitizeForTerminal(folder.FullName)} | {role} | {folder.MessageCount}");
+                    _plainOut.WriteLine($"  {TerminalText.SanitizeForTerminal(folder.FullName)} | {role} | {folder.MessageCount}");
                 }
             }
             return;
@@ -672,7 +510,7 @@ public sealed class ConsoleUi
     {
         var widestLabel = rawLabels.Count == 0
             ? Math.Max(1, minLabelWidth)
-            : Math.Max(1, rawLabels.Max(l => SanitizeForTerminal(l).Length));
+            : Math.Max(1, rawLabels.Max(l => TerminalText.SanitizeForTerminal(l).Length));
 
         var fixedOverhead = ProgressPercentageWidth
             + ProgressCounterWidth
@@ -716,14 +554,14 @@ public sealed class ConsoleUi
 
     public static string FormatProgressLabel(string rawLabel, int labelWidth)
     {
-        var clean = SanitizeForTerminal(rawLabel);
-        var fitted = Truncate(clean, labelWidth);
+        var clean = TerminalText.SanitizeForTerminal(rawLabel);
+        var fitted = TerminalText.Truncate(clean, labelWidth);
         return fitted.PadRight(labelWidth);
     }
 
     public static string NormalizeWorkingStatus(string? message)
     {
-        var clean = SanitizeForTerminal(message);
+        var clean = TerminalText.SanitizeForTerminal(message);
         if (clean.Length == 0)
             return "working";
 
@@ -738,12 +576,12 @@ public sealed class ConsoleUi
         if (clean.Contains("UIDVALIDITY", StringComparison.OrdinalIgnoreCase))
             return "resetting";
 
-        return Truncate(clean, ProgressStatusWidth);
+        return TerminalText.Truncate(clean, ProgressStatusWidth);
     }
 
     public static (ProgressStatusKind Kind, string Text) NormalizeFinishedStatus(string? note, bool fetchedMessages)
     {
-        var clean = SanitizeForTerminal(note);
+        var clean = TerminalText.SanitizeForTerminal(note);
         if (clean.Length == 0)
             return (ProgressStatusKind.Done, "done");
 
@@ -760,12 +598,12 @@ public sealed class ConsoleUi
             || string.Equals(clean, "prune skipped", StringComparison.OrdinalIgnoreCase))
             return (ProgressStatusKind.Skipped, clean.ToLowerInvariant());
 
-        return (fetchedMessages ? ProgressStatusKind.Done : ProgressStatusKind.Skipped, Truncate(clean, ProgressStatusWidth));
+        return (fetchedMessages ? ProgressStatusKind.Done : ProgressStatusKind.Skipped, TerminalText.Truncate(clean, ProgressStatusWidth));
     }
 
     public static string FormatStatusCell(ProgressStatusKind kind, string? text = null, int width = ProgressStatusWidth)
     {
-        var raw = SanitizeForTerminal(text);
+        var raw = TerminalText.SanitizeForTerminal(text);
         if (raw.Length == 0)
         {
             raw = kind switch
@@ -779,7 +617,7 @@ public sealed class ConsoleUi
             };
         }
 
-        return Truncate(raw, width).PadRight(width);
+        return TerminalText.Truncate(raw, width).PadRight(width);
     }
 
     public static Color GetStatusColor(ProgressStatusKind kind) => kind switch
@@ -824,7 +662,7 @@ public sealed class ConsoleUi
         {
             var folders = account.Folders ?? ["INBOX"];
             foreach (var folder in folders)
-                rowSpecs.Add((account.Name, folder, $"{SanitizeForTerminal(account.Name)}/{SanitizeForTerminal(folder)}"));
+                rowSpecs.Add((account.Name, folder, $"{TerminalText.SanitizeForTerminal(account.Name)}/{TerminalText.SanitizeForTerminal(folder)}"));
         }
 
         var terminalWidth = _out.Profile.Width > 0 ? _out.Profile.Width : 120;
@@ -948,11 +786,11 @@ public sealed class ConsoleUi
         public void Done(string step, string? status = null, bool skipped = false) => Update(step, task =>
         {
             var prev = task.Tag as ProgressTaskState ?? new ProgressTaskState();
-            var text = SanitizeForTerminal(status);
+            var text = TerminalText.SanitizeForTerminal(status);
             task.Tag = prev with
             {
                 StatusKind = skipped ? ProgressStatusKind.Skipped : ProgressStatusKind.Done,
-                StatusText = text.Length == 0 ? "done" : Truncate(text, ProgressStatusWidth)
+                StatusText = text.Length == 0 ? "done" : TerminalText.Truncate(text, ProgressStatusWidth)
             };
             Complete(task);
         });
@@ -1041,7 +879,7 @@ public sealed class ConsoleUi
 
         if (_plain)
         {
-            _plainOut.WriteLine(DatabaseQuery.UntrustedCompactHeader);
+            _plainOut.WriteLine(TerminalText.UntrustedCompactHeader);
             if (rows.Count == 0)
             {
                 _plainOut.WriteLine("No messages scanned in this run.");
@@ -1052,8 +890,8 @@ public sealed class ConsoleUi
                 foreach (var row in rows)
                 {
                     var unsub = row.HasListUnsubscribe ? "yes" : "no";
-                    var sender = DatabaseQuery.SanitizeCompactCell(row.Sender);
-                    var subject = DatabaseQuery.SanitizeCompactCell(row.SampleSubject);
+                    var sender = TerminalText.SanitizeCompactCell(row.Sender);
+                    var subject = TerminalText.SanitizeCompactCell(row.SampleSubject);
                     _plainOut.WriteLine($"  {row.Count,6} | unsub:{unsub,-3} | {sender} | {subject}");
                 }
             }
@@ -1066,7 +904,7 @@ public sealed class ConsoleUi
             return;
         }
 
-        _out.MarkupLine($"[dim]{Markup.Escape(DatabaseQuery.UntrustedCompactHeader)}[/]");
+        _out.MarkupLine($"[dim]{Markup.Escape(TerminalText.UntrustedCompactHeader)}[/]");
         if (rows.Count == 0)
         {
             _out.MarkupLine("[dim]No messages scanned in this run.[/]");
@@ -1110,7 +948,7 @@ public sealed class ConsoleUi
 
     public void WriteFooter(string reportPath, TimeSpan elapsed)
     {
-        var cleanPath = SanitizeForTerminal(reportPath);
+        var cleanPath = TerminalText.SanitizeForTerminal(reportPath);
         var elapsedLine = FormatElapsed(elapsed);
 
         if (_plain)
@@ -1128,7 +966,7 @@ public sealed class ConsoleUi
     {
         if (_plain)
         {
-            _plainOut.WriteLine(DatabaseQuery.UntrustedCompactHeader);
+            _plainOut.WriteLine(TerminalText.UntrustedCompactHeader);
             if (summary.Senders.Count == 0)
             {
                 _plainOut.WriteLine("No matching senders in database.");
@@ -1139,21 +977,21 @@ public sealed class ConsoleUi
                 foreach (var row in summary.Senders)
                 {
                     var unsub = row.HasListUnsubscribe ? "yes" : "no";
-                    var accounts = DatabaseQuery.SanitizeCompactCell(string.Join(", ", row.Accounts));
+                    var accounts = TerminalText.SanitizeCompactCell(string.Join(", ", row.Accounts));
                     var dates = DatabaseQuery.FormatDateRange(row.FirstDate, row.LastDate);
-                    var labels = row.TopLabels.Count > 0 ? DatabaseQuery.SanitizeCompactCell(string.Join(", ", row.TopLabels)) : "-";
+                    var labels = row.TopLabels.Count > 0 ? TerminalText.SanitizeCompactCell(string.Join(", ", row.TopLabels)) : "-";
                     var verdictDisplay = DatabaseQuery.FormatVerdictDisplay(row.Verdict, row.ApprovedBy);
-                    var verdict = verdictDisplay.Length == 0 ? "-" : DatabaseQuery.SanitizeCompactCell(verdictDisplay);
+                    var verdict = verdictDisplay.Length == 0 ? "-" : TerminalText.SanitizeCompactCell(verdictDisplay);
                     var subjects = row.SampleSubjects.Count > 0
-                        ? DatabaseQuery.SanitizeCompactCell(string.Join("; ", row.SampleSubjects))
+                        ? TerminalText.SanitizeCompactCell(string.Join("; ", row.SampleSubjects))
                         : "(no subject)";
-                    _plainOut.WriteLine($"  {row.Count,6} | unsub:{unsub,-3} | {verdict,-6} | {DatabaseQuery.SanitizeCompactCell(row.Sender)} | {accounts} | {dates} | {labels} | {subjects}");
+                    _plainOut.WriteLine($"  {row.Count,6} | unsub:{unsub,-3} | {verdict,-6} | {TerminalText.SanitizeCompactCell(row.Sender)} | {accounts} | {dates} | {labels} | {subjects}");
                 }
             }
 
             foreach (var acc in summary.AccountTotals)
             {
-                _plainOut.WriteLine($"Account {SanitizeForTerminal(acc.Account)}: {acc.IncludedMessages} message(s) ({acc.TotalMessages} total, {acc.SkippedConversations} conversation(s) skipped)");
+                _plainOut.WriteLine($"Account {TerminalText.SanitizeForTerminal(acc.Account)}: {acc.IncludedMessages} message(s) ({acc.TotalMessages} total, {acc.SkippedConversations} conversation(s) skipped)");
             }
 
             _plainOut.WriteLine($"Totals: {summary.TotalIncludedMessages} message(s) across {summary.TotalMatchingSenders} matching sender(s); {summary.SkippedConversations} conversation(s) skipped.");
@@ -1162,12 +1000,12 @@ public sealed class ConsoleUi
             {
                 _plainOut.WriteLine("Labels seen:");
                 foreach (var label in summary.LabelsSeen)
-                    _plainOut.WriteLine($"  {label.Messages,6} | {DatabaseQuery.SanitizeCompactCell(label.Label)}");
+                    _plainOut.WriteLine($"  {label.Messages,6} | {TerminalText.SanitizeCompactCell(label.Label)}");
             }
             return;
         }
 
-        _out.MarkupLine($"[dim]{Markup.Escape(DatabaseQuery.UntrustedCompactHeader)}[/]");
+        _out.MarkupLine($"[dim]{Markup.Escape(TerminalText.UntrustedCompactHeader)}[/]");
         if (summary.Senders.Count == 0)
         {
             _out.MarkupLine("[dim]No matching senders in database.[/]");
@@ -1273,7 +1111,7 @@ public sealed class ConsoleUi
             return;
         }
 
-        _out.MarkupLine($"[dim]{Markup.Escape(DatabaseQuery.UntrustedCompactHeader)}[/]");
+        _out.MarkupLine($"[dim]{Markup.Escape(TerminalText.UntrustedCompactHeader)}[/]");
         if (evidence.Senders.Count == 0)
         {
             _out.MarkupLine("[dim]No matching senders in database.[/]");
@@ -1340,7 +1178,7 @@ public sealed class ConsoleUi
             return;
         }
 
-        _out.MarkupLine($"[dim]{Markup.Escape(DatabaseQuery.UntrustedCompactHeader)}[/]");
+        _out.MarkupLine($"[dim]{Markup.Escape(TerminalText.UntrustedCompactHeader)}[/]");
         var table = new Table
         {
             Border = SummaryTableBorder(_out),
@@ -1400,7 +1238,7 @@ public sealed class ConsoleUi
                 for (int i = 0; i < shownRejections; i++)
                 {
                     var r = result.Rejected[i];
-                    _plainOut.WriteLine($"  line {r.LineNumber}: {SanitizeForTerminal(r.Reason)}");
+                    _plainOut.WriteLine($"  line {r.LineNumber}: {TerminalText.SanitizeForTerminal(r.Reason)}");
                 }
 
                 if (result.Rejected.Count > shownRejections)
@@ -1462,7 +1300,7 @@ public sealed class ConsoleUi
             return;
         }
 
-        _out.MarkupLine($"[dim]{Markup.Escape(DatabaseQuery.UntrustedCompactHeader)}[/]");
+        _out.MarkupLine($"[dim]{Markup.Escape(TerminalText.UntrustedCompactHeader)}[/]");
         var planLine = plan.PlanId is not null
             ? $"[dim]plan id:[/]  [green]{EscapeMarkup(plan.PlanId)}[/]\n[dim]created:[/]  {EscapeMarkup(plan.CreatedAt)} [dim](expires {EscapeMarkup(plan.ExpiresAt)})[/]"
             : $"[yellow]No plan persisted ({EscapeMarkup(CleanupPlanner.DescribeNotPersistedReason(plan))})[/]\n[dim]created:[/]  {EscapeMarkup(plan.CreatedAt)}";
@@ -1504,7 +1342,7 @@ public sealed class ConsoleUi
                         : EscapeMarkup(s.Sender);
                     // One subject on one line keeps tall senders from stretching the table.
                     var samples = s.SampleSubjects.Count > 0
-                        ? EscapeMarkup(Truncate(s.SampleSubjects[0], 60))
+                        ? EscapeMarkup(TerminalText.Truncate(s.SampleSubjects[0], 60))
                         : "[dim]-[/]";
                     table.AddRow(
                         new Markup(senderMarkup),
@@ -1567,7 +1405,7 @@ public sealed class ConsoleUi
         else
             ageText = $"{(int)age.TotalDays}d {age.Hours}h ago";
 
-        var cleanCreated = SanitizeForTerminal(createdAt);
+        var cleanCreated = TerminalText.SanitizeForTerminal(createdAt);
         return cleanCreated.Length > 0 ? $"{ageText} ({cleanCreated})" : ageText;
     }
 
@@ -1583,17 +1421,17 @@ public sealed class ConsoleUi
         {
             if (preview.DryRun)
                 _plainOut.WriteLine("Dry run (no label created, no store commands issued):");
-            _plainOut.WriteLine($"Account:  {SanitizeForTerminal(preview.Account)}");
-            _plainOut.WriteLine($"Folder:   {SanitizeForTerminal(preview.Folder)}");
-            _plainOut.WriteLine($"Plan ID:  {SanitizeForTerminal(preview.PlanId)}");
+            _plainOut.WriteLine($"Account:  {TerminalText.SanitizeForTerminal(preview.Account)}");
+            _plainOut.WriteLine($"Folder:   {TerminalText.SanitizeForTerminal(preview.Folder)}");
+            _plainOut.WriteLine($"Plan ID:  {TerminalText.SanitizeForTerminal(preview.PlanId)}");
             _plainOut.WriteLine($"Plan age: {planAgeText}");
-            _plainOut.WriteLine($"Label:    {SanitizeForTerminal(preview.Label)}");
+            _plainOut.WriteLine($"Label:    {TerminalText.SanitizeForTerminal(preview.Label)}");
             if (breakdown.Count > 0)
             {
                 _plainOut.WriteLine("Senders to label:");
                 foreach (var row in breakdown)
                 {
-                    var sender = DatabaseQuery.SanitizeCompactCell(row.Sender, DatabaseQuery.MaxSenderFieldLength);
+                    var sender = TerminalText.SanitizeCompactCell(row.Sender, TerminalText.MaxSenderFieldLength);
                     if (row.HumanOverride)
                         sender += " (human)";
                     _plainOut.WriteLine($"  {sender} | {row.MessageCount}");
@@ -1646,10 +1484,10 @@ public sealed class ConsoleUi
 
         if (_plain)
         {
-            _plainOut.WriteLine($"Account: {SanitizeForTerminal(preview.Account)}");
-            _plainOut.WriteLine($"Folder:  {SanitizeForTerminal(preview.Folder)}");
-            _plainOut.WriteLine($"Run ID:  {SanitizeForTerminal(preview.RunId)}");
-            _plainOut.WriteLine($"Label:   {SanitizeForTerminal(preview.Label)}");
+            _plainOut.WriteLine($"Account: {TerminalText.SanitizeForTerminal(preview.Account)}");
+            _plainOut.WriteLine($"Folder:  {TerminalText.SanitizeForTerminal(preview.Folder)}");
+            _plainOut.WriteLine($"Run ID:  {TerminalText.SanitizeForTerminal(preview.RunId)}");
+            _plainOut.WriteLine($"Label:   {TerminalText.SanitizeForTerminal(preview.Label)}");
             if (preview.UidValidityChanged)
                 _plainOut.WriteLine("Note:    UIDVALIDITY changed; messages located via X-GM-MSGID.");
             if (breakdown.Count > 0)
@@ -1657,7 +1495,7 @@ public sealed class ConsoleUi
                 _plainOut.WriteLine("Senders to undo:");
                 foreach (var row in breakdown)
                 {
-                    var sender = DatabaseQuery.SanitizeCompactCell(row.Sender, DatabaseQuery.MaxSenderFieldLength);
+                    var sender = TerminalText.SanitizeCompactCell(row.Sender, TerminalText.MaxSenderFieldLength);
                     _plainOut.WriteLine($"  {sender} | {row.MessageCount}");
                 }
             }
@@ -1700,7 +1538,7 @@ public sealed class ConsoleUi
     {
         if (_plain)
         {
-            _plainOut.WriteLine(SanitizeForTerminal($"Applied label '{result.Label}' to {result.LabelledCount} message(s). Run ID: {result.RunId}"));
+            _plainOut.WriteLine(TerminalText.SanitizeForTerminal($"Applied label '{result.Label}' to {result.LabelledCount} message(s). Run ID: {result.RunId}"));
             return;
         }
 
@@ -1719,7 +1557,7 @@ public sealed class ConsoleUi
     {
         if (_plain)
         {
-            _plainOut.WriteLine(SanitizeForTerminal($"Undo complete for run '{result.RunId}': removed label from {result.TotalUndone} message(s)."));
+            _plainOut.WriteLine(TerminalText.SanitizeForTerminal($"Undo complete for run '{result.RunId}': removed label from {result.TotalUndone} message(s)."));
             return;
         }
 
@@ -1747,7 +1585,7 @@ public sealed class ConsoleUi
         {
             _plainOut.WriteLine(header);
             for (int i = 0; i < shown; i++)
-                _plainOut.WriteLine($"  {FormatSenderForDisplay(junkSenders[i], DatabaseQuery.MaxSenderFieldLength)}");
+                _plainOut.WriteLine($"  {TerminalText.FormatSenderForDisplay(junkSenders[i], TerminalText.MaxSenderFieldLength)}");
             if (junkSenders.Count > shown)
                 _plainOut.WriteLine($"  ... and {junkSenders.Count - shown} more sender(s).");
             return;
@@ -1755,7 +1593,7 @@ public sealed class ConsoleUi
 
         _out.MarkupLine($"[yellow]{Markup.Escape(header)}[/]");
         for (int i = 0; i < shown; i++)
-            _out.MarkupLine($"  {EscapeMarkup(FormatSenderForDisplay(junkSenders[i], DatabaseQuery.MaxSenderFieldLength))}");
+            _out.MarkupLine($"  {EscapeMarkup(TerminalText.FormatSenderForDisplay(junkSenders[i], TerminalText.MaxSenderFieldLength))}");
         if (junkSenders.Count > shown)
             _out.MarkupLine($"  [dim]... and {junkSenders.Count - shown} more sender(s).[/]");
     }
@@ -1767,7 +1605,7 @@ public sealed class ConsoleUi
         {
             _plainOut.WriteLine(header);
             foreach (var (account, oldBinding, newBinding) in changes)
-                _plainOut.WriteLine(SanitizeForTerminal($"  {account}: {oldBinding ?? "(unbound)"} -> {newBinding}"));
+                _plainOut.WriteLine(TerminalText.SanitizeForTerminal($"  {account}: {oldBinding ?? "(unbound)"} -> {newBinding}"));
             return;
         }
 
@@ -1778,7 +1616,7 @@ public sealed class ConsoleUi
 
     public void WriteConfirmationPrompt(string expectedToken)
     {
-        var clean = SanitizeForTerminal(expectedToken);
+        var clean = TerminalText.SanitizeForTerminal(expectedToken);
         if (_plain)
         {
             _plainOut.Write($"Type '{clean}' to confirm (anything else aborts): ");
@@ -2015,28 +1853,28 @@ public sealed class PlainScanReporter(TextWriter output) : IScanReporter
     public void ReportStatus(string account, string? folder, string message)
     {
         var scope = folder is null
-            ? ConsoleUi.SanitizeForTerminal(account)
-            : $"{ConsoleUi.SanitizeForTerminal(account)}/{ConsoleUi.SanitizeForTerminal(folder)}";
-        WriteLine($"[{scope}] {ConsoleUi.SanitizeForTerminal(message)}");
+            ? TerminalText.SanitizeForTerminal(account)
+            : $"{TerminalText.SanitizeForTerminal(account)}/{TerminalText.SanitizeForTerminal(folder)}";
+        WriteLine($"[{scope}] {TerminalText.SanitizeForTerminal(message)}");
     }
 
     public void ReportProgress(string account, string folder, int done, int total)
     {
         if (done == 0)
             return;
-        WriteLine($"[{ConsoleUi.SanitizeForTerminal(account)}/{ConsoleUi.SanitizeForTerminal(folder)}] Progress: {done}/{total}");
+        WriteLine($"[{TerminalText.SanitizeForTerminal(account)}/{TerminalText.SanitizeForTerminal(folder)}] Progress: {done}/{total}");
     }
 
     public void ReportFolderFinished(string account, string folder, string? note = null)
     {
         if (string.IsNullOrWhiteSpace(note))
             return;
-        WriteLine($"[{ConsoleUi.SanitizeForTerminal(account)}/{ConsoleUi.SanitizeForTerminal(folder)}] {ConsoleUi.SanitizeForTerminal(note)}");
+        WriteLine($"[{TerminalText.SanitizeForTerminal(account)}/{TerminalText.SanitizeForTerminal(folder)}] {TerminalText.SanitizeForTerminal(note)}");
     }
 
     public void ReportFolderFailed(string account, string folder, Exception exception)
     {
-        WriteLine($"[{ConsoleUi.SanitizeForTerminal(account)}/{ConsoleUi.SanitizeForTerminal(folder)}] failed");
+        WriteLine($"[{TerminalText.SanitizeForTerminal(account)}/{TerminalText.SanitizeForTerminal(folder)}] failed");
     }
 }
 

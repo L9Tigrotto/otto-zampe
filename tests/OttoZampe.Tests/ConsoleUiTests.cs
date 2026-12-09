@@ -676,11 +676,11 @@ public class ConsoleUiTests
         Assert.Equal(0, richCode);
         var text = StripAnsi(outW.ToString());
         int Pos(string s) { var i = text.IndexOf(s, StringComparison.Ordinal); Assert.True(i >= 0, $"Missing '{s}' in:\n{text}"); return i; }
-        Assert.True(Pos(CleanupPlanner.ReadStep) < Pos(DatabaseQuery.UntrustedCompactHeader));
+        Assert.True(Pos(CleanupPlanner.ReadStep) < Pos(TerminalText.UntrustedCompactHeader));
         Pos(CleanupPlanner.EvaluateStep);
         Pos(CleanupPlanner.SaveStep);
         Pos("1/1");
-        Assert.True(Pos(DatabaseQuery.UntrustedCompactHeader) < Pos("otto-zampe (plan)"));
+        Assert.True(Pos(TerminalText.UntrustedCompactHeader) < Pos("otto-zampe (plan)"));
         Pos("plan id:");
         Pos("accounts: personal");
         Assert.False(ui.IsLiveDisplayActive);
@@ -697,7 +697,7 @@ public class ConsoleUiTests
         var (plainCode, plainOut, _) = await Cli.RunAsync(["--plan", "--config", cfgPath],
             clock: () => NowUtc.AddMinutes(7));
         Assert.Equal(0, plainCode);
-        Assert.StartsWith(DatabaseQuery.UntrustedCompactHeader, plainOut);
+        Assert.StartsWith(TerminalText.UntrustedCompactHeader, plainOut);
         Assert.DoesNotContain(CleanupPlanner.ReadStep, plainOut);
     }
 

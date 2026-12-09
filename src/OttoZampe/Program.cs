@@ -373,7 +373,7 @@ public static class CliDispatcher
                     source: "cli",
                     force: cli.Force,
                     allowForceHint: true);
-                var echoNote = record.Note is null ? null : ConsoleUi.Truncate(record.Note, StateStore.MaxVerdictEchoNoteLength);
+                var echoNote = record.Note is null ? null : TerminalText.Truncate(record.Note, StateStore.MaxVerdictEchoNoteLength);
                 var noteSuffix = echoNote is null ? "" : $" ({echoNote})";
                 ui.WriteSuccess($"Verdict set: {record.SenderAddress} -> {record.Verdict}{noteSuffix}");
                 return 0;
@@ -509,7 +509,7 @@ public static class CliDispatcher
                         {
                             foreach (var eligible in planResult.Accounts.Where(a => !a.Refused && a.TotalEligibleMessages > 0))
                             {
-                                var quotedPlanAccount = ConsoleUi.SanitizeForTerminal(eligible.Account);
+                                var quotedPlanAccount = TerminalText.SanitizeForTerminal(eligible.Account);
                                 ui.WriteCommandHint("Next (dry run):", $"{SelfCommand()} --apply {planResult.PlanId} --account \"{quotedPlanAccount}\" --dry-run");
                             }
                         }
@@ -590,7 +590,7 @@ public static class CliDispatcher
             Console.CancelKeyPress += applyCancelHandler;
             var applyClock = Stopwatch.StartNew();
             string? startedRunId = null;
-            var quotedAccount = ConsoleUi.SanitizeForTerminal(matchedAccount.Name);
+            var quotedAccount = TerminalText.SanitizeForTerminal(matchedAccount.Name);
             string FormatUndoCommand(string runId) => $"{SelfCommand()} --undo {runId} --account \"{quotedAccount}\"";
 
             try
@@ -1192,12 +1192,12 @@ public static class CliDispatcher
         if (string.IsNullOrEmpty(expectedToken))
             return "Aborted; no changes made.";
 
-        var cleanExpected = ConsoleUi.SanitizeForTerminal(expectedToken);
+        var cleanExpected = TerminalText.SanitizeForTerminal(expectedToken);
         if (typed is null)
             return $"Aborted; no changes made. Expected '{cleanExpected}' (end of input).";
 
         // Keep leading/trailing spaces so a trailing space mismatch stays visible inside quotes.
-        var cleanTyped = ConsoleUi.Truncate(ConsoleUi.SanitizeForTerminal(typed, trim: false), 40);
+        var cleanTyped = TerminalText.Truncate(TerminalText.SanitizeForTerminal(typed, trim: false), 40);
         if (string.Equals(cleanTyped, cleanExpected, StringComparison.Ordinal))
             return $"Aborted; no changes made. Expected '{cleanExpected}' (input contained hidden characters).";
 

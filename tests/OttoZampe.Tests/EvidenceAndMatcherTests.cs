@@ -357,7 +357,7 @@ public class EvidenceAndMatcherTests
         // Compact: untrusted header line 0, header line 1, data line 2 with exactly 13 fields, pipes neutralized, no raw newlines/invisibles
         var compact = DatabaseQuery.FormatEvidenceCompact(evidence);
         var lines = compact.Split('\n').Select(l => l.TrimEnd('\r')).ToArray();
-        Assert.Equal(DatabaseQuery.UntrustedCompactHeader, lines[0]);
+        Assert.Equal(TerminalText.UntrustedCompactHeader, lines[0]);
         Assert.Equal(13, lines[1].Split(" | ").Length);
         var dataLine = lines[2];
         Assert.Equal(13, dataLine.Split(" | ").Length);
@@ -376,7 +376,7 @@ public class EvidenceAndMatcherTests
         using (var doc = JsonDocument.Parse(json))
         {
             Assert.True(doc.RootElement.GetProperty("untrusted_email_data").GetBoolean());
-            Assert.Equal(DatabaseQuery.UntrustedJsonNote, doc.RootElement.GetProperty("note").GetString());
+            Assert.Equal(TerminalText.UntrustedJsonNote, doc.RootElement.GetProperty("note").GetString());
             var jsonRow = doc.RootElement.GetProperty("rows")[0];
             Assert.Equal(1, jsonRow.GetProperty("transactional_count").GetInt32());
             Assert.Equal(2, jsonRow.GetProperty("promotional_count").GetInt32());
@@ -397,7 +397,7 @@ public class EvidenceAndMatcherTests
         });
         richConsole.Profile.Width = 220;
         new ConsoleUi(richConsole, richConsole, plain: false).WriteEvidenceTable(evidence);
-        Assert.StartsWith(DatabaseQuery.UntrustedCompactHeader, richOut.ToString().TrimStart());
+        Assert.StartsWith(TerminalText.UntrustedCompactHeader, richOut.ToString().TrimStart());
         Assert.Contains("[red]Password", richOut.ToString());
     }
 
@@ -435,7 +435,7 @@ public class EvidenceAndMatcherTests
         // Agent mode: --evidence defaults to compact, succeeds
         var (evAgentCode, evAgentOut, _) = await Run(["--evidence"], agentEnv);
         Assert.Equal(0, evAgentCode);
-        Assert.StartsWith(DatabaseQuery.UntrustedCompactHeader, evAgentOut);
+        Assert.StartsWith(TerminalText.UntrustedCompactHeader, evAgentOut);
         Assert.Contains("store@example.com | 3 | 1 |", evAgentOut);
 
         // Agent mode: --evidence --format json succeeds

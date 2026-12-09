@@ -575,7 +575,7 @@ public class PlannerTests
 
         // Compact format
         var compact = CleanupPlanner.FormatPlanCompact(plan);
-        Assert.StartsWith(DatabaseQuery.UntrustedCompactHeader, compact);
+        Assert.StartsWith(TerminalText.UntrustedCompactHeader, compact);
         Assert.DoesNotContain("\u200B", compact, StringComparison.Ordinal);
         Assert.DoesNotContain("\u202E", compact, StringComparison.Ordinal);
         Assert.DoesNotContain(tagA, compact, StringComparison.Ordinal);
@@ -589,7 +589,7 @@ public class PlannerTests
         using (var doc = JsonDocument.Parse(json))
         {
             Assert.True(doc.RootElement.GetProperty("untrusted_email_data").GetBoolean());
-            Assert.Equal(DatabaseQuery.UntrustedJsonNote, doc.RootElement.GetProperty("note").GetString());
+            Assert.Equal(TerminalText.UntrustedJsonNote, doc.RootElement.GetProperty("note").GetString());
         }
 
         // Rich Spectre table must NOT crash on Spectre markup tokens and must print untrusted notice.
@@ -605,7 +605,7 @@ public class PlannerTests
         var richUi = new ConsoleUi(richConsole, richConsole, plain: false);
         richUi.WritePlanTable(plan);
         var richText = richOut.ToString();
-        Assert.StartsWith(DatabaseQuery.UntrustedCompactHeader, richText.TrimStart());
+        Assert.StartsWith(TerminalText.UntrustedCompactHeader, richText.TrimStart());
         Assert.Contains("[red bold]CLICK|NOW[/]", richText);
         Assert.DoesNotContain("\u202E", richText, StringComparison.Ordinal);
         Assert.DoesNotContain(tagA, richText, StringComparison.Ordinal);

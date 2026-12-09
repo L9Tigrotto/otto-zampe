@@ -390,7 +390,7 @@ public static class CleanupRunner
         var senderBreakdown = readyToLabel
             .GroupBy(m => m.SenderAddress, StringComparer.Ordinal)
             .Select(g => new ActionSenderBreakdownRow(
-                Sender: ConsoleUi.FormatSenderForDisplay(g.Key, DatabaseQuery.MaxSenderFieldLength),
+                Sender: TerminalText.FormatSenderForDisplay(g.Key, TerminalText.MaxSenderFieldLength),
                 MessageCount: g.Count(),
                 HumanOverride: humanOverrideSenders.Contains(g.Key)))
             .OrderByDescending(r => r.MessageCount)
@@ -726,7 +726,7 @@ public static class CleanupRunner
         var senderBreakdown = readyToUndo
             .GroupBy(x => x.LiveSender.Length == 0 ? "(unknown)" : x.LiveSender, StringComparer.Ordinal)
             .Select(g => new ActionSenderBreakdownRow(
-                Sender: ConsoleUi.FormatSenderForDisplay(g.Key, DatabaseQuery.MaxSenderFieldLength),
+                Sender: TerminalText.FormatSenderForDisplay(g.Key, TerminalText.MaxSenderFieldLength),
                 MessageCount: g.Count()))
             .OrderByDescending(r => r.MessageCount)
             .ThenBy(r => r.Sender, StringComparer.Ordinal)
@@ -818,7 +818,7 @@ public static class CleanupRunner
             return CleanupReasons.Protected;
         }
 
-        var sanitizedLiveSubject = ConsoleUi.SanitizeForTerminal(live.Subject);
+        var sanitizedLiveSubject = TerminalText.SanitizeForTerminal(live.Subject);
         if (TransactionalSubjectMatcher.IsTransactional(sanitizedLiveSubject))
             return CleanupReasons.TransactionalLive;
 
