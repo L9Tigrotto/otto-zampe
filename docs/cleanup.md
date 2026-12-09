@@ -4,7 +4,7 @@ OttoZampe never deletes, moves, copies, flags, expunges, or sends mail, and neve
 
 All cleanup commands (`--plan`, `--apply`, `--undo`) are human-terminal only and are refused in agent mode (exit code `2`). `--apply` (including `--dry-run`), `--undo`, `--set-verdict`, and `--import-verdicts --approve` also require an interactive TTY (neither stdin nor stdout may be redirected). Approving junk verdicts (`--set-verdict <sender> junk` or `--import-verdicts --approve`), `--apply`, and `--undo` all require an exact typed confirmation token (`APPROVE <n>`, `LABEL <count>`, or `UNDO <count>`).
 
-**Guardrail, not a security boundary**: Interactive TTY checks and typed tokens (`APPROVE <n>`, `LABEL <count>`, `UNDO <count>`) protect humans against mistakes and accidental automation. They are **not** a security boundary against a shell-capable AI agent, which could drive a pseudo-terminal or write `state.db` directly. The real boundary is the agent's permission allowlist (allowing only `scripts\ottozampe-agent.cmd`) and OS/credential isolation.
+**Guardrail, not a security boundary**: Interactive TTY checks and typed tokens (`APPROVE <n>`, `LABEL <count>`, `UNDO <count>`) protect humans against mistakes and accidental automation. They are **not** a security boundary against a shell-capable AI agent, which could drive a pseudo-terminal or write `state.db` directly. The real boundary is the agent's permission allowlist (allowing only `dotnet <REPO>\dist\OttoZampe.dll --agent *`) and OS/credential isolation.
 
 ## Recommended first real run
 
@@ -112,11 +112,6 @@ Before prompting or storing labels, `--apply` opens the planned All Mail folder 
 **Limits.** The fast path does not detect Gmail re-threading old messages after the plan (an existing message with a UID at or below the snapshot moving into a candidate thread). Gmail does not normally do this, but it is theoretically possible; use `--thorough-threads` if you want that covered. Like the per-thread path, it only sees All Mail, so thread members in Spam or Trash are not considered. As a related guard, `--plan` treats a thread as unsafe when any of its All Mail copies lacks a Gmail message key, because such a copy can never be planned.
 
 **Progress.** In an interactive terminal, apply and undo open with a header panel (account, folder, plan or run ID, plan age, label) and show live progress rows in the same layout as the scan: connecting and opening the folder, the thread check (new messages since the plan, then how many threads are blocked; per-thread search count on the slow path), and `Live metadata` as an `x/N` bar. The display stops before the preview (sender table plus a summary panel with the count to label or undo and skipped messages by reason) and before the typed `LABEL <count>` / `UNDO <count>` prompt. After confirmation a second bar tracks each 500-UID label batch, then a result panel shows the account, label, run ID, labelled or removed count, skipped by reason and elapsed time. After apply, the undo hint points at the running build (`dotnet "<build dir>\OttoZampe.dll" --undo <run_id> --account "<name>"`), so it works for both the published `dist` build and `dotnet run`. `--plan` (table format only) shows rows for reading verdicts and messages, evaluating senders and saving the snapshot. With `--plain`, redirected output, `NO_COLOR` or `TERM=dumb`, apply prints the plain phase lines instead (connecting and opening the folder, the number of new messages since the plan, `Live metadata: x/N` about every 10%, per-thread search counts about every 10% on the slow path, `Labelling: x/N` about every 10%). All of it goes through the same sanitized output as the rest of the CLI.
-
-## Launcher caveats (`scripts\ottozampe-agent.cmd`)
-
-- Missing `dist\OttoZampe.dll` exits with code `3` (distinct from agent-blocked exit code `2`). Rebuild `dist` with `dotnet publish src/OttoZampe -c Release -o dist` after code changes.
-- Windows `cmd.exe` expands `%name%` inside arguments before passing them to OttoZampe. In `--query`, avoid `%` (use `instr(col, 'x') > 0` instead of `LIKE '%x%'`).
 
 ## Policy file (`cleanup-policy.json`)
 

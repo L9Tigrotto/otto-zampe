@@ -295,16 +295,16 @@ OttoZampe contains no AI or LLM calls. Because all email-derived fields (`subjec
   - Strictly read-only: allows ONLY `--schema`, `--query`, `--summary`, `--evidence`, and `--help`.
   - `--summary`, `--evidence`, and `--query` default to `--format compact` and reject `--format table` and `--format md` (exit code `2`).
   - Any other command (bare scan, `--backfill`, `--list-folders`, `--set-verdict`, `--import-verdicts`, `--plan`, `--apply`, `--undo`, `--set-password`, `--delete-password`, `--list-passwords`, `--rebind-credentials`), `--force`, or any path option (`--config`, `--state`) exits immediately with exit code `2` and `"not allowed in agent mode"`.
-  - In agent mode, `state.db` is resolved strictly from `OTTOZAMPE_HOME\state.db` when `OTTOZAMPE_HOME` is set, or from the default location (`state.db` next to default `accounts.json` in the current directory) when `OTTOZAMPE_HOME` is unset.
+  - In agent mode, `state.db` is resolved strictly from `OTTOZAMPE_HOME\state.db` when `OTTOZAMPE_HOME` is set, or from the parent of `AppContext.BaseDirectory` (`<REPO>\state.db` when running `dotnet <REPO>\dist\OttoZampe.dll`) when `OTTOZAMPE_HOME` is unset.
 
 **Honest security limit**: Agent mode and interactive confirmation prompts (`--set-verdict`, `--import-verdicts --approve`, `APPROVE <n>`, `LABEL <count>`, `UNDO <count>`) are **guardrails against mistakes, not a security boundary**. A compromised agent that has general shell execution can unset `OTTOZAMPE_AGENT`, drive a pseudo-terminal to type confirmation tokens, or write `state.db` directly (for example inserting human-approved `junk` rows). The real security boundary must be enforced outside OttoZampe:
-1. Restrict the agent's shell to an explicit allowlist of only the launcher (`scripts\ottozampe-agent.cmd`) with `OTTOZAMPE_AGENT=1` and `OTTOZAMPE_HOME` fixed by the host, and deny direct file writes to `state.db`.
+1. Restrict the agent's shell to an explicit allowlist of only `dotnet <REPO>\dist\OttoZampe.dll --agent *` (never a `.cmd` wrapper), and deny direct file writes to `state.db`.
 2. Keep human approvals enabled for every other command or shell invocation.
 3. Do not give the agent access to Windows Credential Manager entries or `OTTOZAMPE_PASS_*` environment secrets (run the agent under a separate account or sandbox without those credentials).
 
 Typical agent workflow (full procedure in [docs/classify-senders.md](classify-senders.md) and ready prompt in [docs/agent-prompt.md](agent-prompt.md)):
 
-1. Build the launcher binary (`dotnet publish src/OttoZampe -c Release -o dist`, and rebuild `dist` after any code changes; missing `dist\OttoZampe.dll` exits with code `3`) and let the agent invoke only `scripts\ottozampe-agent.cmd`. Note: Windows `cmd.exe` expands `%name%` in launcher arguments, so in `--query` avoid `%` (use `instr(col, 'x') > 0` instead of `LIKE '%x%'`).
+1. Build the binary (`dotnet publish src/OttoZampe -c Release -o dist`, and rebuild `dist` after any code changes) and let the agent invoke only `dotnet <REPO>\dist\OttoZampe.dll --agent ...`.
 2. The agent runs `--schema` once, then reads unverdicted senders in batches of 30 via `--evidence --unverdicted --top 30 --offset N --format compact`, advancing `--offset` by 30 per batch within the same session.
 3. After each batch, the agent prints ONE fenced `csv` block (`sender_address,verdict,note`) and waits.
 4. You review the CSV, save it to a file, and import it from your terminal:

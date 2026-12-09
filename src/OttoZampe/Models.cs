@@ -723,9 +723,11 @@ public static class ConfigLoader
         if (!string.IsNullOrWhiteSpace(home))
             return Path.Combine(Path.GetFullPath(home.Trim()), "state.db");
 
-        var baseDir = !string.IsNullOrWhiteSpace(defaultDir)
-            ? Path.GetFullPath(defaultDir)
-            : (Path.GetDirectoryName(Path.GetFullPath("accounts.json")) ?? Environment.CurrentDirectory);
-        return Path.Combine(baseDir, "state.db");
+        if (!string.IsNullOrWhiteSpace(defaultDir))
+            return Path.Combine(Path.GetFullPath(defaultDir), "state.db");
+
+        var baseDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(AppContext.BaseDirectory));
+        var parentDir = Path.GetDirectoryName(baseDir) ?? baseDir;
+        return Path.Combine(parentDir, "state.db");
     }
 }

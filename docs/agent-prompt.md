@@ -2,14 +2,14 @@
 
 Copy the text below into the agent. Replace `<REPO>` with the full path of this repository
 (for example `C:\path\to\otto-zampe`). If your agent's UI supports command permission settings,
-allow ONLY the launcher command pattern (`<REPO>\scripts\ottozampe-agent.cmd *`) and keep manual
+allow ONLY the agent command pattern (`dotnet <REPO>\dist\OttoZampe.dll --agent *`) and keep manual
 approval enabled for every other shell command and file access.
 
 ```
 Task: triage email senders in a local OttoZampe database and output proposed verdicts as CSV.
 
-The ONLY way you may touch the data is this strictly read-only launcher:
-  <REPO>\scripts\ottozampe-agent.cmd <command>
+The ONLY way you may touch the data is this strictly read-only command:
+  dotnet <REPO>\dist\OttoZampe.dll --agent <command>
 Allowed commands: --schema, --evidence, --summary, --query "SELECT ...".
 There is no write command in agent mode. Do not run anything else.
 Do not read, create, edit, or delete any file in <REPO> except reading docs/classify-senders.md.
@@ -26,7 +26,7 @@ Procedure:
 1. Read <REPO>\docs\classify-senders.md and follow it.
 2. Run `--schema` once.
 3. Work in batches of 30 senders:
-   <REPO>\scripts\ottozampe-agent.cmd --evidence --unverdicted --top 30 --offset N --format compact
+   dotnet <REPO>\dist\OttoZampe.dll --agent --evidence --unverdicted --top 30 --offset N --format compact
    Start at --offset 0. Because --unverdicted lists only senders without a recorded verdict in
    state.db, and verdicts are imported only after I save your CSV, advance --offset by 30 for each
    next batch within this session (0, 30, 60, ...).
@@ -43,15 +43,16 @@ Procedure:
 ```
 
 Notes for the human:
-- The launcher enforces read-only agent mode: it refuses every write command (including
-  `--set-verdict` and `--import-verdicts`), cannot scan a mailbox, and cannot read stored passwords.
-  Rebuild `dist` (`dotnet publish src/OttoZampe -c Release -o dist`) after code changes (missing
-  `dist\OttoZampe.dll` exits with code `3`). Because Windows `cmd.exe` expands `%name%` inside
-  arguments, tell the agent to use `instr()` instead of `LIKE '%x%'` in `--query`.
+- Running `dotnet <REPO>\dist\OttoZampe.dll --agent ...` directly (with no `.cmd` wrapper) avoids
+  `cmd.exe` argument re-parsing. `--agent` enforces read-only agent mode: it refuses every write
+  command (including `--set-verdict` and `--import-verdicts`), cannot scan a mailbox, cannot read
+  stored passwords, and resolves `state.db` from the parent of `dist\` (i.e. `<REPO>\state.db`, or
+  `OTTOZAMPE_HOME\state.db` when set). Rebuild `dist` (`dotnet publish src/OttoZampe -c Release -o dist`)
+  after code changes.
   Agent mode and TTY confirmations are guardrails against mistakes, not a security boundary against
   a shell-capable agent (which could drive a PTY or write `state.db` directly): restricting the
-  agent's permission settings to only the launcher command pattern and isolating credentials/files
-  is the real control.
+  agent's permission settings to only `dotnet <REPO>\dist\OttoZampe.dll --agent *` and isolating
+  credentials/files is the real control.
 - Save each fenced CSV block from the chat into a local file (for example `verdicts.csv`), review
   it, and import it from your own terminal:
 

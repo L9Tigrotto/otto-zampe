@@ -2119,32 +2119,6 @@ public class CleanupTests
             Assert.Contains("Labelling: 5/5", applyOut.ToString());
             Assert.Contains("Applied label 'OttoZampe/junk-", applyOut.ToString());
             Assert.DoesNotContain('\u001b', applyOut.ToString());
-
-            // Launcher exits with distinct code 3 when dist\OttoZampe.dll is missing (tested in isolated temp copy).
-            if (OperatingSystem.IsWindows())
-            {
-                var fakeRepo = Path.Combine(dir, "launcher-test");
-                var fakeScripts = Path.Combine(fakeRepo, "scripts");
-                Directory.CreateDirectory(fakeScripts);
-                var cmdDest = Path.Combine(fakeScripts, "ottozampe-agent.cmd");
-                File.Copy(Path.Combine(FindRepoRoot(), "scripts", "ottozampe-agent.cmd"), cmdDest);
-
-                using var proc = new System.Diagnostics.Process();
-                proc.StartInfo = new System.Diagnostics.ProcessStartInfo
-                {
-                    FileName = "cmd.exe",
-                    Arguments = $"/c \"\"{cmdDest}\" --schema\"",
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                };
-                proc.Start();
-                var stderr = await proc.StandardError.ReadToEndAsync();
-                await proc.WaitForExitAsync();
-                Assert.Equal(3, proc.ExitCode);
-                Assert.Contains("OttoZampe.dll", stderr);
-            }
         }
         finally
         {
@@ -2218,51 +2192,28 @@ public class CleanupTests
     }
 
     [Fact]
-    public async Task Launcher_CopyOfScript_PrependsAgentFlag_SetsAgentEnv_PassesQuotedArgs_AndPropagatesExitCode()
+    public void ResolveAgentStatePath_UsesParentOfAppBaseDirectoryWhenHomeUnset_AndNoCmdLauncherExists()
     {
-        if (!OperatingSystem.IsWindows())
-            return;
+        // No cmd.exe batch wrapper should exist: cmd re-parses %* and allows command injection.
+        Assert.False(File.Exists(Path.Combine(FindRepoRoot(), "scripts", "ottozampe-agent.cmd")));
 
-        var dir = CreateTempDir();
-        try
-        {
-            // Isolated tree: copy of the launcher, empty dist\OttoZampe.dll, and a fake dotnet.cmd first on PATH (no publish, no real dist).
-            var scripts = Path.Combine(dir, "scripts");
-            var dist = Path.Combine(dir, "dist");
-            var fakeBin = Path.Combine(dir, "fakebin");
-            Directory.CreateDirectory(scripts);
-            Directory.CreateDirectory(dist);
-            Directory.CreateDirectory(fakeBin);
-            var cmdDest = Path.Combine(scripts, "ottozampe-agent.cmd");
-            File.Copy(Path.Combine(FindRepoRoot(), "scripts", "ottozampe-agent.cmd"), cmdDest);
-            File.WriteAllBytes(Path.Combine(dist, "OttoZampe.dll"), []);
-            File.WriteAllText(Path.Combine(fakeBin, "dotnet.cmd"), "@echo off\r\necho ARGS:%*\r\necho AGENT:%OTTOZAMPE_AGENT%\r\nexit /b 7\r\n");
+        // When OTTOZAMPE_HOME is unset and no defaultDir is passed, resolve state.db from the parent of AppContext.BaseDirectory.
+        var baseDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(AppContext.BaseDirectory));
+        var expectedParent = Path.GetDirectoryName(baseDir) ?? baseDir;
+        var resolved = ConfigLoader.ResolveAgentStatePath(_ => null);
+        Assert.Equal(Path.Combine(expectedParent, "state.db"), resolved);
 
-            using var proc = new System.Diagnostics.Process();
-            proc.StartInfo = new System.Diagnostics.ProcessStartInfo
-            {
-                FileName = "cmd.exe",
-                Arguments = $"/s /c \"\"{cmdDest}\" --query \"SELECT 'a b' AS c\" --format json\"",
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                WorkingDirectory = dir
-            };
-            proc.StartInfo.Environment["PATH"] = fakeBin + Path.PathSeparator + Environment.GetEnvironmentVariable("PATH");
-            proc.StartInfo.Environment["OTTOZAMPE_AGENT"] = "0";
-            proc.Start();
-            var stdout = await proc.StandardOutput.ReadToEndAsync();
-            await proc.WaitForExitAsync();
+        // OTTOZAMPE_HOME still takes precedence when set.
+        var customHome = Path.Combine(Path.GetTempPath(), "ottozampe-custom-home");
+        Assert.Equal(
+            Path.Combine(Path.GetFullPath(customHome), "state.db"),
+            ConfigLoader.ResolveAgentStatePath(name => name == "OTTOZAMPE_HOME" ? customHome : null));
 
-            Assert.Equal(7, proc.ExitCode);
-            Assert.Contains($"ARGS:\"{Path.Combine(dist, "OttoZampe.dll")}\" --agent --query \"SELECT 'a b' AS c\" --format json", stdout);
-            Assert.Contains("AGENT:1", stdout);
-        }
-        finally
-        {
-            TryDeleteDir(dir);
-        }
+        // Explicit defaultDir (used by test harness) takes precedence over AppContext.BaseDirectory when home is unset.
+        var overrideDir = Path.Combine(Path.GetTempPath(), "ottozampe-default-dir");
+        Assert.Equal(
+            Path.Combine(Path.GetFullPath(overrideDir), "state.db"),
+            ConfigLoader.ResolveAgentStatePath(_ => null, defaultDir: overrideDir));
     }
 
     private static LiveMessageMetadata LivePromo(uint uid, ulong gmMsgId, ulong threadId, string sender = "promo@shop.example", DateTimeOffset? date = null) =>

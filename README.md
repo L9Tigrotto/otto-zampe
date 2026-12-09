@@ -46,7 +46,7 @@ Start small: apply one sender with `--sender <address> --limit 20` and check the
 
 - [docs/cleanup.md](docs/cleanup.md): the gate, the policy file, apply and undo, safety checks.
 - [docs/classify-senders.md](docs/classify-senders.md): how to classify senders with an AI assistant.
-- [docs/agent-prompt.md](docs/agent-prompt.md): a ready prompt for a read-only agent and the launcher in `scripts/`.
+- [docs/agent-prompt.md](docs/agent-prompt.md): a ready prompt for a read-only agent and the allowlist pattern.
 - [docs/reference.md](docs/reference.md): every command, option, the database schema, migrations and output formats.
 
 ## Limits and honest notes
