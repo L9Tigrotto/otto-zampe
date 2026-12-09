@@ -690,7 +690,6 @@ public static partial class CleanupPlanner
             .Select(g => g.Key)
             .ToList();
 
-        // 1. Prefer a folder explicitly tagged with the IMAP SPECIAL-USE All role in folder_state.
         if (accountFolderStates is not null)
         {
             foreach (var folder in foldersWithThreads)
@@ -700,7 +699,7 @@ public static partial class CleanupPlanner
             }
         }
 
-        // 2. Fallback to the known All Mail name allowlist only when special_use was not recorded (null).
+        // Fall back to the known All Mail name allowlist only when special_use was not recorded (null).
         foreach (var folder in foldersWithThreads)
         {
             if (accountFolderStates is not null

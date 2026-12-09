@@ -320,11 +320,13 @@ public static class CleanupReasons
     public const string Important = "important";
     public const string Protected = "protected";
     public const string HumanVerdict = "human_verdict";
+
+    // Account refusal reason codes
     public const string NoAllFolder = "no_all_folder";
     public const string IncompleteBackfill = "incomplete_backfill";
-    public const string ThreadUnsafe = "thread_unsafe";
 
     // Message gate / live re-check reason codes
+    public const string ThreadUnsafe = "thread_unsafe";
     public const string TooRecent = "too_recent";
     public const string MissingDate = "missing_date";
     public const string Starred = "starred";

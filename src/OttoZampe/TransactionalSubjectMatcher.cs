@@ -14,7 +14,6 @@ public static class TransactionalSubjectMatcher
 {
     private static readonly TimeSpan MatchTimeout = TimeSpan.FromSeconds(1);
 
-    // All term lists live here so they are easy to audit and extend.
     public static readonly IReadOnlyList<string> StrongPatterns =
     [
         // access / credentials / codes

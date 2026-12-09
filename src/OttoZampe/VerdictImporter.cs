@@ -27,7 +27,7 @@ public sealed record VerdictImportResult(
 
 public static class VerdictImporter
 {
-    public const int MaxFileBytes = 1024 * 1024; // 1 MB
+    public const int MaxFileBytes = 1024 * 1024;
     public const int MaxDataRows = 5000;
     public const int MaxDisplayedRejections = 20;
 
@@ -86,7 +86,6 @@ public static class VerdictImporter
 
         while (i < text.Length)
         {
-            // Skip blank lines and comment lines starting with '#'.
             if (TrySkipBlankOrCommentLine(text, ref i, ref line))
                 continue;
 
@@ -168,7 +167,7 @@ public static class VerdictImporter
             {
                 int fieldStartIndex = i;
                 int fieldStartLine = line;
-                i++; // Opening quote
+                i++;
                 var sb = new StringBuilder();
                 bool closed = false;
 
@@ -225,7 +224,6 @@ public static class VerdictImporter
                     break;
                 }
 
-                // Skip optional spaces/tabs before delimiter or end of line.
                 while (i < text.Length && text[i] is ' ' or '\t')
                     i++;
 

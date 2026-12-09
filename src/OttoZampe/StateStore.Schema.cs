@@ -132,7 +132,6 @@ public sealed partial class StateStore
                 return;
             }
 
-            // Ordered migration steps: each step advances the stored version by one.
             int version = schemaVersion;
             if (version < 2)
             {

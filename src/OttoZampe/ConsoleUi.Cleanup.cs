@@ -228,7 +228,7 @@ public sealed partial class ConsoleUi
             return;
         }
 
-        // Account, folder, plan ID and label are in the header panel written before the live progress.
+        // Folder and plan ID are omitted here because the header panel above already shows them.
         if (breakdown.Count > 0)
         {
             var table = NewTable("[bold]Senders to label[/]");

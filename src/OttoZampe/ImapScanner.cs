@@ -104,7 +104,7 @@ public static partial class ImapScanner
                     ? client.Inbox
                     : await client.GetFolderAsync(resolvedName, ct);
 
-                // Strictly read-only: OttoZampe never mutates mailbox state.
+                // Strictly read-only: the scanner never mutates mailbox state.
                 await folder.OpenAsync(FolderAccess.ReadOnly, ct);
                 var realFolderName = StateStore.NormalizeFolder(folder.FullName);
                 var specialUse = FormatSpecialUseRole(folder.Attributes);
