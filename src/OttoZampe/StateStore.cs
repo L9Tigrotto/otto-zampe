@@ -260,6 +260,27 @@ public sealed partial class StateStore : IDisposable
         Upsert(account, folder, next.UidValidity, next.FirstUid, next.LastUid, next.ScannedCount, specialUse ?? stored?.SpecialUse, transaction);
     }
 
+    private void InTransaction(Action<SqliteTransaction> work, bool commit = true)
+    {
+        lock (_sync)
+        {
+            using var tx = _connection.BeginTransaction();
+            try
+            {
+                work(tx);
+                if (commit)
+                    tx.Commit();
+                else
+                    tx.Rollback();
+            }
+            catch
+            {
+                tx.Rollback();
+                throw;
+            }
+        }
+    }
+
     public void ApplyUpdates(
         IReadOnlyList<PendingStateUpdate> updates,
         IReadOnlyList<ScannedMessage>? messages = null)
@@ -268,36 +289,25 @@ public sealed partial class StateStore : IDisposable
         if (updates.Count == 0 && messageList.Count == 0)
             return;
 
-        lock (_sync)
+        InTransaction(tx =>
         {
-            using var tx = _connection.BeginTransaction();
-            try
+            foreach (var update in updates)
             {
-                foreach (var update in updates)
-                {
-                    if (update.IsReset)
-                        Reset(update.Account, update.Folder, update.UidValidity, update.SpecialUse, tx);
-                    else if (!update.IsPruneOnly)
-                        RecordScanned(update.Account, update.Folder, update.UidValidity, update.MinUid, update.MaxUid, update.ScannedCount, update.SpecialUse, tx);
+                if (update.IsReset)
+                    Reset(update.Account, update.Folder, update.UidValidity, update.SpecialUse, tx);
+                else if (!update.IsPruneOnly)
+                    RecordScanned(update.Account, update.Folder, update.UidValidity, update.MinUid, update.MaxUid, update.ScannedCount, update.SpecialUse, tx);
 
-                    if (update.RemovedUids is { Count: > 0 } removed)
-                        DeleteMessages(update.Account, NormalizeFolder(update.Folder), update.UidValidity, removed, tx);
-                }
-
-                if (messageList.Count > 0)
-                {
-                    UpsertMessages(messageList, tx);
-                    PropagateConversationThreads(tx, messageList);
-                }
-
-                tx.Commit();
+                if (update.RemovedUids is { Count: > 0 } removed)
+                    DeleteMessages(update.Account, NormalizeFolder(update.Folder), update.UidValidity, removed, tx);
             }
-            catch
+
+            if (messageList.Count > 0)
             {
-                tx.Rollback();
-                throw;
+                UpsertMessages(messageList, tx);
+                PropagateConversationThreads(tx, messageList);
             }
-        }
+        });
     }
 
     private void PropagateConversationThreads(SqliteTransaction transaction, IReadOnlyList<ScannedMessage> batchMessages)

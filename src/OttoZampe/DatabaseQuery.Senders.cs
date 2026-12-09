@@ -67,20 +67,15 @@ public static partial class DatabaseQuery
         var rowsRead = new List<StoredMessageRow>();
         var conversationThreads = new HashSet<(string Account, string ThreadId)>(AccountThreadComparer.Instance);
 
+        var where = accountFilter is null ? "" : "WHERE LOWER(account) = LOWER($account)";
         using var cmd = connection.CreateCommand();
         cmd.CommandTimeout = DefaultQueryTimeoutSeconds;
-        cmd.CommandText = accountFilter is null
-            ? $"""
-               SELECT account, sender_address, subject, date, has_list_unsubscribe, list_id, has_in_reply_to, gm_thread_id, is_conversation, labels
-               FROM {sourceName}
-               ORDER BY COALESCE(date, '') DESC, uid DESC;
-               """
-            : $"""
-               SELECT account, sender_address, subject, date, has_list_unsubscribe, list_id, has_in_reply_to, gm_thread_id, is_conversation, labels
-               FROM {sourceName}
-               WHERE LOWER(account) = LOWER($account)
-               ORDER BY COALESCE(date, '') DESC, uid DESC;
-               """;
+        cmd.CommandText = $"""
+            SELECT account, sender_address, subject, date, has_list_unsubscribe, list_id, has_in_reply_to, gm_thread_id, is_conversation, labels
+            FROM {sourceName}
+            {where}
+            ORDER BY COALESCE(date, '') DESC, uid DESC;
+            """;
         if (accountFilter is not null)
             cmd.Parameters.AddWithValue("$account", accountFilter.Trim());
 
@@ -128,7 +123,7 @@ public static partial class DatabaseQuery
     {
         using var connection = OpenReadOnlyConnection(dbPath);
 
-        var verdicts = LoadVerdicts(connection);
+        var verdicts = LoadVerdicts(connection, commandTimeout: DefaultQueryTimeoutSeconds, checkTableExists: true);
         var (rowsRead, conversationThreads) = ReadStoredMessages(connection, options.AccountFilter);
         if (rowsRead.Count == 0)
             return new SummaryResult([], 0, 0, 0, [], []);
@@ -288,7 +283,7 @@ public static partial class DatabaseQuery
 
         using var connection = OpenReadOnlyConnection(dbPath);
 
-        var verdicts = LoadVerdicts(connection);
+        var verdicts = LoadVerdicts(connection, commandTimeout: DefaultQueryTimeoutSeconds, checkTableExists: true);
         var (rowsRead, conversationThreads) = ReadStoredMessages(connection, options.AccountFilter);
         if (rowsRead.Count == 0)
             return new EvidenceResult([], 0, options.Offset, options.Top, options.MinCount);
@@ -406,14 +401,20 @@ public static partial class DatabaseQuery
         return new EvidenceResult(page, sorted.Count, options.Offset, options.Top, options.MinCount);
     }
 
-    private static Dictionary<string, VerdictRecord> LoadVerdicts(SqliteConnection connection)
+    internal static Dictionary<string, VerdictRecord> LoadVerdicts(
+        SqliteConnection connection,
+        SqliteTransaction? transaction = null,
+        int? commandTimeout = null,
+        bool checkTableExists = false)
     {
         var result = new Dictionary<string, VerdictRecord>(StringComparer.Ordinal);
-        if (!SqliteHelpers.TableExists(connection, "verdicts"))
+        if (checkTableExists && !SqliteHelpers.TableExists(connection, "verdicts", transaction))
             return result;
 
         using var cmd = connection.CreateCommand();
-        cmd.CommandTimeout = DefaultQueryTimeoutSeconds;
+        cmd.Transaction = transaction;
+        if (commandTimeout is int timeout)
+            cmd.CommandTimeout = timeout;
         cmd.CommandText = "SELECT sender_address, verdict, note, decided_at, source, approved_by, approved_at FROM verdicts;";
         using var reader = cmd.ExecuteReader();
         while (reader.Read())

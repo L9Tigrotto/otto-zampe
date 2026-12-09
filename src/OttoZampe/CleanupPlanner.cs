@@ -182,7 +182,7 @@ public static partial class CleanupPlanner
         // Read verdicts, folder_state, messages, and messages_unique inside ONE read transaction for snapshot consistency.
         using (var readTx = readConn.BeginTransaction(deferred: true))
         {
-            verdicts = LoadVerdicts(readConn, readTx);
+            verdicts = DatabaseQuery.LoadVerdicts(readConn, readTx);
             folderStatesByAccount = LoadFolderStates(readConn, readTx, options.AccountFilter);
             allCopies = LoadMessageRows(readConn, readTx, "messages", options.AccountFilter);
             uniqueRows = LoadMessageRows(readConn, readTx, "messages_unique", options.AccountFilter);
@@ -829,11 +829,10 @@ public static partial class CleanupPlanner
         string? accountFilter)
     {
         var result = new Dictionary<string, Dictionary<string, FolderState>>(StringComparer.OrdinalIgnoreCase);
+        var where = accountFilter is null ? "" : " WHERE LOWER(account) = LOWER($account)";
         using var cmd = connection.CreateCommand();
         cmd.Transaction = transaction;
-        cmd.CommandText = accountFilter is null
-            ? "SELECT account, folder, uid_validity, first_uid, last_uid, scanned_count, special_use FROM folder_state;"
-            : "SELECT account, folder, uid_validity, first_uid, last_uid, scanned_count, special_use FROM folder_state WHERE LOWER(account) = LOWER($account);";
+        cmd.CommandText = $"SELECT account, folder, uid_validity, first_uid, last_uid, scanned_count, special_use FROM folder_state{where};";
         if (accountFilter is not null)
             cmd.Parameters.AddWithValue("$account", accountFilter.Trim());
 
@@ -859,29 +858,6 @@ public static partial class CleanupPlanner
         return result;
     }
 
-    private static Dictionary<string, VerdictRecord> LoadVerdicts(SqliteConnection connection, SqliteTransaction transaction)
-    {
-        var result = new Dictionary<string, VerdictRecord>(StringComparer.Ordinal);
-        using var cmd = connection.CreateCommand();
-        cmd.Transaction = transaction;
-        cmd.CommandText = "SELECT sender_address, verdict, note, decided_at, source, approved_by, approved_at FROM verdicts;";
-        using var reader = cmd.ExecuteReader();
-        while (reader.Read())
-        {
-            var addr = StateStore.NormalizeSenderAddress(reader.GetString(0));
-            result[addr] = new VerdictRecord(
-                addr,
-                reader.GetString(1),
-                reader.IsDBNull(2) ? null : reader.GetString(2),
-                reader.GetString(3),
-                reader.GetString(4),
-                reader.IsDBNull(5) ? null : reader.GetString(5),
-                reader.IsDBNull(6) ? null : reader.GetString(6));
-        }
-
-        return result;
-    }
-
     private static List<RawMessageRow> LoadMessageRows(
         SqliteConnection connection,
         SqliteTransaction transaction,
@@ -889,22 +865,16 @@ public static partial class CleanupPlanner
         string? accountFilter)
     {
         var rows = new List<RawMessageRow>();
+        var where = accountFilter is null ? "" : "WHERE LOWER(account) = LOWER($account)";
         using var cmd = connection.CreateCommand();
         cmd.Transaction = transaction;
-        cmd.CommandText = accountFilter is null
-            ? $"""
-               SELECT account, folder, uidvalidity, uid, message_key, sender_address, subject, date,
-                      has_list_unsubscribe, list_id, has_in_reply_to, gm_thread_id, is_conversation, labels
-               FROM {sourceName}
-               ORDER BY account ASC, folder ASC, uidvalidity ASC, uid ASC;
-               """
-            : $"""
-               SELECT account, folder, uidvalidity, uid, message_key, sender_address, subject, date,
-                      has_list_unsubscribe, list_id, has_in_reply_to, gm_thread_id, is_conversation, labels
-               FROM {sourceName}
-               WHERE LOWER(account) = LOWER($account)
-               ORDER BY account ASC, folder ASC, uidvalidity ASC, uid ASC;
-               """;
+        cmd.CommandText = $"""
+            SELECT account, folder, uidvalidity, uid, message_key, sender_address, subject, date,
+                   has_list_unsubscribe, list_id, has_in_reply_to, gm_thread_id, is_conversation, labels
+            FROM {sourceName}
+            {where}
+            ORDER BY account ASC, folder ASC, uidvalidity ASC, uid ASC;
+            """;
         if (accountFilter is not null)
             cmd.Parameters.AddWithValue("$account", accountFilter.Trim());
 
