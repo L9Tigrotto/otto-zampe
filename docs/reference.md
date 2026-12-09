@@ -14,7 +14,7 @@ Read-only IMAP inbox scanner in C# (.NET 10, MailKit, SQLite). Fetches headers a
     {
       "name": "personal",
       "provider": "gmail",
-      "username": "you@gmail.com",
+      "username": "you@example.com",
       "folders": ["all"],
       "aliases": ["alias@example.com"]
     },

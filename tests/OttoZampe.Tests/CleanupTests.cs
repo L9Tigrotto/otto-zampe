@@ -216,7 +216,7 @@ public class CleanupTests
             GmailLabels: labels ?? ["\\Inbox"],
             IsConversation: isConversation);
 
-    private static string WriteAccountsConfig(string dir, string accountName = "personal", string username = "me@gmail.com")
+    private static string WriteAccountsConfig(string dir, string accountName = "personal", string username = "me@example.com")
     {
         var cfgPath = Path.Combine(dir, "accounts.json");
         File.WriteAllText(cfgPath, $$"""
@@ -685,7 +685,7 @@ public class CleanupTests
                 // Sender B: 5 messages, all in a thread containing an owner-sent reply -> entire thread excluded -> skipped as thread_unsafe.
                 for (int i = 0; i < 5; i++)
                     msgs.Add(MakePromoMessage("gmail1", "replied@shop.example", uid++, gmThreadId: 88_888UL, subject: $"Promo thread msg {i + 1}"));
-                msgs.Add(MakePromoMessage("gmail1", "me@gmail.com", uid++, gmThreadId: 88_888UL, labels: ["\\Sent"], listUnsub: null, subject: "Re: Promo thread"));
+                msgs.Add(MakePromoMessage("gmail1", "me@example.com", uid++, gmThreadId: 88_888UL, labels: ["\\Sent"], listUnsub: null, subject: "Re: Promo thread"));
 
                 // Sender C: 5 messages, one transactional -> sender gate blocks with tx.
                 for (int i = 0; i < 4; i++)
@@ -710,7 +710,7 @@ public class CleanupTests
 
             var owners = new Dictionary<string, IReadOnlySet<string>>(StringComparer.OrdinalIgnoreCase)
             {
-                ["gmail1"] = new HashSet<string>(StringComparer.Ordinal) { "me@gmail.com" }
+                ["gmail1"] = new HashSet<string>(StringComparer.Ordinal) { "me@example.com" }
             };
 
             var plan1 = CleanupPlanner.CreatePlan(dbPath, CleanupPolicy.Default, new PlanOptions(), NowUtc, owners);
@@ -798,7 +798,7 @@ public class CleanupTests
         try
         {
             var dbPath = Path.Combine(dir, "state.db");
-            var cfgPath = WriteAccountsConfig(dir, "personal", "me@gmail.com");
+            var cfgPath = WriteAccountsConfig(dir, "personal", "me@example.com");
             var account = ConfigLoader.Load(cfgPath)[0];
             var runLabel = CleanupRunner.FormatRunLabel(NowUtc);
 
@@ -996,7 +996,7 @@ public class CleanupTests
         try
         {
             var dbPath = Path.Combine(dir, "state.db");
-            var cfgPath = WriteAccountsConfig(dir, "personal", "me@gmail.com");
+            var cfgPath = WriteAccountsConfig(dir, "personal", "me@example.com");
             var account = ConfigLoader.Load(cfgPath)[0];
 
             // 1250 messages from sender1 + 10 from sender2 -> test --sender + --limit, then full 1250 batching (500, 500, 250).
@@ -1064,7 +1064,7 @@ public class CleanupTests
         try
         {
             var dbPath = Path.Combine(dir, "state.db");
-            var cfgPath = WriteAccountsConfig(dir, "personal", "me@gmail.com");
+            var cfgPath = WriteAccountsConfig(dir, "personal", "me@example.com");
 
             using (var store = new StateStore(dbPath, TextWriter.Null))
             {
@@ -1088,7 +1088,7 @@ public class CleanupTests
             Assert.NotNull(planId);
 
             var credStore = new FakeCredentialStore(isAvailable: true);
-            credStore.Set("personal", "app-pw-1234", "imap.gmail.com|993|me@gmail.com");
+            credStore.Set("personal", "app-pw-1234", "imap.gmail.com|993|me@example.com");
 
             var fake = new FakeMessageLabeler { LiveUidValidity = 100 };
             for (uint u = 1; u <= 6; u++)
@@ -1120,7 +1120,7 @@ public class CleanupTests
 
             // 3. Mismatched credential binding -> refused!
             var badCreds = new FakeCredentialStore(isAvailable: true);
-            badCreds.Set("personal", "app-pw-1234", "evil.example.com|993|me@gmail.com");
+            badCreds.Set("personal", "app-pw-1234", "evil.example.com|993|me@example.com");
             var errBind = new StringWriter();
             var codeBind = await CliDispatcher.RunAsync(
                 ["--apply", planId, "--account", "personal", "--config", cfgPath],
@@ -1529,7 +1529,7 @@ public class CleanupTests
         try
         {
             var dbPath = Path.Combine(dir, "state.db");
-            var cfgPath = WriteAccountsConfig(dir, "personal", "me@gmail.com");
+            var cfgPath = WriteAccountsConfig(dir, "personal", "me@example.com");
             var account = ConfigLoader.Load(cfgPath)[0];
             const int total = 1200; // 3 batches: 500, 500, 200
 
@@ -1608,7 +1608,7 @@ public class CleanupTests
         try
         {
             var dbPath = Path.Combine(dir, "state.db");
-            var cfgPath = WriteAccountsConfig(dir, "personal", "me@gmail.com");
+            var cfgPath = WriteAccountsConfig(dir, "personal", "me@example.com");
             var account = ConfigLoader.Load(cfgPath)[0];
 
             // Seed with first_uid = 50 (incomplete backfill!)
@@ -1649,7 +1649,7 @@ public class CleanupTests
             fake.LiveMessages[53] = new LiveMessageMetadata(53, 1053, 7002, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox"], "Weekly deals 50% off");
             fake.LiveMessages[54] = new LiveMessageMetadata(54, 1054, 7003, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox"], "Weekly deals 50% off");
             // Unplanned owner reply on thread 7002!
-            fake.LiveMessages[999] = new LiveMessageMetadata(999, 9999, 7002, "me@gmail.com", NowUtc.AddDays(-1), MessageFlags.None, ["\\Sent"], "Re: Weekly deals");
+            fake.LiveMessages[999] = new LiveMessageMetadata(999, 9999, 7002, "me@example.com", NowUtc.AddDays(-1), MessageFlags.None, ["\\Sent"], "Re: Weekly deals");
 
             using var openStore = new StateStore(dbPath, TextWriter.Null, allowMigrate: false);
             var res = await CleanupRunner.ApplyAsync(
@@ -1678,7 +1678,7 @@ public class CleanupTests
         try
         {
             var dbPath = Path.Combine(dir, "state.db");
-            var cfgPath = WriteAccountsConfig(dir, "personal", "me@gmail.com");
+            var cfgPath = WriteAccountsConfig(dir, "personal", "me@example.com");
             var account = ConfigLoader.Load(cfgPath)[0];
 
             using (var store = new StateStore(dbPath, TextWriter.Null))
@@ -1742,7 +1742,7 @@ public class CleanupTests
         try
         {
             var dbPath = Path.Combine(dir, "state.db");
-            var cfgPath = WriteAccountsConfig(dir, "personal", "me@gmail.com");
+            var cfgPath = WriteAccountsConfig(dir, "personal", "me@example.com");
             var account = ConfigLoader.Load(cfgPath)[0];
             var fake = new FakeMessageLabeler { LiveUidValidity = 100 };
 
@@ -1788,7 +1788,7 @@ public class CleanupTests
         try
         {
             var dbPath = Path.Combine(dir, "state.db");
-            var cfgPath = WriteAccountsConfig(dir, "personal", "me@gmail.com");
+            var cfgPath = WriteAccountsConfig(dir, "personal", "me@example.com");
             var account = ConfigLoader.Load(cfgPath)[0];
             var fake = new FakeMessageLabeler { LiveUidValidity = 100 };
 
@@ -1978,7 +1978,7 @@ public class CleanupTests
                 store.ApplyUpdates(
                     [new PendingStateUpdate("personal", AllFolder, 55, 13, 14, 2)],
                     [
-                        MakePromoMessage("personal", "me@gmail.com", 13, gmMsgId: 2013, gmThreadId: 7771, listUnsub: null, uidValidity: 55, isConversation: true),
+                        MakePromoMessage("personal", "me@example.com", 13, gmMsgId: 2013, gmThreadId: 7771, listUnsub: null, uidValidity: 55, isConversation: true),
                         MakePromoMessage("personal", "friend@ex.com", 14, gmMsgId: 2014, gmThreadId: 7772, listUnsub: null, uidValidity: 55, isConversation: false)
                     ]);
             }
@@ -2160,7 +2160,7 @@ public class CleanupTests
         try
         {
             var dbPath = Path.Combine(dir, "state.db");
-            var cfgPath = WriteAccountsConfig(dir, "my account", "me@gmail.com");
+            var cfgPath = WriteAccountsConfig(dir, "my account", "me@example.com");
 
             using (var store = new StateStore(dbPath, TextWriter.Null))
             {
@@ -2182,7 +2182,7 @@ public class CleanupTests
 
             // Credentials error hints use SelfCommand().
             var resolver = new PasswordResolver(new FakeCredentialStore(isAvailable: true), _ => null);
-            var missingRes = resolver.Resolve("personal", "gmail", "imap.gmail.com|993|me@gmail.com");
+            var missingRes = resolver.Resolve("personal", "gmail", "imap.gmail.com|993|me@example.com");
             Assert.Contains($"{CliDispatcher.SelfCommand()} --set-password", missingRes.ErrorMessage!);
 
             // Plan table prints a copyable Next (dry run) hint when one eligible account is persisted, and incomplete-backfill hint carries --config.
@@ -2236,7 +2236,7 @@ public class CleanupTests
             // Apply undo hint quotes account name with spaces and points at the running build's OttoZampe.dll.
             var plan = CleanupPlanner.CreatePlan(dbPath, CleanupPolicy.Default, new PlanOptions(), NowUtc);
             var creds = new FakeCredentialStore(isAvailable: true);
-            creds.Set("my account", "app-pw", "imap.gmail.com|993|me@gmail.com");
+            creds.Set("my account", "app-pw", "imap.gmail.com|993|me@example.com");
             var fake = new FakeMessageLabeler { LiveUidValidity = 100 };
             for (uint u = 1; u <= 5; u++)
                 fake.LiveMessages[u] = new LiveMessageMetadata(u, 10_000UL + u, 20_000UL + u, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox"], "Weekly deals 50% off");
@@ -2595,7 +2595,7 @@ public class CleanupTests
     private static (string DbPath, AccountConfig Account, string PlanId, FakeMessageLabeler Fake) SeedFiveMessageThreadPlan(string dir)
     {
         var dbPath = Path.Combine(dir, "state.db");
-        var account = ConfigLoader.Load(WriteAccountsConfig(dir, "personal", "me@gmail.com"))[0];
+        var account = ConfigLoader.Load(WriteAccountsConfig(dir, "personal", "me@example.com"))[0];
         ulong[] threads = [7001, 7001, 7002, 7002, 7003];
         var fake = new FakeMessageLabeler { LiveUidValidity = 100 };
         using (var store = new StateStore(dbPath, TextWriter.Null))
@@ -2652,7 +2652,7 @@ public class CleanupTests
             var arrivals = new FakeMessageLabeler { LiveUidValidity = 100 };
             foreach (var kv in fake.LiveMessages)
                 arrivals.LiveMessages[kv.Key] = kv.Value;
-            arrivals.LiveMessages[10] = new LiveMessageMetadata(10, 9010, 7002, "me@gmail.com", NowUtc, MessageFlags.None, ["\\Sent"], "Re: Weekly deals");
+            arrivals.LiveMessages[10] = new LiveMessageMetadata(10, 9010, 7002, "me@example.com", NowUtc, MessageFlags.None, ["\\Sent"], "Re: Weekly deals");
             arrivals.LiveMessages[11] = LivePromo(11, 9011, 424242, "other@news.example", NowUtc);
             var blocked = await CleanupRunner.ApplyAsync(
                 openStore, account, arrivals, new ApplyOptions(planId, "personal"),
@@ -2677,7 +2677,7 @@ public class CleanupTests
         try
         {
             var (dbPath, account, planId, fake) = SeedFiveMessageThreadPlan(dir);
-            fake.LiveMessages[10] = new LiveMessageMetadata(10, 9010, 7002, "me@gmail.com", NowUtc, MessageFlags.None, ["\\Sent"], "Re: Weekly deals");
+            fake.LiveMessages[10] = new LiveMessageMetadata(10, 9010, 7002, "me@example.com", NowUtc, MessageFlags.None, ["\\Sent"], "Re: Weekly deals");
 
             // --thorough-threads: per-thread searches (3 distinct threads), no UID-range search, same verdict.
             using (var openStore = new StateStore(dbPath, TextWriter.Null, allowMigrate: false))
@@ -2746,7 +2746,7 @@ public class CleanupTests
         try
         {
             var dbPath = Path.Combine(dir, "state.db");
-            var account = ConfigLoader.Load(WriteAccountsConfig(dir, "personal", "me@gmail.com"))[0];
+            var account = ConfigLoader.Load(WriteAccountsConfig(dir, "personal", "me@example.com"))[0];
             const uint planned = 7000;
             const uint newMail = 1234;
             var fake = new FakeMessageLabeler { LiveUidValidity = 100 };
@@ -2889,7 +2889,7 @@ public class CleanupTests
             var (dbPath, _, planId, fake) = SeedFiveMessageThreadPlan(dir);
             var cfgPath = Path.Combine(dir, "accounts.json");
             var credStore = new FakeCredentialStore(isAvailable: true);
-            credStore.Set("personal", "app-pw-1234", "imap.gmail.com|993|me@gmail.com");
+            credStore.Set("personal", "app-pw-1234", "imap.gmail.com|993|me@example.com");
 
             var outW = new StringWriter();
             var code = await CliDispatcher.RunAsync(
@@ -3002,7 +3002,7 @@ public class CleanupTests
             var (_, _, planId, fake) = SeedFiveMessageThreadPlan(dir);
             var cfgPath = Path.Combine(dir, "accounts.json");
             var credStore = new FakeCredentialStore(isAvailable: true);
-            credStore.Set("personal", "app-pw-1234", "imap.gmail.com|993|me@gmail.com");
+            credStore.Set("personal", "app-pw-1234", "imap.gmail.com|993|me@example.com");
 
             // Narrower than the undo hint, which must still come out on one line.
             var (ui, outW, errW) = CreateRichUi(width: 100);
@@ -3104,7 +3104,7 @@ public class CleanupTests
             var (dbPath, _, planId, fake) = SeedFiveMessageThreadPlan(dir);
             ExecSql(dbPath, "UPDATE plan_messages SET snapshot_last_uid = NULL;");
             var credStore = new FakeCredentialStore(isAvailable: true);
-            credStore.Set("personal", "app-pw-1234", "imap.gmail.com|993|me@gmail.com");
+            credStore.Set("personal", "app-pw-1234", "imap.gmail.com|993|me@example.com");
 
             var (ui, outW, errW) = CreateRichUi();
             Assert.Equal(0, await CliDispatcher.RunAsync(
@@ -3162,7 +3162,7 @@ public class CleanupTests
             // UIDVALIDITY mismatch through the CLI: display stopped, error goes to the error panel.
             fake.LiveUidValidity = 999;
             var credStore = new FakeCredentialStore(isAvailable: true);
-            credStore.Set("personal", "app-pw-1234", "imap.gmail.com|993|me@gmail.com");
+            credStore.Set("personal", "app-pw-1234", "imap.gmail.com|993|me@example.com");
             var (cliUi, cliOut, cliErr) = CreateRichUi();
             Assert.Equal(1, await CliDispatcher.RunAsync(
                 ["--apply", planId, "--account", "personal", "--config", Path.Combine(dir, "accounts.json")],
