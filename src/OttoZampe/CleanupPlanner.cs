@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -797,7 +798,7 @@ public static partial class CleanupPlanner
         IReadOnlyDictionary<string, IReadOnlySet<string>>? map)
     {
         if (map is null)
-            return EmptyStringSet.Instance;
+            return FrozenSet<string>.Empty;
 
         if (map.TryGetValue(account, out var direct))
             return direct;
@@ -808,7 +809,7 @@ public static partial class CleanupPlanner
                 return value;
         }
 
-        return EmptyStringSet.Instance;
+        return FrozenSet<string>.Empty;
     }
 
     public static IReadOnlyDictionary<string, IReadOnlySet<string>> TryLoadOwnerAddressesFromConfig(string configPath)
@@ -955,19 +956,4 @@ public static partial class CleanupPlanner
         string? GmThreadId,
         bool StoredIsConversation,
         IReadOnlyList<string> Labels);
-
-    private sealed class EmptyStringSet : IReadOnlySet<string>
-    {
-        public static readonly EmptyStringSet Instance = new();
-        public int Count => 0;
-        public bool Contains(string item) => false;
-        public IEnumerator<string> GetEnumerator() => Enumerable.Empty<string>().GetEnumerator();
-        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
-        public bool IsProperSubsetOf(IEnumerable<string> other) => other.Any();
-        public bool IsProperSupersetOf(IEnumerable<string> other) => false;
-        public bool IsSubsetOf(IEnumerable<string> other) => true;
-        public bool IsSupersetOf(IEnumerable<string> other) => !other.Any();
-        public bool Overlaps(IEnumerable<string> other) => false;
-        public bool SetEquals(IEnumerable<string> other) => !other.Any();
-    }
 }

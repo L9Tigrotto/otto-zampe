@@ -130,11 +130,6 @@ public static partial class CliDispatcher
             }
             return 0;
         }
-        catch (SqliteException ex)
-        {
-            ctx.ErrWriter.WriteLine(ex.Message);
-            return 1;
-        }
         catch (Exception ex)
         {
             ctx.ErrWriter.WriteLine(ex.Message);

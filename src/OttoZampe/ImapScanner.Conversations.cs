@@ -77,7 +77,7 @@ public static partial class ImapScanner
         return (kept, skipped);
     }
 
-    public static (List<ScannedMessage> Kept, int SkippedCount) FilterConversations(
+    internal static (List<ScannedMessage> Kept, int SkippedCount) FilterConversations(
         IReadOnlyList<ScannedMessage> messages,
         IReadOnlyCollection<string> ownerAddresses,
         bool includeConversations) =>

@@ -46,7 +46,7 @@ public sealed partial class StateStore
         return (normalizedAddress, normalizedVerdict);
     }
 
-    private void EnsureSenderExists(string normalizedAddress, bool allowForceHint, SqliteTransaction? transaction)
+    private void EnsureSenderExists(string normalizedAddress, SqliteTransaction? transaction)
     {
         using var existsCmd = _connection.CreateCommand();
         existsCmd.Transaction = transaction;
@@ -54,10 +54,8 @@ public sealed partial class StateStore
         existsCmd.Parameters.AddWithValue("$sender_address", normalizedAddress);
         if (existsCmd.ExecuteScalar() is null)
         {
-            var message = allowForceHint
-                ? $"Sender '{normalizedAddress}' not found in messages. Pass --force to set a verdict anyway."
-                : $"Sender '{normalizedAddress}' not found in messages.";
-            throw new InvalidOperationException(message);
+            throw new InvalidOperationException(
+                $"Sender '{normalizedAddress}' not found in messages. Pass --force to set a verdict anyway.");
         }
     }
 
@@ -255,15 +253,14 @@ public sealed partial class StateStore
     public (string NormalizedAddress, string NormalizedVerdict) ValidateSetVerdict(
         string senderAddress,
         string verdict,
-        bool force = false,
-        bool allowForceHint = true)
+        bool force = false)
     {
         var (normalizedAddress, normalizedVerdict) = NormalizeAndValidateVerdictArgs(senderAddress, verdict);
 
         if (!force)
         {
             lock (_sync)
-                EnsureSenderExists(normalizedAddress, allowForceHint, transaction: null);
+                EnsureSenderExists(normalizedAddress, transaction: null);
         }
 
         return (normalizedAddress, normalizedVerdict);
@@ -275,8 +272,7 @@ public sealed partial class StateStore
         string? note = null,
         string source = "cli",
         DateTimeOffset? decidedAt = null,
-        bool force = false,
-        bool allowForceHint = true)
+        bool force = false)
     {
         var (normalizedAddress, normalizedVerdict) = NormalizeAndValidateVerdictArgs(senderAddress, verdict);
         var normalizedNote = CleanVerdictNote(note);
@@ -291,7 +287,7 @@ public sealed partial class StateStore
         InTransaction(tx =>
         {
             if (!force)
-                EnsureSenderExists(normalizedAddress, allowForceHint, tx);
+                EnsureSenderExists(normalizedAddress, tx);
 
             if (isAgent)
             {

@@ -22,8 +22,7 @@ public static partial class CliDispatcher
             var (normalizedAddress, normalizedVerdict) = verdictStore.ValidateSetVerdict(
                 cli.SetVerdictAddress!,
                 cli.SetVerdictValue ?? "",
-                force: cli.Force,
-                allowForceHint: true);
+                force: cli.Force);
 
             if (string.Equals(normalizedVerdict, "junk", StringComparison.Ordinal))
             {
@@ -37,8 +36,7 @@ public static partial class CliDispatcher
                 normalizedVerdict,
                 cli.Note,
                 source: "cli",
-                force: cli.Force,
-                allowForceHint: true);
+                force: cli.Force);
             var echoNote = record.Note is null ? null : TerminalText.Truncate(record.Note, StateStore.MaxVerdictEchoNoteLength);
             var noteSuffix = echoNote is null ? "" : $" ({echoNote})";
             ctx.Ui.WriteSuccess($"Verdict set: {record.SenderAddress} -> {record.Verdict}{noteSuffix}");

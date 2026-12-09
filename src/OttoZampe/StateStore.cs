@@ -228,7 +228,7 @@ public sealed partial class StateStore : IDisposable
         Upsert(account, normalizedFolder, uidValidity, firstUid: 0, lastUid: 0, scannedCount: 0, specialUse, transaction);
     }
 
-    public void RecordScanned(
+    internal void RecordScanned(
         string account,
         string folder,
         uint uidValidity,
