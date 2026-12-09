@@ -202,7 +202,7 @@ Tables and views in `state.db`:
 
 Reruns use `INSERT OR REPLACE` so messages are never double-counted. A `UIDVALIDITY` change deletes old rows for that `(account, folder)` only; copies of the same message stored under other folders survive in `messages_unique`.
 
-A normal scan also prunes: it runs one read-only `UID SEARCH 1:<last_uid>` per folder and deletes the stored rows whose UID the server no longer has (deleted, or moved out of that folder), in the same transaction as the new mail. `folder_state`, `verdicts`, `plans`, `plan_messages` and `actions` are not touched. If that search returns no UIDs while the folder still holds older messages, pruning is skipped with a warning. `--backfill` never prunes.
+A normal scan also prunes: it runs one read-only `UID SEARCH 1:<last_uid>` per folder and deletes the stored rows whose UID the server no longer has (deleted, or moved out of that folder), in the same transaction as the new mail. `folder_state`, `verdicts`, `plans`, `plan_messages` and `actions` are not touched. A folder the server reports as empty is not pruned (on purpose, so a server glitch cannot wipe local rows). If the search returns fewer UIDs than expected while the folder still holds older messages, pruning is skipped with a warning. `--backfill` never prunes.
 
 ### Gmail labels
 
