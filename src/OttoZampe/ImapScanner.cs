@@ -134,41 +134,9 @@ public static partial class ImapScanner
                     {
                         var uids = batchUids.Select(id => new UniqueId(id)).ToList();
                         var summaries = await folder.FetchAsync(uids, fetchRequest, fct);
-                        return summaries.Select(summary =>
-                        {
-                            var mailbox = summary.Envelope?.From?.Mailboxes.FirstOrDefault();
-                            var fromAddress = mailbox?.Address ?? summary.Envelope?.From?.ToString() ?? "";
-                            var fromDisplay = string.IsNullOrWhiteSpace(mailbox?.Name) ? null : mailbox.Name.Trim();
-                            var subject = summary.Envelope?.Subject ?? "";
-                            var date = summary.Envelope?.Date;
-                            var listUnsubscribe = summary.Headers?["List-Unsubscribe"];
-                            var listId = summary.Headers?["List-Id"];
-                            var inReplyTo = summary.Headers?["In-Reply-To"];
-                            if (string.IsNullOrWhiteSpace(inReplyTo))
-                                inReplyTo = summary.Envelope?.InReplyTo;
-                            var references = summary.Headers?["References"];
-                            var messageId = summary.Envelope?.MessageId;
-                            var gmailLabels = useGmailExtensions ? NormalizeGmailLabels(summary.GMailLabels) : null;
-
-                            return new ScannedMessage(
-                                account.Name,
-                                realFolderName,
-                                summary.UniqueId.Id,
-                                fromAddress,
-                                subject,
-                                date,
-                                string.IsNullOrWhiteSpace(listUnsubscribe) ? null : listUnsubscribe.Trim(),
-                                string.IsNullOrWhiteSpace(listId) ? null : listId.Trim(),
-                                GmailMessageId: useGmailExtensions ? summary.GMailMessageId : null,
-                                GmailThreadId: useGmailExtensions ? summary.GMailThreadId : null,
-                                MessageId: string.IsNullOrWhiteSpace(messageId) ? null : messageId.Trim(),
-                                InReplyTo: string.IsNullOrWhiteSpace(inReplyTo) ? null : inReplyTo.Trim(),
-                                References: string.IsNullOrWhiteSpace(references) ? null : references.Trim(),
-                                FromDisplay: fromDisplay,
-                                UidValidity: folder.UidValidity,
-                                GmailLabels: gmailLabels,
-                                IsJunkFolder: isJunkFolder);
-                        }).ToList();
+                        return summaries
+                            .Select(s => ToScannedMessage(s, account.Name, realFolderName, folder.UidValidity, useGmailExtensions, isJunkFolder))
+                            .ToList();
                     },
                     state,
                     options,
@@ -207,6 +175,48 @@ public static partial class ImapScanner
             PersistedMessages = classifiedAll,
             SkippedConversations = skippedConversations
         };
+    }
+
+    private static ScannedMessage ToScannedMessage(
+        IMessageSummary summary,
+        string accountName,
+        string realFolderName,
+        uint uidValidity,
+        bool useGmailExtensions,
+        bool isJunkFolder)
+    {
+        var mailbox = summary.Envelope?.From?.Mailboxes.FirstOrDefault();
+        var fromAddress = mailbox?.Address ?? summary.Envelope?.From?.ToString() ?? "";
+        var fromDisplay = string.IsNullOrWhiteSpace(mailbox?.Name) ? null : mailbox.Name.Trim();
+        var subject = summary.Envelope?.Subject ?? "";
+        var date = summary.Envelope?.Date;
+        var listUnsubscribe = summary.Headers?["List-Unsubscribe"];
+        var listId = summary.Headers?["List-Id"];
+        var inReplyTo = summary.Headers?["In-Reply-To"];
+        if (string.IsNullOrWhiteSpace(inReplyTo))
+            inReplyTo = summary.Envelope?.InReplyTo;
+        var references = summary.Headers?["References"];
+        var messageId = summary.Envelope?.MessageId;
+        var gmailLabels = useGmailExtensions ? NormalizeGmailLabels(summary.GMailLabels) : null;
+
+        return new ScannedMessage(
+            accountName,
+            realFolderName,
+            summary.UniqueId.Id,
+            fromAddress,
+            subject,
+            date,
+            string.IsNullOrWhiteSpace(listUnsubscribe) ? null : listUnsubscribe.Trim(),
+            string.IsNullOrWhiteSpace(listId) ? null : listId.Trim(),
+            GmailMessageId: useGmailExtensions ? summary.GMailMessageId : null,
+            GmailThreadId: useGmailExtensions ? summary.GMailThreadId : null,
+            MessageId: string.IsNullOrWhiteSpace(messageId) ? null : messageId.Trim(),
+            InReplyTo: string.IsNullOrWhiteSpace(inReplyTo) ? null : inReplyTo.Trim(),
+            References: string.IsNullOrWhiteSpace(references) ? null : references.Trim(),
+            FromDisplay: fromDisplay,
+            UidValidity: uidValidity,
+            GmailLabels: gmailLabels,
+            IsJunkFolder: isJunkFolder);
     }
 
     public static async Task<MultiAccountScanResult> ScanAccountsAsync(
@@ -355,6 +365,21 @@ public static partial class ImapScanner
         return new AccountScanResult(messages, progressList, pendingUpdates, failedFolders);
     }
 
+    private sealed record FolderScanContext(
+        string AccountName,
+        string FolderName,
+        string ReportFolder,
+        uint UidValidity,
+        int FolderCount,
+        Func<uint, uint, CancellationToken, Task<IReadOnlyList<uint>>> SearchUidsAsync,
+        Func<IReadOnlyList<uint>, CancellationToken, Task<IReadOnlyList<ScannedMessage>>> FetchBatchAsync,
+        StateStore State,
+        ScanOptions Options,
+        TextWriter Log,
+        IScanReporter? Reporter,
+        string? SpecialUse,
+        CancellationToken CancellationToken);
+
     public static async Task<FolderScanResult> ScanFolderAsync(
         string accountName,
         string folderName,
@@ -370,7 +395,20 @@ public static partial class ImapScanner
         string? reporterFolderName = null,
         string? specialUse = null)
     {
-        var reportFolder = reporterFolderName ?? folderName;
+        var ctx = new FolderScanContext(
+            accountName,
+            folderName,
+            reporterFolderName ?? folderName,
+            uidValidity,
+            folderCount,
+            searchUidsAsync,
+            fetchBatchAsync,
+            state,
+            options,
+            log,
+            reporter,
+            specialUse,
+            cancellationToken);
         var results = new List<ScannedMessage>();
         var stored = state.Get(accountName, folderName);
         PendingStateUpdate? pendingUpdate = null;
@@ -380,7 +418,7 @@ public static partial class ImapScanner
             pendingUpdate = new PendingStateUpdate(accountName, folderName, uidValidity, 0, 0, 0, IsReset: true, SpecialUse: specialUse);
             stored = new FolderState(uidValidity, 0, 0, 0, specialUse);
             log.WriteLine($"[{accountName}/{folderName}] UIDVALIDITY changed (now {uidValidity}); reset first_uid and last_uid.");
-            reporter?.ReportStatus(accountName, reportFolder, $"UIDVALIDITY changed (now {uidValidity}); reset");
+            reporter?.ReportStatus(accountName, ctx.ReportFolder, $"UIDVALIDITY changed (now {uidValidity}); reset");
         }
 
         if (folderCount == 0)
@@ -391,132 +429,148 @@ public static partial class ImapScanner
             log.WriteLine(options.Backfill
                 ? $"[{accountName}/{folderName}] Folder is empty (fully covered)."
                 : $"[{accountName}/{folderName}] Folder is empty.");
-            reporter?.ReportFolderFinished(accountName, reportFolder, options.Backfill ? "empty, fully covered" : "empty");
+            reporter?.ReportFolderFinished(accountName, ctx.ReportFolder, options.Backfill ? "empty, fully covered" : "empty");
             return new FolderScanResult(results, new FolderProgress(accountName, folderName, 0, 0), pendingUpdate);
         }
 
         bool hasScannedRange = stored is not null && stored.FirstUid > 0 && stored.LastUid > 0;
 
         if (options.Backfill && hasScannedRange)
-        {
-            if (stored!.FirstUid <= 1)
-            {
-                log.WriteLine($"[{accountName}/{folderName}] Folder is fully covered (no older messages below UID {stored.FirstUid}).");
-                reporter?.ReportFolderFinished(accountName, reportFolder, "fully covered");
-                return new FolderScanResult(results, BuildProgress(accountName, folderName, stored, folderCount), pendingUpdate);
-            }
+            return await ScanBackfillAsync(ctx, stored!, results);
 
-            reporter?.ReportStatus(accountName, reportFolder, "searching");
-            var matched = await searchUidsAsync(1, stored.FirstUid - 1, cancellationToken);
-            var olderUids = UidRange.Filter(matched, 1, stored.FirstUid - 1)
-                .Distinct()
-                .OrderByDescending(uid => uid)
-                .ToList();
-
-            if (olderUids.Count == 0)
-            {
-                // Nothing exists below first_uid (lowest UIDs were deleted): record coverage down to UID 1 so --plan sees a complete backfill.
-                log.WriteLine($"[{accountName}/{folderName}] Folder is fully covered (no older messages below UID {stored.FirstUid}).");
-                reporter?.ReportFolderFinished(accountName, reportFolder, "fully covered");
-                pendingUpdate = new PendingStateUpdate(accountName, folderName, uidValidity, 1, stored.LastUid, 0, SpecialUse: specialUse);
-                return new FolderScanResult(results, BuildProgress(accountName, folderName, stored, folderCount), pendingUpdate);
-            }
-
-            bool reachesStart = olderUids.Count <= options.BackfillSize;
-            var toScan = reachesStart
-                ? olderUids
-                : olderUids.Take(options.BackfillSize).ToList();
-
-            log.WriteLine(reachesStart
-                ? $"[{accountName}/{folderName}] Backfill: scanning remaining {toScan.Count} older message(s)..."
-                : $"[{accountName}/{folderName}] Backfill: found {olderUids.Count} older message(s); scanning newest {toScan.Count}...");
-
-            var (minUid, maxUid, fetchedCount, backfillFailure) = await FetchInBatchesAsync(
-                accountName, folderName, reportFolder, uidValidity, toScan, fetchBatchAsync, results, log, "Backfill progress", reporter, cancellationToken);
-
-            if (backfillFailure is null)
-            {
-                if (reachesStart)
-                {
-                    log.WriteLine($"[{accountName}/{folderName}] Folder is fully covered.");
-                    minUid = 1; // every UID below first_uid was fetched; UIDs never reappear lower, so coverage reaches UID 1
-                }
-
-                reporter?.ReportFolderFinished(accountName, reportFolder, reachesStart ? "fully covered" : null);
-            }
-
-            pendingUpdate = new PendingStateUpdate(accountName, folderName, uidValidity, minUid, maxUid, fetchedCount, SpecialUse: specialUse);
-            var nextBackfillState = StateStore.ComputeNextState(stored, uidValidity, minUid, maxUid, fetchedCount);
-            return new FolderScanResult(results, BuildProgress(accountName, folderName, nextBackfillState, folderCount), pendingUpdate, Failure: backfillFailure);
-        }
-
-        // First run (normal mode or --backfill when folder has no prior state)
         if (!hasScannedRange)
+            return await ScanFirstRunAsync(ctx, stored, results, pendingUpdate);
+
+        return await ScanNewMailAsync(ctx, stored!, results);
+    }
+
+    private static async Task<FolderScanResult> ScanBackfillAsync(
+        FolderScanContext ctx,
+        FolderState stored,
+        List<ScannedMessage> results)
+    {
+        if (stored.FirstUid <= 1)
         {
-            reporter?.ReportStatus(accountName, reportFolder, "searching");
-            var matched = await searchUidsAsync(1, uint.MaxValue, cancellationToken);
-            var allUids = UidRange.Filter(matched, 1, uint.MaxValue)
-                .Distinct()
-                .OrderBy(uid => uid)
-                .ToList();
-
-            if (allUids.Count == 0)
-            {
-                if (stored is null)
-                    pendingUpdate = new PendingStateUpdate(accountName, folderName, uidValidity, 0, 0, 0, IsReset: true, SpecialUse: specialUse);
-                log.WriteLine($"[{accountName}/{folderName}] No messages found.");
-                reporter?.ReportFolderFinished(accountName, reportFolder, "no messages");
-                return new FolderScanResult(results, new FolderProgress(accountName, folderName, 0, folderCount), pendingUpdate);
-            }
-
-            var firstRunLimit = options.Backfill
-                ? Math.Max(options.Limit, options.BackfillSize)
-                : options.Limit;
-
-            List<uint> toScan;
-            bool reachesStart = allUids.Count <= firstRunLimit;
-            if (!reachesStart)
-            {
-                log.WriteLine($"[{accountName}/{folderName}] First run: found {allUids.Count} message(s); limiting to {firstRunLimit} most recent.");
-                toScan = allUids.Skip(allUids.Count - firstRunLimit).Reverse().ToList();
-            }
-            else
-            {
-                log.WriteLine($"[{accountName}/{folderName}] First run: fetching headers for {allUids.Count} message(s)...");
-                toScan = allUids.AsEnumerable().Reverse().ToList();
-            }
-
-            // Descending order on first run keeps [first_uid, last_uid] contiguous at the newest end if interrupted.
-            var (minUid, maxUid, fetchedCount, firstRunFailure) = await FetchInBatchesAsync(
-                accountName, folderName, reportFolder, uidValidity, toScan, fetchBatchAsync, results, log, "Progress", reporter, cancellationToken);
-
-            if (firstRunFailure is null)
-            {
-                if (options.Backfill && reachesStart)
-                    log.WriteLine($"[{accountName}/{folderName}] Folder is fully covered.");
-                if (reachesStart)
-                    minUid = 1; // the whole folder was fetched, so coverage reaches UID 1 even if the lowest UIDs were deleted
-
-                reporter?.ReportFolderFinished(accountName, reportFolder, options.Backfill && reachesStart ? "fully covered" : null);
-            }
-
-            pendingUpdate = new PendingStateUpdate(accountName, folderName, uidValidity, minUid, maxUid, fetchedCount, SpecialUse: specialUse);
-            var nextFirstState = StateStore.ComputeNextState(stored, uidValidity, minUid, maxUid, fetchedCount);
-            return new FolderScanResult(results, BuildProgress(accountName, folderName, nextFirstState, folderCount), pendingUpdate, Failure: firstRunFailure);
+            ctx.Log.WriteLine($"[{ctx.AccountName}/{ctx.FolderName}] Folder is fully covered (no older messages below UID {stored.FirstUid}).");
+            ctx.Reporter?.ReportFolderFinished(ctx.AccountName, ctx.ReportFolder, "fully covered");
+            return new FolderScanResult(results, BuildProgress(ctx.AccountName, ctx.FolderName, stored, ctx.FolderCount), PendingUpdate: null);
         }
 
-        List<uint> newUids = [];
-        if (stored!.LastUid < uint.MaxValue)
+        ctx.Reporter?.ReportStatus(ctx.AccountName, ctx.ReportFolder, "searching");
+        var matched = await ctx.SearchUidsAsync(1, stored.FirstUid - 1, ctx.CancellationToken);
+        var olderUids = UidRange.Filter(matched, 1, stored.FirstUid - 1)
+            .Distinct()
+            .OrderByDescending(uid => uid)
+            .ToList();
+
+        if (olderUids.Count == 0)
         {
-            reporter?.ReportStatus(accountName, reportFolder, "searching");
-            var matched = await searchUidsAsync(stored.LastUid + 1, uint.MaxValue, cancellationToken);
+            // Nothing exists below first_uid (lowest UIDs were deleted): record coverage down to UID 1 so --plan sees a complete backfill.
+            ctx.Log.WriteLine($"[{ctx.AccountName}/{ctx.FolderName}] Folder is fully covered (no older messages below UID {stored.FirstUid}).");
+            ctx.Reporter?.ReportFolderFinished(ctx.AccountName, ctx.ReportFolder, "fully covered");
+            var coveredUpdate = new PendingStateUpdate(ctx.AccountName, ctx.FolderName, ctx.UidValidity, 1, stored.LastUid, 0, SpecialUse: ctx.SpecialUse);
+            return new FolderScanResult(results, BuildProgress(ctx.AccountName, ctx.FolderName, stored, ctx.FolderCount), coveredUpdate);
+        }
+
+        bool reachesStart = olderUids.Count <= ctx.Options.BackfillSize;
+        var toScan = reachesStart
+            ? olderUids
+            : olderUids.Take(ctx.Options.BackfillSize).ToList();
+
+        ctx.Log.WriteLine(reachesStart
+            ? $"[{ctx.AccountName}/{ctx.FolderName}] Backfill: scanning remaining {toScan.Count} older message(s)..."
+            : $"[{ctx.AccountName}/{ctx.FolderName}] Backfill: found {olderUids.Count} older message(s); scanning newest {toScan.Count}...");
+
+        var (minUid, maxUid, fetchedCount, failure) = await FetchInBatchesAsync(
+            ctx.AccountName, ctx.FolderName, ctx.ReportFolder, ctx.UidValidity, toScan, ctx.FetchBatchAsync, results, ctx.Log, "Backfill progress", ctx.Reporter, ctx.CancellationToken);
+
+        if (failure is null)
+        {
+            if (reachesStart)
+            {
+                ctx.Log.WriteLine($"[{ctx.AccountName}/{ctx.FolderName}] Folder is fully covered.");
+                minUid = 1; // every UID below first_uid was fetched; UIDs never reappear lower, so coverage reaches UID 1
+            }
+
+            ctx.Reporter?.ReportFolderFinished(ctx.AccountName, ctx.ReportFolder, reachesStart ? "fully covered" : null);
+        }
+
+        return FinishFolderScan(ctx, stored, results, minUid, maxUid, fetchedCount, failure);
+    }
+
+    private static async Task<FolderScanResult> ScanFirstRunAsync(
+        FolderScanContext ctx,
+        FolderState? stored,
+        List<ScannedMessage> results,
+        PendingStateUpdate? pendingUpdate)
+    {
+        ctx.Reporter?.ReportStatus(ctx.AccountName, ctx.ReportFolder, "searching");
+        var matched = await ctx.SearchUidsAsync(1, uint.MaxValue, ctx.CancellationToken);
+        var allUids = UidRange.Filter(matched, 1, uint.MaxValue)
+            .Distinct()
+            .OrderBy(uid => uid)
+            .ToList();
+
+        if (allUids.Count == 0)
+        {
+            if (stored is null)
+                pendingUpdate = new PendingStateUpdate(ctx.AccountName, ctx.FolderName, ctx.UidValidity, 0, 0, 0, IsReset: true, SpecialUse: ctx.SpecialUse);
+            ctx.Log.WriteLine($"[{ctx.AccountName}/{ctx.FolderName}] No messages found.");
+            ctx.Reporter?.ReportFolderFinished(ctx.AccountName, ctx.ReportFolder, "no messages");
+            return new FolderScanResult(results, new FolderProgress(ctx.AccountName, ctx.FolderName, 0, ctx.FolderCount), pendingUpdate);
+        }
+
+        var firstRunLimit = ctx.Options.Backfill
+            ? Math.Max(ctx.Options.Limit, ctx.Options.BackfillSize)
+            : ctx.Options.Limit;
+
+        List<uint> toScan;
+        bool reachesStart = allUids.Count <= firstRunLimit;
+        if (!reachesStart)
+        {
+            ctx.Log.WriteLine($"[{ctx.AccountName}/{ctx.FolderName}] First run: found {allUids.Count} message(s); limiting to {firstRunLimit} most recent.");
+            toScan = allUids.Skip(allUids.Count - firstRunLimit).Reverse().ToList();
+        }
+        else
+        {
+            ctx.Log.WriteLine($"[{ctx.AccountName}/{ctx.FolderName}] First run: fetching headers for {allUids.Count} message(s)...");
+            toScan = allUids.AsEnumerable().Reverse().ToList();
+        }
+
+        // Descending order on first run keeps [first_uid, last_uid] contiguous at the newest end if interrupted.
+        var (minUid, maxUid, fetchedCount, failure) = await FetchInBatchesAsync(
+            ctx.AccountName, ctx.FolderName, ctx.ReportFolder, ctx.UidValidity, toScan, ctx.FetchBatchAsync, results, ctx.Log, "Progress", ctx.Reporter, ctx.CancellationToken);
+
+        if (failure is null)
+        {
+            if (ctx.Options.Backfill && reachesStart)
+                ctx.Log.WriteLine($"[{ctx.AccountName}/{ctx.FolderName}] Folder is fully covered.");
+            if (reachesStart)
+                minUid = 1; // the whole folder was fetched, so coverage reaches UID 1 even if the lowest UIDs were deleted
+
+            ctx.Reporter?.ReportFolderFinished(ctx.AccountName, ctx.ReportFolder, ctx.Options.Backfill && reachesStart ? "fully covered" : null);
+        }
+
+        return FinishFolderScan(ctx, stored, results, minUid, maxUid, fetchedCount, failure);
+    }
+
+    private static async Task<FolderScanResult> ScanNewMailAsync(
+        FolderScanContext ctx,
+        FolderState stored,
+        List<ScannedMessage> results)
+    {
+        List<uint> newUids = [];
+        if (stored.LastUid < uint.MaxValue)
+        {
+            ctx.Reporter?.ReportStatus(ctx.AccountName, ctx.ReportFolder, "searching");
+            var matched = await ctx.SearchUidsAsync(stored.LastUid + 1, uint.MaxValue, ctx.CancellationToken);
             newUids = UidRange.Filter(matched, stored.LastUid + 1, uint.MaxValue)
                 .Distinct()
                 .OrderBy(uid => uid)
                 .ToList();
         }
 
-        var removedUids = await FindRemovedUidsAsync(accountName, folderName, uidValidity, folderCount - newUids.Count, stored.LastUid, searchUidsAsync, state, log, cancellationToken);
+        var removedUids = await FindRemovedUidsAsync(ctx.AccountName, ctx.FolderName, ctx.UidValidity, ctx.FolderCount - newUids.Count, stored.LastUid, ctx.SearchUidsAsync, ctx.State, ctx.Log, ctx.CancellationToken);
         // Short notes: the live view's status column cuts off after about 15 characters.
         var removedNote = removedUids is null ? "prune skipped"
             : removedUids.Count > 0 ? $"removed {removedUids.Count}" : null;
@@ -524,27 +578,43 @@ public static partial class ImapScanner
 
         if (newUids.Count == 0)
         {
-            log.WriteLine($"[{accountName}/{folderName}] No new messages.");
-            reporter?.ReportFolderFinished(accountName, reportFolder, removedNote ?? "no new messages");
-            if (removedUids.Count > 0)
-                pendingUpdate = new PendingStateUpdate(accountName, folderName, uidValidity, 0, 0, 0, SpecialUse: specialUse, RemovedUids: removedUids);
-            return new FolderScanResult(results, BuildProgress(accountName, folderName, stored, folderCount), pendingUpdate);
+            ctx.Log.WriteLine($"[{ctx.AccountName}/{ctx.FolderName}] No new messages.");
+            ctx.Reporter?.ReportFolderFinished(ctx.AccountName, ctx.ReportFolder, removedNote ?? "no new messages");
+            PendingStateUpdate? pruneUpdate = removedUids.Count > 0
+                ? new PendingStateUpdate(ctx.AccountName, ctx.FolderName, ctx.UidValidity, 0, 0, 0, SpecialUse: ctx.SpecialUse, RemovedUids: removedUids)
+                : null;
+            return new FolderScanResult(results, BuildProgress(ctx.AccountName, ctx.FolderName, stored, ctx.FolderCount), pruneUpdate);
         }
 
-        log.WriteLine($"[{accountName}/{folderName}] Fetching headers for {newUids.Count} new message(s)...");
+        ctx.Log.WriteLine($"[{ctx.AccountName}/{ctx.FolderName}] Fetching headers for {newUids.Count} new message(s)...");
 
         // Ascending order after first run ensures last_uid advances without gaps even if interrupted.
-        var (newMinUid, newMaxUid, newFetchedCount, normalFailure) = await FetchInBatchesAsync(
-            accountName, folderName, reportFolder, uidValidity, newUids, fetchBatchAsync, results, log, "Progress", reporter, cancellationToken);
+        var (newMinUid, newMaxUid, newFetchedCount, failure) = await FetchInBatchesAsync(
+            ctx.AccountName, ctx.FolderName, ctx.ReportFolder, ctx.UidValidity, newUids, ctx.FetchBatchAsync, results, ctx.Log, "Progress", ctx.Reporter, ctx.CancellationToken);
 
-        if (normalFailure is null)
-            reporter?.ReportFolderFinished(accountName, reportFolder, removedNote);
+        if (failure is null)
+            ctx.Reporter?.ReportFolderFinished(ctx.AccountName, ctx.ReportFolder, removedNote);
 
         // Skip pruning on partial fetch failure so deleted rows are only pruned on a clean folder scan.
-        pendingUpdate = new PendingStateUpdate(accountName, folderName, uidValidity, newMinUid, newMaxUid, newFetchedCount, SpecialUse: specialUse,
-            RemovedUids: normalFailure is null && removedUids.Count > 0 ? removedUids : null);
-        var nextNormalState = StateStore.ComputeNextState(stored, uidValidity, newMinUid, newMaxUid, newFetchedCount);
-        return new FolderScanResult(results, BuildProgress(accountName, folderName, nextNormalState, folderCount), pendingUpdate, Failure: normalFailure);
+        var pruned = failure is null && removedUids.Count > 0 ? removedUids : null;
+        return FinishFolderScan(ctx, stored, results, newMinUid, newMaxUid, newFetchedCount, failure, pruned);
+    }
+
+    private static FolderScanResult FinishFolderScan(
+        FolderScanContext ctx,
+        FolderState? stored,
+        List<ScannedMessage> results,
+        uint minUid,
+        uint maxUid,
+        int fetchedCount,
+        Exception? failure,
+        IReadOnlyList<uint>? removedUids = null)
+    {
+        var pendingUpdate = new PendingStateUpdate(
+            ctx.AccountName, ctx.FolderName, ctx.UidValidity, minUid, maxUid, fetchedCount,
+            SpecialUse: ctx.SpecialUse, RemovedUids: removedUids);
+        var nextState = StateStore.ComputeNextState(stored, ctx.UidValidity, minUid, maxUid, fetchedCount);
+        return new FolderScanResult(results, BuildProgress(ctx.AccountName, ctx.FolderName, nextState, ctx.FolderCount), pendingUpdate, Failure: failure);
     }
 
     // Stored UIDs up to last_uid that the server no longer has (deleted or moved out of this folder).
