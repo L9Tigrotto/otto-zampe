@@ -16,6 +16,7 @@ public sealed record LiveMessageMetadata(
 
 public interface IMessageLabeler : IAsyncDisposable
 {
+    Task<uint> OpenFolderReadOnlyAsync(string folderName, CancellationToken cancellationToken = default);
     Task<uint> OpenFolderReadWriteAsync(string folderName, CancellationToken cancellationToken = default);
     Task<IReadOnlyList<LiveMessageMetadata>> FetchMetadataAsync(IReadOnlyList<uint> uids, CancellationToken cancellationToken = default);
     Task<IReadOnlyList<uint>> SearchThreadUidsAsync(ulong gmailThreadId, CancellationToken cancellationToken = default);
@@ -43,14 +44,20 @@ public sealed class GmailLabeler(AccountConfig account, string password) : IMess
     private ImapClient? _client;
     private IMailFolder? _folder;
 
-    public async Task<uint> OpenFolderReadWriteAsync(string folderName, CancellationToken cancellationToken = default)
+    public Task<uint> OpenFolderReadOnlyAsync(string folderName, CancellationToken cancellationToken = default) =>
+        OpenFolderAsync(folderName, FolderAccess.ReadOnly, cancellationToken);
+
+    public Task<uint> OpenFolderReadWriteAsync(string folderName, CancellationToken cancellationToken = default) =>
+        OpenFolderAsync(folderName, FolderAccess.ReadWrite, cancellationToken);
+
+    private async Task<uint> OpenFolderAsync(string folderName, FolderAccess access, CancellationToken cancellationToken)
     {
         var client = await EnsureConnectedAsync(cancellationToken);
         var folder = string.Equals(folderName, "INBOX", StringComparison.OrdinalIgnoreCase)
             ? client.Inbox
             : await client.GetFolderAsync(folderName, cancellationToken);
 
-        await folder.OpenAsync(FolderAccess.ReadWrite, cancellationToken);
+        await folder.OpenAsync(access, cancellationToken);
         _folder = folder;
         return folder.UidValidity;
     }

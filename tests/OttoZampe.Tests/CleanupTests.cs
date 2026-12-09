@@ -61,6 +61,8 @@ public class CleanupTests
         public Dictionary<uint, LiveMessageMetadata> LiveMessages { get; } = [];
         public Dictionary<ulong, IReadOnlyList<uint>>? CustomThreadSearch { get; set; }
         public List<string> OpenedFolders { get; } = [];
+        public List<string> OpenedReadOnlyFolders { get; } = [];
+        public List<string> OpenedReadWriteFolders { get; } = [];
         public List<string> CreatedLabels { get; } = [];
         public List<(IReadOnlyList<uint> Uids, string Label)> AddedBatches { get; } = [];
         public List<(IReadOnlyList<uint> Uids, string Label)> RemovedBatches { get; } = [];
@@ -73,9 +75,17 @@ public class CleanupTests
         public Action? OnBeforeAddLabel { get; set; }
         private int _addBatchCounter;
 
+        public Task<uint> OpenFolderReadOnlyAsync(string folderName, CancellationToken cancellationToken = default)
+        {
+            OpenedFolders.Add(folderName);
+            OpenedReadOnlyFolders.Add(folderName);
+            return Task.FromResult(LiveUidValidity);
+        }
+
         public Task<uint> OpenFolderReadWriteAsync(string folderName, CancellationToken cancellationToken = default)
         {
             OpenedFolders.Add(folderName);
+            OpenedReadWriteFolders.Add(folderName);
             return Task.FromResult(LiveUidValidity);
         }
 
@@ -873,6 +883,8 @@ public class CleanupTests
             Assert.Equal(6, dryRes.CandidateCount);
             Assert.Equal(0, dryRes.LabelledCount);
             Assert.True(dryFake.FetchCallCount > 0);
+            Assert.Single(dryFake.OpenedReadOnlyFolders, "[Gmail]/All Mail");
+            Assert.Empty(dryFake.OpenedReadWriteFolders);
             Assert.Empty(dryFake.CreatedLabels);
             Assert.Empty(dryFake.AddedBatches);
             Assert.NotNull(dryPreview);
@@ -913,6 +925,8 @@ public class CleanupTests
             Assert.NotNull(applyRes.RunId);
             Assert.Equal(runLabel, applyRes.Label);
             Assert.Equal(6, applyRes.LabelledCount);
+            Assert.Single(applyFake.OpenedReadWriteFolders, "[Gmail]/All Mail");
+            Assert.Empty(applyFake.OpenedReadOnlyFolders);
             Assert.Single(applyFake.CreatedLabels, runLabel);
             Assert.Single(applyFake.AddedBatches);
             Assert.Equal(new uint[] { 10, 11, 12, 13, 14, 15 }, applyFake.AddedBatches[0].Uids);
@@ -962,6 +976,7 @@ public class CleanupTests
                 batchDelay: TimeSpan.Zero);
             Assert.False(undoOk.AnyAborted);
             Assert.Equal(5, undoOk.TotalUndone);
+            Assert.Empty(applyFake.OpenedReadOnlyFolders);
             Assert.Equal(1, undoOk.Accounts[0].SkippedByReason[CleanupReasons.MessageKeyMismatch]);
             Assert.Single(applyFake.RemovedBatches);
             Assert.Equal(new uint[] { 11, 12, 13, 14, 15 }, applyFake.RemovedBatches[0].Uids);

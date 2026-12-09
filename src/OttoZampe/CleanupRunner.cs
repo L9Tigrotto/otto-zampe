@@ -245,7 +245,9 @@ public static class CleanupRunner
         reporter?.Start([ConnectStep, ThreadCheckStep, MetadataStep]);
         reporter?.Status(ConnectStep, "connecting");
         progress($"Connecting to {account.Name} and opening {targetFolder}...");
-        var liveUidValidity = await labeler.OpenFolderReadWriteAsync(targetFolder, cancellationToken);
+        var liveUidValidity = options.DryRun
+            ? await labeler.OpenFolderReadOnlyAsync(targetFolder, cancellationToken)
+            : await labeler.OpenFolderReadWriteAsync(targetFolder, cancellationToken);
         if (liveUidValidity != expectedUidValidity)
         {
             throw new InvalidOperationException(
