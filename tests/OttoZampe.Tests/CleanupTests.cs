@@ -2104,19 +2104,49 @@ public class CleanupTests
                 store.SetVerdict("promo@shop.example", "junk", null, source: "agent");
             }
 
-            // --help uses 'dotnet run --project src/OttoZampe --' everywhere and clarifies flag scopes.
+            // --help and credential hints use SelfCommand() and clarify flag scopes.
             var helpOut = new StringWriter();
             Assert.Equal(0, await CliDispatcher.RunAsync(["--help"], helpOut, new StringWriter(), _ => null, isInputRedirected: true));
             var helpText = helpOut.ToString();
-            Assert.Contains("dotnet run --project src/OttoZampe --", helpText);
-            Assert.DoesNotContain("dotnet run -- ", helpText);
+            Assert.Contains(CliDispatcher.SelfCommand(), helpText);
+            Assert.DoesNotContain("dotnet run --project src/OttoZampe --", helpText);
             Assert.Contains("--sender applies only to --apply", helpText);
             Assert.Contains("--apply --dry-run still requires an interactive terminal", helpText);
 
-            // Credentials error hints use 'dotnet run --project src/OttoZampe --'.
+            // Credentials error hints use SelfCommand().
             var resolver = new PasswordResolver(new FakeCredentialStore(isAvailable: true), _ => null);
             var missingRes = resolver.Resolve("personal", "gmail", "imap.gmail.com|993|me@gmail.com");
-            Assert.Contains("dotnet run --project src/OttoZampe -- --set-password", missingRes.ErrorMessage!);
+            Assert.Contains($"{CliDispatcher.SelfCommand()} --set-password", missingRes.ErrorMessage!);
+
+            // Plan table prints a copyable Next (dry run) hint when one eligible account is persisted, and incomplete-backfill hint carries --config.
+            var planTableOut = new StringWriter();
+            Assert.Equal(0, await CliDispatcher.RunAsync(
+                ["--plan", "--config", cfgPath],
+                planTableOut, new StringWriter(), _ => null, isInputRedirected: true, isOutputRedirected: true, clock: () => NowUtc));
+            Assert.Contains($"Next (dry run): {CliDispatcher.SelfCommand()} --apply plan-", planTableOut.ToString());
+            Assert.Contains("--account \"my account\" --dry-run", planTableOut.ToString());
+
+            // Incomplete-backfill refusal message uses SelfCommand() and preserves non-default --config.
+            var incDir = CreateTempDir();
+            try
+            {
+                var incDb = Path.Combine(incDir, "state.db");
+                var incCfg = Path.Combine(incDir, "custom.json");
+                using (var s = new StateStore(incDb, TextWriter.Null))
+                {
+                    s.ApplyUpdates(
+                        [new PendingStateUpdate("personal", AllFolder, 100, 50, 55, 5, SpecialUse: "All")],
+                        Enumerable.Range(50, 5).Select(i => MakePromoMessage("personal", "promo@shop.example", (uint)i)).ToList());
+                    s.SetVerdict("promo@shop.example", "junk", null, source: "agent");
+                }
+                var incPlan = CleanupPlanner.CreatePlan(incDb, CleanupPolicy.Default, new PlanOptions(ConfigPath: incCfg), NowUtc);
+                var refusal = Assert.Single(incPlan.Accounts).RefusalReason!;
+                Assert.Contains($"{CliDispatcher.SelfCommand()} --backfill --account \"personal\" --config \"{incCfg}\"", refusal);
+            }
+            finally
+            {
+                TryDeleteDir(incDir);
+            }
 
             // Ignored flags warn clearly on stderr (without doubling "Warning:") and keep --format json stdout valid.
             var planOut = new StringWriter();
@@ -2815,6 +2845,12 @@ public class CleanupTests
             Assert.Contains(" done ", beforePrompt[beforePrompt.LastIndexOf(CleanupRunner.MetadataStep, StringComparison.Ordinal)..]);
             Before("Senders to label");
             Before("To label");
+            // Rich preview panel repeats Account and Label right above the prompt (S3).
+            var applyPreviewTail = beforePrompt[beforePrompt.LastIndexOf("Preview", StringComparison.Ordinal)..];
+            Assert.Contains("Account", applyPreviewTail);
+            Assert.Contains("personal", applyPreviewTail);
+            Assert.Contains("Label", applyPreviewTail);
+            Assert.Contains("OttoZampe/junk-20261127-1200", applyPreviewTail);
             Assert.DoesNotContain("Connecting to personal", beforePrompt);
             Assert.DoesNotContain("Live metadata: 5/5", beforePrompt);
 
@@ -2848,6 +2884,11 @@ public class CleanupTests
             Assert.Contains($"run id:   {runId}", undoBefore);
             Assert.Contains("Type UNDO 5 to confirm", undoBefore);
             Assert.Contains("To undo", undoBefore);
+            var undoPreviewTail = undoBefore[undoBefore.LastIndexOf("Preview", StringComparison.Ordinal)..];
+            Assert.Contains("Account", undoPreviewTail);
+            Assert.Contains("personal", undoPreviewTail);
+            Assert.Contains("Label", undoPreviewTail);
+            Assert.Contains("OttoZampe/junk-20261127-1200", undoPreviewTail);
             var undoAfter = StripAnsi(undoOut.ToString())[undoBefore.Length..];
             Assert.Contains("Remove OttoZampe/junk-20261127-1200", undoAfter);
             Assert.Contains("5/5", undoAfter);

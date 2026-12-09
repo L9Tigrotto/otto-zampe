@@ -467,7 +467,8 @@ public static class CliDispatcher
                     AccountFilter: cli.AccountFilter,
                     MinAgeDays: cli.MinAgeDays,
                     Top: cli.TopSpecified ? cli.Top : null,
-                    AllowIncompleteBackfill: cli.AllowIncompleteBackfill);
+                    AllowIncompleteBackfill: cli.AllowIncompleteBackfill,
+                    ConfigPath: cli.ConfigPath);
 
                 var format = cli.Format ?? "table";
                 // Live steps only for the table view: compact/json share stdout and must stay machine-readable.
@@ -495,6 +496,14 @@ public static class CliDispatcher
                         break;
                     default:
                         ui.WritePlanTable(planResult);
+                        var eligibleAccounts = planResult.Accounts
+                            .Where(a => !a.Refused && a.TotalEligibleMessages > 0)
+                            .ToList();
+                        if (planResult.PlanId is not null && eligibleAccounts.Count == 1)
+                        {
+                            var quotedPlanAccount = ConsoleUi.SanitizeForTerminal(eligibleAccounts[0].Account);
+                            ui.WriteCommandHint("Next (dry run):", $"{SelfCommand()} --apply {planResult.PlanId} --account \"{quotedPlanAccount}\" --dry-run");
+                        }
                         break;
                 }
 

@@ -596,26 +596,28 @@ public sealed class ConsoleUi
 
     public void WriteUsage()
     {
+        var cmd = CliDispatcher.SelfCommand();
         if (_plain)
         {
             _plainOut.WriteLine("otto-zampe - read-only IMAP inbox scanner");
             _plainOut.WriteLine("Usage:");
-            _plainOut.WriteLine("  dotnet run --project src/OttoZampe -- [--config accounts.json] [--account <name>] [--limit 2000] [--backfill] [--backfill-size 5000] [--parallel N] [--include-conversations] [--plain] [--verbose]");
-            _plainOut.WriteLine("  dotnet run --project src/OttoZampe -- --list-folders [--config accounts.json] [--account <name>] [--parallel N] [--plain] [--verbose]");
-            _plainOut.WriteLine("  dotnet run --project src/OttoZampe -- --summary [--config accounts.json] [--account <name>] [--top 30] [--min-count 1] [--unsub-only] [--sort count|recent] [--verdict keep|junk|unsure|mixed|none|agent|human] [--format table|md|json|compact] [--include-conversations] [--plain]");
-            _plainOut.WriteLine("  dotnet run --project src/OttoZampe -- --evidence [--config accounts.json] [--account <name>] [--top 30] [--offset 0] [--min-count 3] [--unverdicted] [--verdict keep|junk|unsure|mixed|none] [--format compact|json|table] [--plain]");
-            _plainOut.WriteLine("  dotnet run --project src/OttoZampe -- --schema");
-            _plainOut.WriteLine("  dotnet run --project src/OttoZampe -- --query \"SELECT ...\" [--config accounts.json] [--rows 200] [--format compact|json|table] [--plain]");
-            _plainOut.WriteLine("  dotnet run --project src/OttoZampe -- --set-verdict <sender_address> <keep|junk|unsure|mixed> [--note \"text\"] [--force] [--config accounts.json] [--plain]");
-            _plainOut.WriteLine("  dotnet run --project src/OttoZampe -- --import-verdicts <file.csv> [--dry-run] [--approve] [--overwrite-human] [--force] [--config accounts.json] [--plain]");
-            _plainOut.WriteLine("  dotnet run --project src/OttoZampe -- --plan [--account <name>] [--min-age-days 30] [--top N] [--allow-incomplete-backfill] [--format table|compact|json] [--config accounts.json] [--plain]");
-            _plainOut.WriteLine("  dotnet run --project src/OttoZampe -- --apply <plan_id> --account <name> [--sender <address>] [--limit N] [--dry-run] [--thorough-threads] [--config accounts.json] [--plain]");
-            _plainOut.WriteLine("  dotnet run --project src/OttoZampe -- --undo <run_id> [--account <name>] [--config accounts.json] [--plain]");
-            _plainOut.WriteLine("  dotnet run --project src/OttoZampe -- --agent <command> (or OTTOZAMPE_AGENT=1; allows --schema, --query, --summary, --evidence, --help)");
-            _plainOut.WriteLine("  dotnet run --project src/OttoZampe -- --set-password <account> [--config accounts.json] [--plain]");
-            _plainOut.WriteLine("  dotnet run --project src/OttoZampe -- --delete-password <account> [--plain]");
-            _plainOut.WriteLine("  dotnet run --project src/OttoZampe -- --list-passwords [--config accounts.json] [--plain]");
-            _plainOut.WriteLine("  dotnet run --project src/OttoZampe -- --rebind-credentials [--config accounts.json] [--plain]");
+            _plainOut.WriteLine($"  {cmd} [--config accounts.json] [--account <name>] [--limit 2000] [--backfill] [--backfill-size 5000] [--parallel N] [--include-conversations] [--plain] [--verbose]");
+            _plainOut.WriteLine($"  {cmd} --list-folders [--config accounts.json] [--account <name>] [--parallel N] [--plain] [--verbose]");
+            _plainOut.WriteLine($"  {cmd} --summary [--config accounts.json] [--account <name>] [--top 30] [--min-count 1] [--unsub-only] [--sort count|recent] [--verdict keep|junk|unsure|mixed|none|agent|human] [--format table|md|json|compact] [--include-conversations] [--plain]");
+            _plainOut.WriteLine($"  {cmd} --evidence [--config accounts.json] [--account <name>] [--top 30] [--offset 0] [--min-count 3] [--unverdicted] [--verdict keep|junk|unsure|mixed|none] [--format compact|json|table] [--plain]");
+            _plainOut.WriteLine($"  {cmd} --schema");
+            _plainOut.WriteLine($"  {cmd} --query \"SELECT ...\" [--config accounts.json] [--rows 200] [--format compact|json|table] [--plain]");
+            _plainOut.WriteLine($"  {cmd} --set-verdict <sender_address> <keep|junk|unsure|mixed> [--note \"text\"] [--force] [--config accounts.json] [--plain]");
+            _plainOut.WriteLine($"  {cmd} --import-verdicts <file.csv> [--dry-run] [--approve] [--overwrite-human] [--force] [--config accounts.json] [--plain]");
+            _plainOut.WriteLine($"  {cmd} --plan [--account <name>] [--min-age-days 30] [--top N] [--allow-incomplete-backfill] [--format table|compact|json] [--config accounts.json] [--plain]");
+            _plainOut.WriteLine($"  {cmd} --apply <plan_id> --account <name> [--sender <address>] [--limit N] [--dry-run] [--thorough-threads] [--config accounts.json] [--plain]");
+            _plainOut.WriteLine($"  {cmd} --undo <run_id> [--account <name>] [--config accounts.json] [--plain]");
+            _plainOut.WriteLine($"  {cmd} --agent <command> (or OTTOZAMPE_AGENT=1; allows --schema, --query, --summary, --evidence, --help)");
+            _plainOut.WriteLine($"  {cmd} --set-password <account> [--config accounts.json] [--plain]");
+            _plainOut.WriteLine($"  {cmd} --delete-password <account> [--plain]");
+            _plainOut.WriteLine($"  {cmd} --list-passwords [--config accounts.json] [--plain]");
+            _plainOut.WriteLine($"  {cmd} --rebind-credentials [--config accounts.json] [--plain]");
+            _plainOut.WriteLine($"  {cmd} --help | -h");
             _plainOut.WriteLine("Notes:");
             _plainOut.WriteLine("  --sender applies only to --apply; --approve and --overwrite-human apply only to --import-verdicts; --dry-run applies only to --import-verdicts and --apply.");
             _plainOut.WriteLine("  --limit caps newest messages per folder on a first scan (default 2000), or caps messages to label in --apply.");
@@ -624,25 +626,27 @@ public sealed class ConsoleUi
             return;
         }
 
+        var escapedCmd = EscapeMarkup(cmd);
         var panel = new Panel(new Markup(
             "[bold]otto-zampe[/] [dim]- read-only IMAP inbox scanner[/]\n\n" +
             "[bold]Usage:[/]\n" +
-            "  dotnet run --project src/OttoZampe -- [[--config accounts.json]] [[--account <name>]] [[--limit 2000]] [[--backfill]] [[--backfill-size 5000]] [[--parallel N]] [[--include-conversations]] [[--plain]] [[--verbose]]\n" +
-            "  dotnet run --project src/OttoZampe -- --list-folders [[--config accounts.json]] [[--account <name>]] [[--parallel N]] [[--plain]] [[--verbose]]\n" +
-            "  dotnet run --project src/OttoZampe -- --summary [[--config accounts.json]] [[--account <name>]] [[--top 30]] [[--min-count 1]] [[--unsub-only]] [[--sort count|recent]] [[--verdict keep|junk|unsure|mixed|none|agent|human]] [[--format table|md|json|compact]] [[--include-conversations]] [[--plain]]\n" +
-            "  dotnet run --project src/OttoZampe -- --evidence [[--config accounts.json]] [[--account <name>]] [[--top 30]] [[--offset 0]] [[--min-count 3]] [[--unverdicted]] [[--verdict keep|junk|unsure|mixed|none]] [[--format compact|json|table]] [[--plain]]\n" +
-            "  dotnet run --project src/OttoZampe -- --schema\n" +
-            "  dotnet run --project src/OttoZampe -- --query \"SELECT ...\" [[--config accounts.json]] [[--rows 200]] [[--format compact|json|table]] [[--plain]]\n" +
-            "  dotnet run --project src/OttoZampe -- --set-verdict <sender_address> <keep|junk|unsure|mixed> [[--note \"text\"]] [[--force]] [[--config accounts.json]] [[--plain]]\n" +
-            "  dotnet run --project src/OttoZampe -- --import-verdicts <file.csv> [[--dry-run]] [[--approve]] [[--overwrite-human]] [[--force]] [[--config accounts.json]] [[--plain]]\n" +
-            "  dotnet run --project src/OttoZampe -- --plan [[--account <name>]] [[--min-age-days 30]] [[--top N]] [[--allow-incomplete-backfill]] [[--format table|compact|json]] [[--config accounts.json]] [[--plain]]\n" +
-            "  dotnet run --project src/OttoZampe -- --apply <plan_id> --account <name> [[--sender <address>]] [[--limit N]] [[--dry-run]] [[--thorough-threads]] [[--config accounts.json]] [[--plain]]\n" +
-            "  dotnet run --project src/OttoZampe -- --undo <run_id> [[--account <name>]] [[--config accounts.json]] [[--plain]]\n" +
-            "  dotnet run --project src/OttoZampe -- --agent <command> (or OTTOZAMPE_AGENT=1; allows --schema, --query, --summary, --evidence, --help)\n" +
-            "  dotnet run --project src/OttoZampe -- --set-password <account> [[--config accounts.json]] [[--plain]]\n" +
-            "  dotnet run --project src/OttoZampe -- --delete-password <account> [[--plain]]\n" +
-            "  dotnet run --project src/OttoZampe -- --list-passwords [[--config accounts.json]] [[--plain]]\n" +
-            "  dotnet run --project src/OttoZampe -- --rebind-credentials [[--config accounts.json]] [[--plain]]\n\n" +
+            $"  {escapedCmd} [[--config accounts.json]] [[--account <name>]] [[--limit 2000]] [[--backfill]] [[--backfill-size 5000]] [[--parallel N]] [[--include-conversations]] [[--plain]] [[--verbose]]\n" +
+            $"  {escapedCmd} --list-folders [[--config accounts.json]] [[--account <name>]] [[--parallel N]] [[--plain]] [[--verbose]]\n" +
+            $"  {escapedCmd} --summary [[--config accounts.json]] [[--account <name>]] [[--top 30]] [[--min-count 1]] [[--unsub-only]] [[--sort count|recent]] [[--verdict keep|junk|unsure|mixed|none|agent|human]] [[--format table|md|json|compact]] [[--include-conversations]] [[--plain]]\n" +
+            $"  {escapedCmd} --evidence [[--config accounts.json]] [[--account <name>]] [[--top 30]] [[--offset 0]] [[--min-count 3]] [[--unverdicted]] [[--verdict keep|junk|unsure|mixed|none]] [[--format compact|json|table]] [[--plain]]\n" +
+            $"  {escapedCmd} --schema\n" +
+            $"  {escapedCmd} --query \"SELECT ...\" [[--config accounts.json]] [[--rows 200]] [[--format compact|json|table]] [[--plain]]\n" +
+            $"  {escapedCmd} --set-verdict <sender_address> <keep|junk|unsure|mixed> [[--note \"text\"]] [[--force]] [[--config accounts.json]] [[--plain]]\n" +
+            $"  {escapedCmd} --import-verdicts <file.csv> [[--dry-run]] [[--approve]] [[--overwrite-human]] [[--force]] [[--config accounts.json]] [[--plain]]\n" +
+            $"  {escapedCmd} --plan [[--account <name>]] [[--min-age-days 30]] [[--top N]] [[--allow-incomplete-backfill]] [[--format table|compact|json]] [[--config accounts.json]] [[--plain]]\n" +
+            $"  {escapedCmd} --apply <plan_id> --account <name> [[--sender <address>]] [[--limit N]] [[--dry-run]] [[--thorough-threads]] [[--config accounts.json]] [[--plain]]\n" +
+            $"  {escapedCmd} --undo <run_id> [[--account <name>]] [[--config accounts.json]] [[--plain]]\n" +
+            $"  {escapedCmd} --agent <command> (or OTTOZAMPE_AGENT=1; allows --schema, --query, --summary, --evidence, --help)\n" +
+            $"  {escapedCmd} --set-password <account> [[--config accounts.json]] [[--plain]]\n" +
+            $"  {escapedCmd} --delete-password <account> [[--plain]]\n" +
+            $"  {escapedCmd} --list-passwords [[--config accounts.json]] [[--plain]]\n" +
+            $"  {escapedCmd} --rebind-credentials [[--config accounts.json]] [[--plain]]\n" +
+            $"  {escapedCmd} --help | -h\n\n" +
             "[bold]Notes:[/]\n" +
             "  [dim]--sender applies only to --apply; --approve and --overwrite-human apply only to --import-verdicts; --dry-run applies only to --import-verdicts and --apply.[/]\n" +
             "  [dim]--limit caps newest messages per folder on a first scan (default 2000), or caps messages to label in --apply.[/]\n" +
@@ -1623,6 +1627,8 @@ public sealed class ConsoleUi
         }
         WriteSummaryPanel(preview.DryRun ? "Dry run" : "Preview", Color.SteelBlue,
         [
+            ("Account", EscapeMarkup(preview.Account)),
+            ("Label", $"[cyan]{EscapeMarkup(preview.Label)}[/]"),
             ("Plan age", $"[dim]{EscapeMarkup(planAgeText)}[/]"),
             ("To label", $"[bold green]{preview.ToLabelCount}[/]"),
             .. SkippedRows(preview.SkippedByReason)
@@ -1681,6 +1687,8 @@ public sealed class ConsoleUi
         }
         WriteSummaryPanel("Preview", Color.SteelBlue,
         [
+            ("Account", EscapeMarkup(preview.Account)),
+            ("Label", $"[cyan]{EscapeMarkup(preview.Label)}[/]"),
             ("To undo", $"[bold green]{preview.ToUndoCount}[/]"),
             .. SkippedRows(preview.SkippedByReason)
         ]);

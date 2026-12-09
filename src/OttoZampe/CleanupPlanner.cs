@@ -11,7 +11,8 @@ public sealed record PlanOptions(
     string? AccountFilter = null,
     int? MinAgeDays = null,
     int? Top = null,
-    bool AllowIncompleteBackfill = false);
+    bool AllowIncompleteBackfill = false,
+    string? ConfigPath = null);
 
 public sealed record EligibleSenderPlanRow(
     [property: JsonPropertyName("sender")] string Sender,
@@ -231,7 +232,8 @@ public static class CleanupPlanner
                 options.Top,
                 options.AllowIncompleteBackfill,
                 cutoffUtc,
-                ownerSet);
+                ownerSet,
+                options.ConfigPath);
 
             accountResults.Add(accountResult);
             persistedMessages.AddRange(accountPlannedMessages);
@@ -323,7 +325,8 @@ public static class CleanupPlanner
         int? topLimit,
         bool allowIncompleteBackfill,
         DateTimeOffset cutoffUtc,
-        IReadOnlySet<string> ownerAddresses)
+        IReadOnlySet<string> ownerAddresses,
+        string? configPath = null)
     {
         var allFolder = FindGmailAllFolder(allCopies, accountFolderStates);
         if (allFolder is null)
@@ -352,9 +355,12 @@ public static class CleanupPlanner
         {
             var firstUidText = allFolderState is null ? "missing" : allFolderState.FirstUid.ToString(CultureInfo.InvariantCulture);
             var skippedJunk = BuildRefusedSkippedSenders(uniqueRows, verdicts, CleanupReasons.IncompleteBackfill);
+            var configArg = !string.IsNullOrWhiteSpace(configPath) && ConfigLoader.IsNonDefaultConfigPath(configPath)
+                ? $" --config \"{configPath}\""
+                : "";
             var refusalMsg =
                 $"Account '{account}' all-mail folder '{allFolder}' backfill is incomplete (first_uid={firstUidText}, need 1). " +
-                $"Run 'dotnet run --project src/OttoZampe -- --backfill --account \"{account}\"' until fully covered (or pass --allow-incomplete-backfill).";
+                $"Run '{CliDispatcher.SelfCommand()} --backfill --account \"{account}\"{configArg}' until fully covered (or pass --allow-incomplete-backfill).";
             return (
                 new AccountPlanResult(
                     Account: account,
