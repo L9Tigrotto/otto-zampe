@@ -75,7 +75,7 @@ public static partial class CleanupPlanner
 
             if (acc.ExcludedMessagesByReason.Count > 0)
             {
-                var excludedParts = string.Join(", ", acc.ExcludedMessagesByReason.Select(kv => $"{kv.Key}={kv.Value}"));
+                var excludedParts = Counts.FormatKeyValues(acc.ExcludedMessagesByReason);
                 sb.AppendLine($"Excluded messages: {excludedParts}");
             }
         }

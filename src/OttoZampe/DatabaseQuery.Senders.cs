@@ -59,8 +59,8 @@ public static partial class DatabaseQuery
         SqliteConnection connection,
         string? accountFilter)
     {
-        var useUniqueView = ObjectExists(connection, "view", "messages_unique");
-        if (!useUniqueView && !TableExists(connection, "messages"))
+        var useUniqueView = SqliteHelpers.ObjectExists(connection, "view", "messages_unique");
+        if (!useUniqueView && !SqliteHelpers.TableExists(connection, "messages"))
             return ([], new HashSet<(string, string)>(AccountThreadComparer.Instance));
 
         var sourceName = useUniqueView ? "messages_unique" : "messages";
@@ -154,10 +154,7 @@ public static partial class DatabaseQuery
                 .Distinct(StringComparer.Ordinal)
                 .ToList();
             foreach (var label in labels)
-            {
-                labelTotals.TryGetValue(label, out var count);
-                labelTotals[label] = count + 1;
-            }
+                Counts.Increment(labelTotals, label);
 
             // Evaluate conversations at read time from stored signals so batching across runs cannot change results.
             var isConversation = !m.HasListSignal
@@ -195,10 +192,7 @@ public static partial class DatabaseQuery
             }
 
             foreach (var label in labels)
-            {
-                bucket.LabelCounts.TryGetValue(label, out var labelCount);
-                bucket.LabelCounts[label] = labelCount + 1;
-            }
+                Counts.Increment(bucket.LabelCounts, label);
 
             if (bucket.SampleSubjects.Count < SummaryMaxSampleSubjects)
             {
@@ -412,22 +406,10 @@ public static partial class DatabaseQuery
         return new EvidenceResult(page, sorted.Count, options.Offset, options.Top, options.MinCount);
     }
 
-    private static bool TableExists(SqliteConnection connection, string tableName) =>
-        ObjectExists(connection, "table", tableName);
-
-    private static bool ObjectExists(SqliteConnection connection, string objectType, string name)
-    {
-        using var cmd = connection.CreateCommand();
-        cmd.CommandText = "SELECT 1 FROM sqlite_master WHERE type = $type AND name = $name;";
-        cmd.Parameters.AddWithValue("$type", objectType);
-        cmd.Parameters.AddWithValue("$name", name);
-        return cmd.ExecuteScalar() is not null;
-    }
-
     private static Dictionary<string, VerdictRecord> LoadVerdicts(SqliteConnection connection)
     {
         var result = new Dictionary<string, VerdictRecord>(StringComparer.Ordinal);
-        if (!TableExists(connection, "verdicts"))
+        if (!SqliteHelpers.TableExists(connection, "verdicts"))
             return result;
 
         using var cmd = connection.CreateCommand();

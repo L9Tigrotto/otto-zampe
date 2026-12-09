@@ -18,8 +18,7 @@ public sealed partial class StateStore
         DateTimeOffset? decidedAt = null,
         IReadOnlyCollection<string>? confirmedJunkSenders = null)
     {
-        var decidedAtUtc = (decidedAt ?? DateTimeOffset.UtcNow).ToUniversalTime()
-            .ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
+        var decidedAtUtc = Iso.Utc(decidedAt ?? DateTimeOffset.UtcNow);
         var source = approve ? "cli" : "agent";
         var approvedBy = approve ? "human" : null;
         var approvedAt = approve ? decidedAtUtc : null;
@@ -268,8 +267,7 @@ public sealed partial class StateStore
         var rawSource = string.IsNullOrWhiteSpace(source) ? "cli" : source.Trim().ToLowerInvariant();
         var isAgent = string.Equals(rawSource, "agent", StringComparison.OrdinalIgnoreCase);
         var normalizedSource = isAgent ? "agent" : rawSource;
-        var decidedAtUtc = (decidedAt ?? DateTimeOffset.UtcNow).ToUniversalTime()
-            .ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
+        var decidedAtUtc = Iso.Utc(decidedAt ?? DateTimeOffset.UtcNow);
         var approvedBy = isAgent ? null : "human";
         var approvedAt = isAgent ? null : decidedAtUtc;
 

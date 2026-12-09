@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace OttoZampe;
 
@@ -8,6 +9,8 @@ public sealed class AccountConfig
     public string Provider { get; set; } = "";
     public string Username { get; set; } = "";
     public string[]? Folders { get; set; }
+    [JsonIgnore]
+    public string[] EffectiveFolders => Folders ?? ["INBOX"];
     public string[]? Aliases { get; set; }
     public string? Host { get; set; }
     public int? Port { get; set; }

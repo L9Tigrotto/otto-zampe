@@ -139,19 +139,9 @@ public static partial class CleanupPlanner
         return Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
     }
 
-    public static bool IsPlanExpired(string createdAtIso, DateTimeOffset nowUtc)
-    {
-        if (!DateTimeOffset.TryParse(
-            createdAtIso,
-            CultureInfo.InvariantCulture,
-            DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
-            out var createdAt))
-        {
-            return true;
-        }
-
-        return nowUtc.ToUniversalTime() - createdAt > TimeSpan.FromDays(PlanExpiryDays);
-    }
+    public static bool IsPlanExpired(string createdAtIso, DateTimeOffset nowUtc) =>
+        !Iso.TryParseUtc(createdAtIso, out var createdAt)
+        || nowUtc.ToUniversalTime() - createdAt > TimeSpan.FromDays(PlanExpiryDays);
 
     public static CleanupPlanResult CreatePlan(
         string dbPath,
@@ -176,8 +166,8 @@ public static partial class CleanupPlanner
 
         var utcNow = (nowUtc ?? DateTimeOffset.UtcNow).ToUniversalTime();
         var cutoffUtc = utcNow - TimeSpan.FromDays(effectivePolicy.MinAgeDays);
-        var createdAtStr = utcNow.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
-        var expiresAtStr = utcNow.AddDays(PlanExpiryDays).ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
+        var createdAtStr = Iso.Utc(utcNow);
+        var expiresAtStr = Iso.Utc(utcNow.AddDays(PlanExpiryDays));
 
         progress?.Start([ReadStep, EvaluateStep, SaveStep]);
         progress?.Status(ReadStep, "reading");
@@ -496,7 +486,7 @@ public static partial class CleanupPlanner
                 var lookupKey = uRow.MessageKey ?? $"{uRow.Folder}:{uRow.Uid}";
                 if (!allFolderByKey.TryGetValue(lookupKey, out var allCopy))
                 {
-                    IncrementReason(excludedByReason, CleanupReasons.NotInAllFolder);
+                    Counts.Increment(excludedByReason, CleanupReasons.NotInAllFolder);
                     senderExcludedReasons.Add(CleanupReasons.NotInAllFolder);
                     continue;
                 }
@@ -504,7 +494,7 @@ public static partial class CleanupPlanner
                 var formattedKey = CleanupGate.FormatGmailPlanMessageKey(allCopy.MessageKey);
                 if (formattedKey is null)
                 {
-                    IncrementReason(excludedByReason, CleanupReasons.MissingMessageKey);
+                    Counts.Increment(excludedByReason, CleanupReasons.MissingMessageKey);
                     senderExcludedReasons.Add(CleanupReasons.MissingMessageKey);
                     continue;
                 }
@@ -517,7 +507,7 @@ public static partial class CleanupPlanner
                     cutoffUtc);
                 if (directFail is not null)
                 {
-                    IncrementReason(excludedByReason, directFail);
+                    Counts.Increment(excludedByReason, directFail);
                     senderExcludedReasons.Add(directFail);
                     continue;
                 }
@@ -539,7 +529,7 @@ public static partial class CleanupPlanner
 
                 if (!threadSafe)
                 {
-                    IncrementReason(excludedByReason, CleanupReasons.ThreadUnsafe);
+                    Counts.Increment(excludedByReason, CleanupReasons.ThreadUnsafe);
                     senderExcludedReasons.Add(CleanupReasons.ThreadUnsafe);
                     continue;
                 }
@@ -772,7 +762,7 @@ public static partial class CleanupPlanner
               .Append(m.GmThreadId ?? "").Append('\n');
         }
 
-        var hashHex = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString())))[..8].ToLowerInvariant();
+        var hashHex = ShortHash.Sha256Hex8(sb.ToString());
         var baseId = $"plan-{createdAtUtc:yyyyMMdd-HHmmss}-{hashHex}";
         if (!store.PlanExists(baseId))
             return baseId;
@@ -831,12 +821,6 @@ public static partial class CleanupPlanner
         }
 
         return map;
-    }
-
-    private static void IncrementReason(Dictionary<string, int> counts, string reason)
-    {
-        counts.TryGetValue(reason, out var current);
-        counts[reason] = current + 1;
     }
 
     private static Dictionary<string, Dictionary<string, FolderState>> LoadFolderStates(

@@ -1,5 +1,4 @@
 using System.Globalization;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using MailKit;
@@ -236,7 +235,7 @@ public static class CleanupRunner
         foreach (var pm in targetMessages)
         {
             if (alreadyAppliedKeys.Contains(pm.MessageKey))
-                IncrementReason(skippedByReason, CleanupReasons.AlreadyApplied);
+                Counts.Increment(skippedByReason, CleanupReasons.AlreadyApplied);
             else
                 pending.Add(pm);
         }
@@ -329,14 +328,14 @@ public static class CleanupRunner
 
                 if (!liveByUid.TryGetValue(pm.Uid, out var live))
                 {
-                    IncrementReason(skippedByReason, CleanupReasons.MissingLive);
+                    Counts.Increment(skippedByReason, CleanupReasons.MissingLive);
                     continue;
                 }
 
                 var failReason = EvaluateLiveMessage(pm, live, runLabel, cutoffUtc, planPolicy, currentPolicy, plannedSendersByThread);
                 if (failReason is not null)
                 {
-                    IncrementReason(skippedByReason, failReason);
+                    Counts.Increment(skippedByReason, failReason);
                     continue;
                 }
 
@@ -368,7 +367,7 @@ public static class CleanupRunner
 
                 if (!threadSafe)
                 {
-                    IncrementReason(skippedByReason, CleanupReasons.ThreadUnsafe);
+                    Counts.Increment(skippedByReason, CleanupReasons.ThreadUnsafe);
                     continue;
                 }
 
@@ -451,7 +450,7 @@ public static class CleanupRunner
         int labelledCount = 0;
         int labelReportStep = Math.Max(LabelBatchSize, readyToLabel.Count / 10);
         int nextLabelReport = labelReportStep;
-        var appliedAtStr = utcNow.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
+        var appliedAtStr = Iso.Utc(utcNow);
 
         for (int offset = 0; offset < readyToLabel.Count; offset += LabelBatchSize)
         {
@@ -524,8 +523,7 @@ public static class CleanupRunner
         reporter?.Status(ThreadCheckStep, "searching");
         progress($"Checking threads: searching {folder} for messages newer than the plan (UID > {snapshotLastUid})...");
         var matched = await labeler.SearchUidsFromAsync(snapshotLastUid + 1, cancellationToken);
-        // Filter client-side: IMAP 'N:*' returns the highest UID even when N is above it.
-        var newUids = matched.Where(uid => uid > snapshotLastUid).Distinct().OrderBy(uid => uid).ToList();
+        var newUids = UidRange.Filter(matched, snapshotLastUid + 1, uint.MaxValue).Distinct().OrderBy(uid => uid).ToList();
         progress($"Checking threads: new messages since the plan: {newUids.Count}");
         reporter?.Count(ThreadCheckStep, 0, newUids.Count, "new mail");
         if (newUids.Count == 0)
@@ -634,20 +632,20 @@ public static class CleanupRunner
                 {
                     if (!liveByUid.TryGetValue(action.Uid, out var live))
                     {
-                        IncrementReason(skippedByReason, CleanupReasons.MissingLive);
+                        Counts.Increment(skippedByReason, CleanupReasons.MissingLive);
                         continue;
                     }
 
                     var liveKey = CleanupGate.FormatGmailMessageKey(live.GmailMessageId);
                     if (!string.Equals(liveKey, action.MessageKey, StringComparison.Ordinal))
                     {
-                        IncrementReason(skippedByReason, CleanupReasons.MessageKeyMismatch);
+                        Counts.Increment(skippedByReason, CleanupReasons.MessageKeyMismatch);
                         continue;
                     }
 
                     if (!live.GmailLabels.Any(l => string.Equals(l, action.Label, StringComparison.OrdinalIgnoreCase)))
                     {
-                        IncrementReason(skippedByReason, CleanupReasons.LabelNotPresent);
+                        Counts.Increment(skippedByReason, CleanupReasons.LabelNotPresent);
                         continue;
                     }
 
@@ -665,7 +663,7 @@ public static class CleanupRunner
                 cancellationToken.ThrowIfCancellationRequested();
                 if (!CleanupGate.TryParseGmailMessageKey(action.MessageKey, out var gmMsgId))
                 {
-                    IncrementReason(skippedByReason, CleanupReasons.MessageKeyMismatch);
+                    Counts.Increment(skippedByReason, CleanupReasons.MessageKeyMismatch);
                     continue;
                 }
 
@@ -677,7 +675,7 @@ public static class CleanupRunner
                 reporter?.Count(MetadataStep, searchesRun, activeActions.Count, "msgid search");
                 if (matchedUids.Count == 0)
                 {
-                    IncrementReason(skippedByReason, CleanupReasons.MissingLive);
+                    Counts.Increment(skippedByReason, CleanupReasons.MissingLive);
                     continue;
                 }
 
@@ -696,20 +694,20 @@ public static class CleanupRunner
                 {
                     if (!liveByUid.TryGetValue(liveUid, out var live))
                     {
-                        IncrementReason(skippedByReason, CleanupReasons.MissingLive);
+                        Counts.Increment(skippedByReason, CleanupReasons.MissingLive);
                         continue;
                     }
 
                     var liveKey = CleanupGate.FormatGmailMessageKey(live.GmailMessageId);
                     if (!string.Equals(liveKey, action.MessageKey, StringComparison.Ordinal))
                     {
-                        IncrementReason(skippedByReason, CleanupReasons.MessageKeyMismatch);
+                        Counts.Increment(skippedByReason, CleanupReasons.MessageKeyMismatch);
                         continue;
                     }
 
                     if (!live.GmailLabels.Any(l => string.Equals(l, action.Label, StringComparison.OrdinalIgnoreCase)))
                     {
-                        IncrementReason(skippedByReason, CleanupReasons.LabelNotPresent);
+                        Counts.Increment(skippedByReason, CleanupReasons.LabelNotPresent);
                         continue;
                     }
 
@@ -871,14 +869,8 @@ public static class CleanupRunner
 
     private static TimeSpan ComputePlanAge(string createdAtIso, DateTimeOffset nowUtc)
     {
-        if (!DateTimeOffset.TryParse(
-            createdAtIso,
-            CultureInfo.InvariantCulture,
-            DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
-            out var createdAt))
-        {
+        if (!Iso.TryParseUtc(createdAtIso, out var createdAt))
             return TimeSpan.Zero;
-        }
 
         var age = nowUtc.ToUniversalTime() - createdAt;
         return age < TimeSpan.Zero ? TimeSpan.Zero : age;
@@ -925,13 +917,7 @@ public static class CleanupRunner
         foreach (var m in readyToLabel)
             sb.Append('|').Append(m.Uid.ToString(CultureInfo.InvariantCulture));
 
-        var hex = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString())))[..8].ToLowerInvariant();
+        var hex = ShortHash.Sha256Hex8(sb.ToString());
         return $"run-{nowUtc:yyyyMMdd-HHmmss}-{hex}";
-    }
-
-    private static void IncrementReason(Dictionary<string, int> counts, string reason)
-    {
-        counts.TryGetValue(reason, out var current);
-        counts[reason] = current + 1;
     }
 }

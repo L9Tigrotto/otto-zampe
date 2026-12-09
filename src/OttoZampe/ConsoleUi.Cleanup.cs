@@ -170,7 +170,7 @@ public sealed partial class ConsoleUi
 
             if (acc.ExcludedMessagesByReason.Count > 0)
             {
-                var parts = string.Join(", ", acc.ExcludedMessagesByReason.Select(kv => $"{kv.Key}={kv.Value}"));
+                var parts = Counts.FormatKeyValues(acc.ExcludedMessagesByReason);
                 _out.MarkupLine($"[dim]Excluded messages ({EscapeMarkup(acc.Account)}): {EscapeMarkup(parts)}[/]");
             }
         }
@@ -198,7 +198,7 @@ public sealed partial class ConsoleUi
     public void WriteApplyPreview(ApplyPreview preview)
     {
         var skippedText = preview.SkippedByReason.Count > 0
-            ? string.Join(", ", preview.SkippedByReason.Select(kv => $"{kv.Key}={kv.Value}"))
+            ? Counts.FormatKeyValues(preview.SkippedByReason)
             : "none";
         var planAgeText = FormatPlanAge(preview.PlanAge, preview.PlanCreatedAt);
         var breakdown = preview.SenderBreakdown ?? [];
@@ -258,7 +258,7 @@ public sealed partial class ConsoleUi
     public void WriteUndoPreview(UndoPreview preview)
     {
         var skippedText = preview.SkippedByReason.Count > 0
-            ? string.Join(", ", preview.SkippedByReason.Select(kv => $"{kv.Key}={kv.Value}"))
+            ? Counts.FormatKeyValues(preview.SkippedByReason)
             : "none";
         var breakdown = preview.SenderBreakdown ?? [];
 

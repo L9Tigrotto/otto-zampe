@@ -30,7 +30,7 @@ public static partial class ImapScanner
         if (!IsGmailAccount(account))
             return false;
 
-        var folders = account.Folders ?? ["INBOX"];
+        var folders = account.EffectiveFolders;
         var hasInbox = folders.Any(f => string.Equals(f.Trim(), "inbox", StringComparison.OrdinalIgnoreCase));
         var hasAll = folders.Any(f => string.Equals(f.Trim(), "all", StringComparison.OrdinalIgnoreCase));
         return hasInbox && hasAll;
@@ -91,7 +91,7 @@ public static partial class ImapScanner
 
         var rawResult = await ScanFoldersAsync(
             account.Name,
-            account.Folders ?? ["INBOX"],
+            account.EffectiveFolders,
             async (configuredFolder, ct) =>
             {
                 if (!client.IsConnected)
@@ -232,7 +232,7 @@ public static partial class ImapScanner
             ct.ThrowIfCancellationRequested();
 
             var account = accounts[index];
-            var folders = account.Folders ?? ["INBOX"];
+            var folders = account.EffectiveFolders;
             var accountErrors = new List<ScanError>();
             var trackingReporter = new ForwardingScanReporter(innerReporter, (accountName, folderName, ex) =>
             {
@@ -408,9 +408,7 @@ public static partial class ImapScanner
 
             reporter?.ReportStatus(accountName, reportFolder, "searching");
             var matched = await searchUidsAsync(1, stored.FirstUid - 1, cancellationToken);
-            // Filter client-side because IMAP UID range responses can include out-of-range edge UIDs.
-            var olderUids = matched
-                .Where(uid => uid > 0 && uid < stored.FirstUid)
+            var olderUids = UidRange.Filter(matched, 1, stored.FirstUid - 1)
                 .Distinct()
                 .OrderByDescending(uid => uid)
                 .ToList();
@@ -457,8 +455,7 @@ public static partial class ImapScanner
         {
             reporter?.ReportStatus(accountName, reportFolder, "searching");
             var matched = await searchUidsAsync(1, uint.MaxValue, cancellationToken);
-            var allUids = matched
-                .Where(uid => uid > 0)
+            var allUids = UidRange.Filter(matched, 1, uint.MaxValue)
                 .Distinct()
                 .OrderBy(uid => uid)
                 .ToList();
@@ -513,9 +510,7 @@ public static partial class ImapScanner
         {
             reporter?.ReportStatus(accountName, reportFolder, "searching");
             var matched = await searchUidsAsync(stored.LastUid + 1, uint.MaxValue, cancellationToken);
-            // Filter client-side because IMAP UID ranges like N:* still return the highest UID when N > max.
-            newUids = matched
-                .Where(uid => uid > stored.LastUid)
+            newUids = UidRange.Filter(matched, stored.LastUid + 1, uint.MaxValue)
                 .Distinct()
                 .OrderBy(uid => uid)
                 .ToList();
@@ -565,8 +560,7 @@ public static partial class ImapScanner
         TextWriter log,
         CancellationToken cancellationToken)
     {
-        var live = (await searchUidsAsync(1, lastUid, cancellationToken))
-            .Where(uid => uid > 0 && uid <= lastUid)
+        var live = UidRange.Filter(await searchUidsAsync(1, lastUid, cancellationToken), 1, lastUid)
             .ToHashSet();
 
         if (live.Count < expectedOldCount)

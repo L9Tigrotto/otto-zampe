@@ -16,14 +16,8 @@ public sealed partial class StateStore
         return columns;
     }
 
-    private bool TableExists(string tableName, SqliteTransaction transaction)
-    {
-        using var existsCmd = _connection.CreateCommand();
-        existsCmd.Transaction = transaction;
-        existsCmd.CommandText = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = $name;";
-        existsCmd.Parameters.AddWithValue("$name", tableName);
-        return existsCmd.ExecuteScalar() is not null;
-    }
+    private bool TableExists(string tableName, SqliteTransaction transaction) =>
+        SqliteHelpers.TableExists(_connection, tableName, transaction);
 
     private const string MessagesUniqueViewSql = """
         DROP VIEW IF EXISTS messages_unique;

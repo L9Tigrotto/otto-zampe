@@ -463,7 +463,7 @@ public sealed partial class StateStore : IDisposable
             pSenderDisplay.Value = string.IsNullOrWhiteSpace(message.FromDisplay) ? DBNull.Value : message.FromDisplay.Trim();
             pSubject.Value = message.Subject ?? "";
             pDate.Value = message.Date is DateTimeOffset dto
-                ? dto.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture)
+                ? Iso.Utc(dto)
                 : DBNull.Value;
             pHasUnsub.Value = !string.IsNullOrWhiteSpace(message.ListUnsubscribe) ? 1 : 0;
             pListId.Value = string.IsNullOrWhiteSpace(message.ListId) ? DBNull.Value : message.ListId.Trim();

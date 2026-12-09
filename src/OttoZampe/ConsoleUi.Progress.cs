@@ -165,7 +165,7 @@ public sealed partial class ConsoleUi
         var rowSpecs = new List<(string Account, string Folder, string RawLabel)>();
         foreach (var account in accounts)
         {
-            var folders = account.Folders ?? ["INBOX"];
+            var folders = account.EffectiveFolders;
             foreach (var folder in folders)
                 rowSpecs.Add((account.Name, folder, $"{TerminalText.SanitizeForTerminal(account.Name)}/{TerminalText.SanitizeForTerminal(folder)}"));
         }
@@ -181,7 +181,7 @@ public sealed partial class ConsoleUi
 
                 foreach (var account in accounts)
                 {
-                    var folders = account.Folders ?? ["INBOX"];
+                    var folders = account.EffectiveFolders;
                     accountFolders[account.Name] = folders.ToList();
                 }
 
