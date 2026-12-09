@@ -380,24 +380,8 @@ public static partial class CliDispatcher
             ui.WriteWarning("--thorough-threads is ignored by this command (applies only to --apply).");
     }
 
-    private static ConsoleUi CreatePlainUi(TextWriter outWriter, TextWriter errWriter, bool verbose)
-    {
-        var outConsole = AnsiConsole.Create(new AnsiConsoleSettings
-        {
-            Ansi = AnsiSupport.No,
-            ColorSystem = ColorSystemSupport.NoColors,
-            Interactive = InteractionSupport.No,
-            Out = new AnsiConsoleOutput(outWriter)
-        });
-        var errConsole = AnsiConsole.Create(new AnsiConsoleSettings
-        {
-            Ansi = AnsiSupport.No,
-            ColorSystem = ColorSystemSupport.NoColors,
-            Interactive = InteractionSupport.No,
-            Out = new AnsiConsoleOutput(errWriter)
-        });
-        return new ConsoleUi(outConsole, errConsole, plain: true, verbose: verbose, plainOut: outWriter, plainErr: errWriter);
-    }
+    private static ConsoleUi CreatePlainUi(TextWriter outWriter, TextWriter errWriter, bool verbose) =>
+        new(ConsoleUi.PlainConsole(outWriter), ConsoleUi.PlainConsole(errWriter), plain: true, verbose: verbose, plainOut: outWriter, plainErr: errWriter);
 
     private static void WarnIfNonDefaultConfig(string configPath, IReadOnlyList<AccountConfig> accounts, ConsoleUi ui)
     {

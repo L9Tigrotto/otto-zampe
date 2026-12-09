@@ -51,12 +51,7 @@ public sealed partial class ConsoleUi
         }
         else
         {
-            var table = new Table
-            {
-                Border = SummaryTableBorder(_out),
-                UseSafeBorder = true,
-                BorderStyle = new Style(Color.Grey)
-            };
+            var table = NewTable();
             table.AddColumn(new TableColumn("Sender"));
             table.AddColumn(new TableColumn("Count").RightAligned());
             table.AddColumn(new TableColumn("Unsub").Centered());
@@ -152,12 +147,7 @@ public sealed partial class ConsoleUi
         }
         else
         {
-            var table = new Table
-            {
-                Border = SummaryTableBorder(_out),
-                UseSafeBorder = true,
-                BorderStyle = new Style(Color.Grey)
-            };
+            var table = NewTable();
             table.AddColumn(new TableColumn("Sender"));
             table.AddColumn(new TableColumn("Count").RightAligned());
             table.AddColumn(new TableColumn("Unsub").Centered());
@@ -207,13 +197,7 @@ public sealed partial class ConsoleUi
 
         if (summary.LabelsSeen.Count > 0)
         {
-            var labelTable = new Table
-            {
-                Title = new TableTitle("[bold]Labels Seen[/]"),
-                Border = SummaryTableBorder(_out),
-                UseSafeBorder = true,
-                BorderStyle = new Style(Color.Grey)
-            };
+            var labelTable = NewTable("[bold]Labels Seen[/]");
             labelTable.AddColumn(new TableColumn("Label"));
             labelTable.AddColumn(new TableColumn("Messages").RightAligned());
 
@@ -258,12 +242,7 @@ public sealed partial class ConsoleUi
         }
         else
         {
-            var table = new Table
-            {
-                Border = SummaryTableBorder(_out),
-                UseSafeBorder = true,
-                BorderStyle = new Style(Color.Grey)
-            };
+            var table = NewTable();
             table.AddColumn(new TableColumn("Sender"));
             table.AddColumn(new TableColumn("Msgs").RightAligned());
             table.AddColumn(new TableColumn("Accts").RightAligned());
@@ -319,12 +298,7 @@ public sealed partial class ConsoleUi
         }
 
         _out.MarkupLine($"[dim]{Markup.Escape(TerminalText.UntrustedCompactHeader)}[/]");
-        var table = new Table
-        {
-            Border = SummaryTableBorder(_out),
-            UseSafeBorder = true,
-            BorderStyle = new Style(Color.Grey)
-        };
+        var table = NewTable();
 
         foreach (var col in result.Columns)
             table.AddColumn(new TableColumn(EscapeMarkup(col)));

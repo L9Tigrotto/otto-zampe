@@ -56,13 +56,7 @@ public sealed partial class ConsoleUi
             ? $"[yellow]{Markup.Escape(modeNote)}[/]"
             : $"[green]{Markup.Escape(modeNote)}[/]");
 
-        var table = new Table
-        {
-            Title = new TableTitle("[bold]Verdict Import Summary[/]"),
-            Border = SummaryTableBorder(_out),
-            UseSafeBorder = true,
-            BorderStyle = new Style(Color.Grey)
-        };
+        var table = NewTable("[bold]Verdict Import Summary[/]");
         table.AddColumn(new TableColumn("Metric"));
         table.AddColumn(new TableColumn("Count").RightAligned());
 
@@ -127,13 +121,7 @@ public sealed partial class ConsoleUi
             }
             else
             {
-                var table = new Table
-                {
-                    Title = new TableTitle($"[bold]{EscapeMarkup(acc.Account)}[/] [dim]({EscapeMarkup(acc.AllFolder)})[/]"),
-                    Border = SummaryTableBorder(_out),
-                    UseSafeBorder = true,
-                    BorderStyle = new Style(Color.Grey)
-                };
+                var table = NewTable($"[bold]{EscapeMarkup(acc.Account)}[/] [dim]({EscapeMarkup(acc.AllFolder)})[/]");
                 table.AddColumn(new TableColumn("Sender"));
                 table.AddColumn(new TableColumn("Eligible").RightAligned());
                 table.AddColumn(new TableColumn("Total").RightAligned());
@@ -146,7 +134,7 @@ public sealed partial class ConsoleUi
                         : EscapeMarkup(s.Sender);
                     // One subject on one line keeps tall senders from stretching the table.
                     var samples = s.SampleSubjects.Count > 0
-                        ? EscapeMarkup(TerminalText.Truncate(s.SampleSubjects[0], 60))
+                        ? EscapeMarkup(TerminalText.Truncate(s.SampleSubjects[0], DefaultMaxSubjectLength))
                         : "[dim]-[/]";
                     table.AddRow(
                         new Markup(senderMarkup),
@@ -164,13 +152,7 @@ public sealed partial class ConsoleUi
 
             if (acc.SkippedSenders.Count > 0)
             {
-                var skippedTable = new Table
-                {
-                    Title = new TableTitle($"[yellow]Skipped senders ({EscapeMarkup(acc.Account)})[/]"),
-                    Border = SummaryTableBorder(_out),
-                    UseSafeBorder = true,
-                    BorderStyle = new Style(Color.Grey)
-                };
+                var skippedTable = NewTable($"[yellow]Skipped senders ({EscapeMarkup(acc.Account)})[/]");
                 skippedTable.AddColumn(new TableColumn("Sender"));
                 skippedTable.AddColumn(new TableColumn("Total").RightAligned());
                 skippedTable.AddColumn(new TableColumn("Reasons"));
@@ -249,13 +231,7 @@ public sealed partial class ConsoleUi
         // Account, folder, plan ID and label are in the header panel written before the live progress.
         if (breakdown.Count > 0)
         {
-            var table = new Table
-            {
-                Title = new TableTitle("[bold]Senders to label[/]"),
-                Border = SummaryTableBorder(_out),
-                UseSafeBorder = true,
-                BorderStyle = new Style(Color.Grey)
-            };
+            var table = NewTable("[bold]Senders to label[/]");
             table.AddColumn(new TableColumn("Sender"));
             table.AddColumn(new TableColumn("Messages").RightAligned());
             foreach (var row in breakdown)
@@ -312,13 +288,7 @@ public sealed partial class ConsoleUi
             _out.MarkupLine("[yellow]Note:[/]    UIDVALIDITY changed; messages located via X-GM-MSGID.");
         if (breakdown.Count > 0)
         {
-            var table = new Table
-            {
-                Title = new TableTitle("[bold]Senders to undo[/]"),
-                Border = SummaryTableBorder(_out),
-                UseSafeBorder = true,
-                BorderStyle = new Style(Color.Grey)
-            };
+            var table = NewTable("[bold]Senders to undo[/]");
             table.AddColumn(new TableColumn("Sender"));
             table.AddColumn(new TableColumn("Messages").RightAligned());
             foreach (var row in breakdown)

@@ -83,6 +83,14 @@ public sealed partial class ConsoleUi
         return false;
     }
 
+    internal static IAnsiConsole PlainConsole(TextWriter writer) => AnsiConsole.Create(new AnsiConsoleSettings
+    {
+        Ansi = AnsiSupport.No,
+        ColorSystem = ColorSystemSupport.NoColors,
+        Interactive = InteractionSupport.No,
+        Out = new AnsiConsoleOutput(writer)
+    });
+
     public static ConsoleUi CreateDefault(bool plainFlag, bool verbose)
     {
         var noColor = Environment.GetEnvironmentVariable("NO_COLOR");
@@ -90,36 +98,14 @@ public sealed partial class ConsoleUi
         var redirected = Console.IsOutputRedirected;
 
         var prePlain = ShouldUsePlainOutput(plainFlag, redirected, noColor, term);
-        var outSettings = prePlain
-            ? new AnsiConsoleSettings
-            {
-                Ansi = AnsiSupport.No,
-                ColorSystem = ColorSystemSupport.NoColors,
-                Interactive = InteractionSupport.No,
-                Out = new AnsiConsoleOutput(Console.Out)
-            }
-            : new AnsiConsoleSettings
-            {
-                Out = new AnsiConsoleOutput(Console.Out)
-            };
-
-        var outConsole = AnsiConsole.Create(outSettings);
+        var outConsole = prePlain
+            ? PlainConsole(Console.Out)
+            : AnsiConsole.Create(new AnsiConsoleSettings { Out = new AnsiConsoleOutput(Console.Out) });
         var plain = prePlain || !outConsole.Profile.Capabilities.Interactive || !outConsole.Profile.Capabilities.Ansi;
 
-        var errSettings = plain
-            ? new AnsiConsoleSettings
-            {
-                Ansi = AnsiSupport.No,
-                ColorSystem = ColorSystemSupport.NoColors,
-                Interactive = InteractionSupport.No,
-                Out = new AnsiConsoleOutput(Console.Error)
-            }
-            : new AnsiConsoleSettings
-            {
-                Out = new AnsiConsoleOutput(Console.Error)
-            };
-
-        var errConsole = AnsiConsole.Create(errSettings);
+        var errConsole = plain
+            ? PlainConsole(Console.Error)
+            : AnsiConsole.Create(new AnsiConsoleSettings { Out = new AnsiConsoleOutput(Console.Error) });
         return new ConsoleUi(outConsole, errConsole, plain, verbose, Console.Out, Console.Error);
     }
 
@@ -167,6 +153,19 @@ public sealed partial class ConsoleUi
 
     private static TableBorder SummaryTableBorder(IAnsiConsole console) =>
         console.Profile.Capabilities.Unicode ? TableBorder.Rounded : TableBorder.Ascii;
+
+    private Table NewTable(string? titleMarkup = null)
+    {
+        var table = new Table
+        {
+            Border = SummaryTableBorder(_out),
+            UseSafeBorder = true,
+            BorderStyle = new Style(Color.Grey)
+        };
+        if (titleMarkup is not null)
+            table.Title = new TableTitle(titleMarkup);
+        return table;
+    }
 
     public void WriteHeader(IReadOnlyList<AccountConfig> accounts, bool backfill)
     {
@@ -357,12 +356,7 @@ public sealed partial class ConsoleUi
             return;
         }
 
-        var table = new Table
-        {
-            Border = SummaryTableBorder(_out),
-            UseSafeBorder = true,
-            BorderStyle = new Style(Color.Grey)
-        };
+        var table = NewTable();
         table.AddColumn(new TableColumn("Account"));
         table.AddColumn(new TableColumn("Stored").Centered());
 
@@ -400,13 +394,7 @@ public sealed partial class ConsoleUi
 
         foreach (var account in accounts)
         {
-            var table = new Table
-            {
-                Title = new TableTitle($"[bold]{EscapeMarkup(account.Account)}[/]"),
-                Border = SummaryTableBorder(_out),
-                UseSafeBorder = true,
-                BorderStyle = new Style(Color.Grey)
-            };
+            var table = NewTable($"[bold]{EscapeMarkup(account.Account)}[/]");
             table.AddColumn(new TableColumn("Folder"));
             table.AddColumn(new TableColumn("Special-Use"));
             table.AddColumn(new TableColumn("Messages").RightAligned());
@@ -434,6 +422,35 @@ public sealed partial class ConsoleUi
         }
     }
 
+    private static readonly (string Command, string? Options)[] UsageLines =
+    [
+        ("", $"[--config accounts.json] [--account <name>] [--limit {CliOptions.DefaultScanLimit}] [--backfill] [--backfill-size {CliOptions.DefaultBackfillSize}] [--parallel N] [--include-conversations] [--plain] [--verbose]"),
+        ("--list-folders", "[--config accounts.json] [--account <name>] [--parallel N] [--plain] [--verbose]"),
+        ("--summary", $"[--config accounts.json] [--account <name>] [--top {CliOptions.DefaultEvidenceTop}] [--min-count {CliOptions.DefaultSummaryMinCount}] [--unsub-only] [--sort count|recent] [--verdict keep|junk|unsure|mixed|none|agent|human] [--format table|md|json|compact] [--include-conversations] [--plain]"),
+        ("--evidence", $"[--config accounts.json] [--account <name>] [--top {CliOptions.DefaultEvidenceTop}] [--offset 0] [--min-count {CliOptions.DefaultEvidenceMinCount}] [--unverdicted] [--verdict keep|junk|unsure|mixed|none] [--format compact|json|table] [--plain]"),
+        ("--schema", null),
+        ("--query \"SELECT ...\"", $"[--config accounts.json] [--rows {CliOptions.DefaultQueryRows}] [--format compact|json|table] [--plain]"),
+        ("--set-verdict <sender_address> <keep|junk|unsure|mixed>", "[--note \"text\"] [--force] [--config accounts.json] [--plain]"),
+        ("--import-verdicts <file.csv>", "[--dry-run] [--approve] [--overwrite-human] [--force] [--config accounts.json] [--plain]"),
+        ("--plan", "[--account <name>] [--min-age-days 30] [--top N] [--allow-incomplete-backfill] [--format table|compact|json] [--config accounts.json] [--plain]"),
+        ("--apply <plan_id> --account <name>", "[--sender <address>] [--limit N] [--dry-run] [--thorough-threads] [--config accounts.json] [--plain]"),
+        ("--undo <run_id>", "[--account <name>] [--config accounts.json] [--plain]"),
+        ("--agent <command>", "(or OTTOZAMPE_AGENT=1; allows --schema, --query, --summary, --evidence, --help)"),
+        ("--set-password <account>", "[--config accounts.json] [--plain]"),
+        ("--delete-password <account>", "[--plain]"),
+        ("--list-passwords", "[--config accounts.json] [--plain]"),
+        ("--rebind-credentials", "[--config accounts.json] [--plain]"),
+        ("--help | -h", null)
+    ];
+
+    private static readonly string[] UsageNotes =
+    [
+        "--sender applies only to --apply; --approve and --overwrite-human apply only to --import-verdicts; --dry-run applies only to --import-verdicts and --apply.",
+        $"--limit caps newest messages per folder on a first scan (default {CliOptions.DefaultScanLimit}), or caps messages to label in --apply.",
+        "--apply --dry-run still requires an interactive terminal and stored password because it fetches live IMAP metadata.",
+        "--thorough-threads (apply only) checks every candidate thread with its own IMAP search instead of one search for mail newer than the plan; much slower."
+    ];
+
     public void WriteUsage()
     {
         var cmd = CliDispatcher.SelfCommand();
@@ -441,28 +458,15 @@ public sealed partial class ConsoleUi
         {
             _plainOut.WriteLine("otto-zampe - read-only IMAP inbox scanner");
             _plainOut.WriteLine("Usage:");
-            _plainOut.WriteLine($"  {cmd} [--config accounts.json] [--account <name>] [--limit 2000] [--backfill] [--backfill-size 5000] [--parallel N] [--include-conversations] [--plain] [--verbose]");
-            _plainOut.WriteLine($"  {cmd} --list-folders [--config accounts.json] [--account <name>] [--parallel N] [--plain] [--verbose]");
-            _plainOut.WriteLine($"  {cmd} --summary [--config accounts.json] [--account <name>] [--top 30] [--min-count 1] [--unsub-only] [--sort count|recent] [--verdict keep|junk|unsure|mixed|none|agent|human] [--format table|md|json|compact] [--include-conversations] [--plain]");
-            _plainOut.WriteLine($"  {cmd} --evidence [--config accounts.json] [--account <name>] [--top 30] [--offset 0] [--min-count 3] [--unverdicted] [--verdict keep|junk|unsure|mixed|none] [--format compact|json|table] [--plain]");
-            _plainOut.WriteLine($"  {cmd} --schema");
-            _plainOut.WriteLine($"  {cmd} --query \"SELECT ...\" [--config accounts.json] [--rows 200] [--format compact|json|table] [--plain]");
-            _plainOut.WriteLine($"  {cmd} --set-verdict <sender_address> <keep|junk|unsure|mixed> [--note \"text\"] [--force] [--config accounts.json] [--plain]");
-            _plainOut.WriteLine($"  {cmd} --import-verdicts <file.csv> [--dry-run] [--approve] [--overwrite-human] [--force] [--config accounts.json] [--plain]");
-            _plainOut.WriteLine($"  {cmd} --plan [--account <name>] [--min-age-days 30] [--top N] [--allow-incomplete-backfill] [--format table|compact|json] [--config accounts.json] [--plain]");
-            _plainOut.WriteLine($"  {cmd} --apply <plan_id> --account <name> [--sender <address>] [--limit N] [--dry-run] [--thorough-threads] [--config accounts.json] [--plain]");
-            _plainOut.WriteLine($"  {cmd} --undo <run_id> [--account <name>] [--config accounts.json] [--plain]");
-            _plainOut.WriteLine($"  {cmd} --agent <command> (or OTTOZAMPE_AGENT=1; allows --schema, --query, --summary, --evidence, --help)");
-            _plainOut.WriteLine($"  {cmd} --set-password <account> [--config accounts.json] [--plain]");
-            _plainOut.WriteLine($"  {cmd} --delete-password <account> [--plain]");
-            _plainOut.WriteLine($"  {cmd} --list-passwords [--config accounts.json] [--plain]");
-            _plainOut.WriteLine($"  {cmd} --rebind-credentials [--config accounts.json] [--plain]");
-            _plainOut.WriteLine($"  {cmd} --help | -h");
+            foreach (var (command, options) in UsageLines)
+            {
+                var cmdPart = command.Length > 0 ? " " + command : "";
+                var optPart = !string.IsNullOrEmpty(options) ? " " + options : "";
+                _plainOut.WriteLine($"  {cmd}{cmdPart}{optPart}");
+            }
             _plainOut.WriteLine("Notes:");
-            _plainOut.WriteLine("  --sender applies only to --apply; --approve and --overwrite-human apply only to --import-verdicts; --dry-run applies only to --import-verdicts and --apply.");
-            _plainOut.WriteLine("  --limit caps newest messages per folder on a first scan (default 2000), or caps messages to label in --apply.");
-            _plainOut.WriteLine("  --apply --dry-run still requires an interactive terminal and stored password because it fetches live IMAP metadata.");
-            _plainOut.WriteLine("  --thorough-threads (apply only) checks every candidate thread with its own IMAP search instead of one search for mail newer than the plan; much slower.");
+            foreach (var note in UsageNotes)
+                _plainOut.WriteLine($"  {note}");
             return;
         }
 
@@ -470,34 +474,15 @@ public sealed partial class ConsoleUi
         _out.MarkupLine("[bold]otto-zampe[/] [dim]- read-only IMAP inbox scanner[/]");
         _out.WriteLine();
         _out.MarkupLine("[bold]Usage:[/]");
-        void WriteCmd(string command, string? options = null)
+        foreach (var (command, options) in UsageLines)
         {
             _out.MarkupLine($"  {escapedCmd}{(command.Length > 0 ? " " + Markup.Escape(command) : "")}");
             if (!string.IsNullOrEmpty(options))
                 _out.MarkupLine($"      [dim]{Markup.Escape(options)}[/]");
         }
-        WriteCmd("", "[--config accounts.json] [--account <name>] [--limit 2000] [--backfill] [--backfill-size 5000] [--parallel N] [--include-conversations] [--plain] [--verbose]");
-        WriteCmd("--list-folders", "[--config accounts.json] [--account <name>] [--parallel N] [--plain] [--verbose]");
-        WriteCmd("--summary", "[--config accounts.json] [--account <name>] [--top 30] [--min-count 1] [--unsub-only] [--sort count|recent] [--verdict keep|junk|unsure|mixed|none|agent|human] [--format table|md|json|compact] [--include-conversations] [--plain]");
-        WriteCmd("--evidence", "[--config accounts.json] [--account <name>] [--top 30] [--offset 0] [--min-count 3] [--unverdicted] [--verdict keep|junk|unsure|mixed|none] [--format compact|json|table] [--plain]");
-        WriteCmd("--schema");
-        WriteCmd("--query \"SELECT ...\"", "[--config accounts.json] [--rows 200] [--format compact|json|table] [--plain]");
-        WriteCmd("--set-verdict <sender_address> <keep|junk|unsure|mixed>", "[--note \"text\"] [--force] [--config accounts.json] [--plain]");
-        WriteCmd("--import-verdicts <file.csv>", "[--dry-run] [--approve] [--overwrite-human] [--force] [--config accounts.json] [--plain]");
-        WriteCmd("--plan", "[--account <name>] [--min-age-days 30] [--top N] [--allow-incomplete-backfill] [--format table|compact|json] [--config accounts.json] [--plain]");
-        WriteCmd("--apply <plan_id> --account <name>", "[--sender <address>] [--limit N] [--dry-run] [--thorough-threads] [--config accounts.json] [--plain]");
-        WriteCmd("--undo <run_id>", "[--account <name>] [--config accounts.json] [--plain]");
-        WriteCmd("--agent <command>", "(or OTTOZAMPE_AGENT=1; allows --schema, --query, --summary, --evidence, --help)");
-        WriteCmd("--set-password <account>", "[--config accounts.json] [--plain]");
-        WriteCmd("--delete-password <account>", "[--plain]");
-        WriteCmd("--list-passwords", "[--config accounts.json] [--plain]");
-        WriteCmd("--rebind-credentials", "[--config accounts.json] [--plain]");
-        WriteCmd("--help | -h");
         _out.WriteLine();
         _out.MarkupLine("[bold]Notes:[/]");
-        _out.MarkupLine("  [dim]--sender applies only to --apply; --approve and --overwrite-human apply only to --import-verdicts; --dry-run applies only to --import-verdicts and --apply.[/]");
-        _out.MarkupLine("  [dim]--limit caps newest messages per folder on a first scan (default 2000), or caps messages to label in --apply.[/]");
-        _out.MarkupLine("  [dim]--apply --dry-run still requires an interactive terminal and stored password because it fetches live IMAP metadata.[/]");
-        _out.MarkupLine("  [dim]--thorough-threads (apply only) checks every candidate thread with its own IMAP search instead of one search for mail newer than the plan; much slower.[/]");
+        foreach (var note in UsageNotes)
+            _out.MarkupLine($"  [dim]{Markup.Escape(note)}[/]");
     }
 }

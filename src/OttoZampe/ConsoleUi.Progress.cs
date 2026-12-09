@@ -205,6 +205,23 @@ public sealed partial class ConsoleUi
                 new FixedElapsedColumn(layout.ElapsedWidth),
                 new FixedStatusColumn(layout.StatusWidth));
 
+    private static void StartIfNeeded(ProgressTask task)
+    {
+        if (!task.IsStarted)
+            task.StartTask();
+    }
+
+    private static void SetCount(ProgressTask task, int done, int total, string status)
+    {
+        task.Tag = new ProgressTaskState(done, total, HasCount: true, Failed: false, ProgressStatusKind.Working, status);
+        if (total > 0)
+        {
+            task.IsIndeterminate = false;
+            task.MaxValue = total;
+            task.Value = Math.Min(done, total);
+        }
+    }
+
     private static ProgressTask AddWaitingTask(ProgressContext ctx, string rawLabel, ProgressLayout layout)
     {
         var task = ctx.AddTask(Markup.Escape(FormatProgressLabel(rawLabel, layout.LabelWidth)), autoStart: false, maxValue: 1);
@@ -278,15 +295,7 @@ public sealed partial class ConsoleUi
         });
 
         public void Count(string step, int done, int total, string status) => Update(step, task =>
-        {
-            task.Tag = new ProgressTaskState(done, total, HasCount: true, Failed: false, ProgressStatusKind.Working, NormalizeWorkingStatus(status));
-            if (total > 0)
-            {
-                task.IsIndeterminate = false;
-                task.MaxValue = total;
-                task.Value = Math.Min(done, total);
-            }
-        });
+            SetCount(task, done, total, NormalizeWorkingStatus(status)));
 
         public void Done(string step, string? status = null, bool skipped = false) => Update(step, task =>
         {
@@ -314,8 +323,7 @@ public sealed partial class ConsoleUi
             {
                 if (_tasks is null || !_tasks.TryGetValue(step, out var task) || task.StopTime is not null)
                     return;
-                if (!task.IsStarted)
-                    task.StartTask();
+                StartIfNeeded(task);
                 apply(task);
             }
         }
@@ -479,8 +487,7 @@ public sealed partial class ConsoleUi
                 if (targetFolder is null || !tasks.TryGetValue((account, targetFolder), out var task))
                     return;
 
-                if (!task.IsStarted)
-                    task.StartTask();
+                StartIfNeeded(task);
 
                 var prev = task.Tag as ProgressTaskState ?? new ProgressTaskState();
                 task.Tag = prev with
@@ -498,23 +505,8 @@ public sealed partial class ConsoleUi
                 if (!tasks.TryGetValue((account, folder), out var task))
                     return;
 
-                if (!task.IsStarted)
-                    task.StartTask();
-
-                task.Tag = new ProgressTaskState(
-                    Done: done,
-                    Total: total,
-                    HasCount: true,
-                    Failed: false,
-                    StatusKind: ProgressStatusKind.Working,
-                    StatusText: "fetching");
-
-                if (total > 0)
-                {
-                    task.IsIndeterminate = false;
-                    task.MaxValue = total;
-                    task.Value = Math.Min(done, total);
-                }
+                StartIfNeeded(task);
+                SetCount(task, done, total, "fetching");
             }
         }
 
@@ -525,8 +517,7 @@ public sealed partial class ConsoleUi
                 if (!tasks.TryGetValue((account, folder), out var task))
                     return;
 
-                if (!task.IsStarted)
-                    task.StartTask();
+                StartIfNeeded(task);
 
                 var prev = task.Tag as ProgressTaskState ?? new ProgressTaskState();
                 var fetchedMessages = prev.HasCount && prev.Total > 0;
