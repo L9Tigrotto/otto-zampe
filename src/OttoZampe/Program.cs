@@ -8,7 +8,7 @@ CliDispatcher.ConfigureConsoleEncoding();
 // Only the real entry point may construct the Windows store; RunAsync never falls back to it.
 return await CliDispatcher.RunAsync(args, credentialStore: new WindowsCredentialStore());
 
-public static class CliDispatcher
+public static partial class CliDispatcher
 {
     public const int AgentBlockedExitCode = 2;
 
@@ -172,732 +172,812 @@ public static class CliDispatcher
 
         WarnIgnoredCommandFlags(cli, ui);
 
-        if (cli.Schema)
-        {
-            outWriter.WriteLine(DatabaseQuery.RenderSchema());
-            return 0;
-        }
-
-        string ResolveDbPath() => agentMode
-            ? ConfigLoader.ResolveAgentStatePath(envLookup, defaultAgentDir)
-            : ConfigLoader.ResolveOutputPaths(cli.ConfigPath).StatePath;
-
-        if (cli.Summary)
-        {
-            var summaryStatePath = ResolveDbPath();
-            if (!TryRequireDatabase(summaryStatePath, msg => ui.WriteError(msg)))
-                return 1;
-
-            try
-            {
-                var summaryOptions = new SummaryOptions(
-                    AccountFilter: cli.AccountFilter,
-                    Top: cli.Top,
-                    MinCount: cli.MinCount,
-                    UnsubOnly: cli.UnsubOnly,
-                    Sort: cli.Sort,
-                    IncludeConversations: cli.IncludeConversations,
-                    VerdictFilter: cli.VerdictFilter);
-                var summaryResult = DatabaseQuery.LoadSummary(summaryStatePath, summaryOptions);
-                var format = cli.Format ?? (agentMode ? "compact" : "table");
-                switch (format)
-                {
-                    case "compact":
-                        outWriter.Write(DatabaseQuery.FormatSummaryCompact(summaryResult));
-                        break;
-                    case "json":
-                        outWriter.WriteLine(DatabaseQuery.FormatSummaryJson(summaryResult));
-                        break;
-                    case "md":
-                        outWriter.Write(DatabaseQuery.FormatSummaryMarkdown(summaryResult));
-                        break;
-                    default:
-                        ui.WriteDatabaseSummaryTable(summaryResult);
-                        break;
-                }
-                return 0;
-            }
-            catch (SqliteException ex)
-            {
-                errWriter.WriteLine(ex.Message);
-                return 1;
-            }
-            catch (Exception ex)
-            {
-                ui.WriteError(ex.Message, ex);
-                return 1;
-            }
-        }
-
-        if (cli.Evidence)
-        {
-            var evidenceStatePath = ResolveDbPath();
-            if (!TryRequireDatabase(evidenceStatePath, msg => ui.WriteError(msg)))
-                return 1;
-
-            try
-            {
-                var evidenceOptions = new EvidenceOptions(
-                    AccountFilter: cli.AccountFilter,
-                    Top: cli.Top,
-                    Offset: cli.Offset,
-                    MinCount: cli.MinCountSpecified ? cli.MinCount : CliOptions.DefaultEvidenceMinCount,
-                    Unverdicted: cli.Unverdicted,
-                    VerdictFilter: cli.VerdictFilter);
-                var evidenceResult = DatabaseQuery.LoadEvidence(evidenceStatePath, evidenceOptions);
-                var format = cli.Format ?? "compact";
-                switch (format)
-                {
-                    case "json":
-                        outWriter.WriteLine(DatabaseQuery.FormatEvidenceJson(evidenceResult));
-                        break;
-                    case "table":
-                        ui.WriteEvidenceTable(evidenceResult);
-                        break;
-                    default:
-                        outWriter.Write(DatabaseQuery.FormatEvidenceCompact(evidenceResult));
-                        break;
-                }
-                return 0;
-            }
-            catch (SqliteException ex)
-            {
-                errWriter.WriteLine(ex.Message);
-                return 1;
-            }
-            catch (Exception ex)
-            {
-                ui.WriteError(ex.Message, ex);
-                return 1;
-            }
-        }
-
-        if (cli.Query is not null)
-        {
-            var queryStatePath = ResolveDbPath();
-            if (!TryRequireDatabase(queryStatePath, errWriter.WriteLine))
-                return 1;
-
-            try
-            {
-                var queryResult = DatabaseQuery.ExecuteReadOnlyQuery(queryStatePath, cli.Query, cli.Rows);
-                var format = cli.Format ?? "compact";
-                switch (format)
-                {
-                    case "json":
-                        outWriter.WriteLine(DatabaseQuery.FormatQueryJson(queryResult));
-                        if (queryResult.TruncatedByOutputLimit)
-                            errWriter.WriteLine($"truncated at {DatabaseQuery.MaxQueryOutputChars} chars");
-                        else if (queryResult.Truncated)
-                            errWriter.WriteLine($"truncated at {queryResult.RowCap} rows");
-                        break;
-                    case "table":
-                        ui.WriteQueryTable(queryResult);
-                        break;
-                    default:
-                        outWriter.Write(DatabaseQuery.FormatQueryCompact(queryResult));
-                        break;
-                }
-                return 0;
-            }
-            catch (SqliteException ex)
-            {
-                errWriter.WriteLine(ex.Message);
-                return 1;
-            }
-            catch (Exception ex)
-            {
-                errWriter.WriteLine(ex.Message);
-                return 1;
-            }
-        }
-
-        if (cli.SetVerdictAddress is not null)
-        {
-            if (inputRedirected || outputRedirected)
-            {
-                ui.WriteError("Interactive terminal required for --set-verdict (stdin and stdout must not be redirected).");
-                return 1;
-            }
-
-            var verdictStatePath = ResolveDbPath();
-            if (!TryRequireDatabase(verdictStatePath, msg => ui.WriteError(msg)))
-                return 1;
-
-            try
-            {
-                using var verdictStore = OpenStore(verdictStatePath, ui.WriteInfo);
-
-                var (normalizedAddress, normalizedVerdict) = verdictStore.ValidateSetVerdict(
-                    cli.SetVerdictAddress,
-                    cli.SetVerdictValue ?? "",
-                    force: cli.Force,
-                    allowForceHint: true);
-
-                if (string.Equals(normalizedVerdict, "junk", StringComparison.Ordinal))
-                {
-                    ui.WriteJunkApprovalPreview([normalizedAddress]);
-                    if (!ConfirmTyped(ui, inReader, "APPROVE 1"))
-                        return 1;
-                }
-
-                var record = verdictStore.SetVerdict(
-                    normalizedAddress,
-                    normalizedVerdict,
-                    cli.Note,
-                    source: "cli",
-                    force: cli.Force,
-                    allowForceHint: true);
-                var echoNote = record.Note is null ? null : TerminalText.Truncate(record.Note, StateStore.MaxVerdictEchoNoteLength);
-                var noteSuffix = echoNote is null ? "" : $" ({echoNote})";
-                ui.WriteSuccess($"Verdict set: {record.SenderAddress} -> {record.Verdict}{noteSuffix}");
-                return 0;
-            }
-            catch (Exception ex)
-            {
-                ui.WriteError(ex.Message, ex);
-                return 1;
-            }
-        }
-
-        if (cli.ImportVerdictsPath is not null)
-        {
-            if (cli.Approve && (inputRedirected || outputRedirected))
-            {
-                ui.WriteError("Interactive terminal required for --import-verdicts --approve (stdin and stdout must not be redirected).");
-                return 1;
-            }
-
-            var importStatePath = ResolveDbPath();
-            if (!TryRequireDatabase(importStatePath, msg => ui.WriteError(msg)))
-                return 1;
-
-            try
-            {
-                var parsedRows = VerdictImporter.ParseFile(cli.ImportVerdictsPath);
-                using var importStore = OpenStore(importStatePath, ui.WriteInfo);
-
-                IReadOnlyList<string>? confirmedJunk = null;
-                if (cli.Approve && !cli.DryRun)
-                {
-                    var preview = importStore.ImportVerdicts(
-                        parsedRows,
-                        approve: true,
-                        overwriteHuman: cli.OverwriteHuman,
-                        force: cli.Force,
-                        dryRun: true);
-                    var junkToApprove = preview.ApprovedJunkSenders ?? [];
-                    confirmedJunk = junkToApprove;
-                    if (junkToApprove.Count > 0)
-                    {
-                        ui.WriteJunkApprovalPreview(junkToApprove);
-                        if (!ConfirmTyped(ui, inReader, $"APPROVE {junkToApprove.Count}"))
-                            return 1;
-                    }
-                }
-
-                var result = importStore.ImportVerdicts(
-                    parsedRows,
-                    approve: cli.Approve,
-                    overwriteHuman: cli.OverwriteHuman,
-                    force: cli.Force,
-                    dryRun: cli.DryRun,
-                    confirmedJunkSenders: confirmedJunk);
-                ui.WriteVerdictImportSummary(result);
-                return 0;
-            }
-            catch (Exception ex)
-            {
-                ui.WriteError(ex.Message, ex);
-                return 1;
-            }
-        }
-
-        if (cli.Plan)
-        {
-            var planStatePath = ResolveDbPath();
-            if (!TryRequireDatabase(planStatePath, msg => ui.WriteError(msg)))
-                return 1;
-
-            try
-            {
-                var policyPath = CleanupPolicy.ResolvePolicyPath(cli.ConfigPath);
-                var policy = CleanupPolicy.LoadOrDefault(policyPath);
-                var ownerMap = CleanupPlanner.TryLoadOwnerAddressesFromConfig(cli.ConfigPath);
-                var planSchemaLog = new StringWriter();
-                var planOptions = new PlanOptions(
-                    AccountFilter: cli.AccountFilter,
-                    MinAgeDays: cli.MinAgeDays,
-                    Top: cli.TopSpecified ? cli.Top : null,
-                    AllowIncompleteBackfill: cli.AllowIncompleteBackfill,
-                    ConfigPath: cli.ConfigPath);
-
-                var format = cli.Format ?? "table";
-                // Live steps only for the table view: compact/json share stdout and must stay machine-readable.
-                using var planSteps = format == "table" ? ui.CreateCleanupProgress() : null;
-                var planResult = CleanupPlanner.CreatePlan(
-                    planStatePath,
-                    policy,
-                    planOptions,
-                    nowUtc: nowUtc,
-                    ownerAddressesByAccount: ownerMap,
-                    migrationLog: planSchemaLog,
-                    progress: planSteps);
-
-                FlushMigrationNotice(planSchemaLog, ui.WriteWarning);
-
-                if (cli.AccountFilter is not null && planResult.Accounts.Count == 0)
-                {
-                    ui.WriteError($"Account '{cli.AccountFilter}' has no scanned messages in state.db.");
-                    return 1;
-                }
-
-                switch (format)
-                {
-                    case "compact":
-                        outWriter.Write(CleanupPlanner.FormatPlanCompact(planResult));
-                        break;
-                    case "json":
-                        outWriter.WriteLine(CleanupPlanner.FormatPlanJson(planResult));
-                        break;
-                    default:
-                        ui.WritePlanTable(planResult);
-                        if (planResult.PlanId is not null)
-                        {
-                            foreach (var eligible in planResult.Accounts.Where(a => !a.Refused && a.TotalEligibleMessages > 0))
-                            {
-                                var quotedPlanAccount = TerminalText.SanitizeForTerminal(eligible.Account);
-                                ui.WriteCommandHint("Next (dry run):", $"{SelfCommand()} --apply {planResult.PlanId} --account \"{quotedPlanAccount}\" --dry-run");
-                            }
-                        }
-                        break;
-                }
-
-                return planResult.AllAccountsRefused ? 1 : 0;
-            }
-            catch (Exception ex)
-            {
-                ui.WriteError(ex.Message, ex);
-                return 1;
-            }
-        }
-
-        var resolver = new PasswordResolver(
-            credentialStore ?? throw new InvalidOperationException("No credential store configured; only the program entry point supplies the Windows store."),
-            envLookup);
-
-        if (cli.ApplyPlanId is not null)
-        {
-            if (inputRedirected || outputRedirected)
-            {
-                ui.WriteError("Interactive terminal required for --apply (stdin and stdout must not be redirected).");
-                return 1;
-            }
-
-            var applyStatePath = ResolveDbPath();
-            if (!TryRequireDatabase(applyStatePath, msg => ui.WriteError(msg)))
-                return 1;
-
-            if (!TryLoadAccounts(cli.ConfigPath, ui, out var applyAccounts))
-                return 1;
-
-            var matchedAccount = FindAccount(applyAccounts, cli.AccountFilter!);
-            if (matchedAccount is null)
-            {
-                ui.WriteError($"Account '{cli.AccountFilter}' not found in '{cli.ConfigPath}'.");
-                return 1;
-            }
-
-            if (!TryResolvePassword(resolver, matchedAccount, ui, out var applyPassword))
-                return 1;
-
-            using var applyCts = new CancellationTokenSource();
-            using var applyCancelScope = RegisterCancel(applyCts);
-            var applyClock = Stopwatch.StartNew();
-            string? startedRunId = null;
-            var quotedAccount = TerminalText.SanitizeForTerminal(matchedAccount.Name);
-            string FormatUndoCommand(string runId) => $"{SelfCommand()} --undo {runId} --account \"{quotedAccount}\"";
-
-            try
-            {
-                // Declared inside try so it stops (disposes) before a catch block writes the error or cancel line.
-                using var applySteps = ui.CreateCleanupProgress();
-                var applyPolicy = CleanupPolicy.LoadOrDefault(CleanupPolicy.ResolvePolicyPath(cli.ConfigPath));
-                using var applyStore = OpenStore(applyStatePath, ui.WriteInfo);
-
-                await using var labeler = createLabeler(matchedAccount, applyPassword!.Password);
-                var applyOptions = new ApplyOptions(
-                    PlanId: cli.ApplyPlanId,
-                    AccountName: matchedAccount.Name,
-                    SenderFilter: cli.SenderFilter,
-                    Limit: cli.LimitSpecified ? cli.Limit : null,
-                    DryRun: cli.DryRun,
-                    ThoroughThreads: cli.ThoroughThreads);
-
-                string? expectedApplyToken = null;
-                string? typedApplyToken = null;
-                var result = await CleanupRunner.ApplyAsync(
-                    applyStore,
-                    matchedAccount,
-                    labeler,
-                    applyOptions,
-                    onPreview: preview => ui.WriteApplyPreview(preview),
-                    readConfirmation: expectedToken =>
-                    {
-                        applySteps?.Stop();
-                        expectedApplyToken = expectedToken;
-                        ui.WriteConfirmationPrompt(expectedToken);
-                        typedApplyToken = inReader.ReadLine();
-                        return typedApplyToken;
-                    },
-                    nowUtc: nowUtc,
-                    batchDelay: batchDelay,
-                    cancellationToken: applyCts.Token,
-                    currentPolicy: applyPolicy,
-                    onProgress: applySteps is null ? ui.WriteInfo : null,
-                    onNotice: ui.WriteWarning,
-                    reporter: applySteps,
-                    onRunStarted: runId =>
-                    {
-                        startedRunId = runId;
-                        ui.WriteInfo($"Run ID: {runId}");
-                        ui.WriteCommandHint("To undo:", FormatUndoCommand(runId));
-                    });
-
-                if (result.DryRun)
-                {
-                    ui.WriteInfo($"Dry run complete: {result.CandidateCount} message(s) would be labelled '{result.Label}'.");
-                    return 0;
-                }
-
-                if (result.Aborted)
-                {
-                    ui.WriteWarning(FormatAbortMessage(expectedApplyToken, typedApplyToken));
-                    return 1;
-                }
-
-                if (result.LabelledCount == 0)
-                {
-                    ui.WriteInfo("No messages to label.");
-                    return 0;
-                }
-
-                ui.WriteApplyResult(result, applyClock.Elapsed);
-                ui.WriteCommandHint("To undo:", FormatUndoCommand(result.RunId!));
-                return 0;
-            }
-            catch (OperationCanceledException) when (applyCts.IsCancellationRequested)
-            {
-                ui.WriteWarning("Apply cancelled.");
-                if (startedRunId is not null)
-                    ui.WriteCommandHint("To undo:", FormatUndoCommand(startedRunId));
-                return 130;
-            }
-            catch (Exception ex)
-            {
-                ui.WriteError(ImapScanner.FormatImapErrorMessage(matchedAccount.Name, ex), ex);
-                if (startedRunId is not null)
-                    ui.WriteCommandHint("To undo:", FormatUndoCommand(startedRunId));
-                return 1;
-            }
-        }
-
-        if (cli.UndoRunId is not null)
-        {
-            if (inputRedirected || outputRedirected)
-            {
-                ui.WriteError("Interactive terminal required for --undo (stdin and stdout must not be redirected).");
-                return 1;
-            }
-
-            var undoStatePath = ResolveDbPath();
-            if (!TryRequireDatabase(undoStatePath, msg => ui.WriteError(msg)))
-                return 1;
-
-            if (!TryLoadAccounts(cli.ConfigPath, ui, out var undoAccounts))
-                return 1;
-
-            using var undoCts = new CancellationTokenSource();
-            using var undoCancelScope = RegisterCancel(undoCts);
-            var undoClock = Stopwatch.StartNew();
-
-            try
-            {
-                using var undoSteps = ui.CreateCleanupProgress();
-                using var undoStore = OpenStore(undoStatePath, ui.WriteInfo);
-
-                var undoOptions = new UndoOptions(cli.UndoRunId, cli.AccountFilter);
-                string? expectedUndoToken = null;
-                string? typedUndoToken = null;
-                var result = await CleanupRunner.UndoAsync(
-                    undoStore,
-                    undoAccounts,
-                    openLabelerAsync: (account, _) =>
-                    {
-                        var resolved = ResolvePasswordOrThrow(resolver, account, wrapLookupException: false);
-                        return Task.FromResult(createLabeler(account, resolved.Password));
-                    },
-                    undoOptions,
-                    onPreview: preview => ui.WriteUndoPreview(preview),
-                    readConfirmation: expectedToken =>
-                    {
-                        undoSteps?.Stop();
-                        expectedUndoToken = expectedToken;
-                        ui.WriteConfirmationPrompt(expectedToken);
-                        typedUndoToken = inReader.ReadLine();
-                        return typedUndoToken;
-                    },
-                    batchDelay: batchDelay,
-                    cancellationToken: undoCts.Token,
-                    reporter: undoSteps);
-
-                if (result.Accounts.Count == 0)
-                {
-                    ui.WriteInfo($"Run '{result.RunId}' has no applied actions left to undo.");
-                    return 0;
-                }
-
-                if (result.AnyAborted)
-                {
-                    ui.WriteWarning(FormatAbortMessage(expectedUndoToken, typedUndoToken));
-                    return 1;
-                }
-
-                if (result.TotalUndone == 0)
-                {
-                    ui.WriteInfo("Nothing to undo; see skipped reasons above.");
-                    return 0;
-                }
-
-                ui.WriteUndoResult(result, undoClock.Elapsed);
-                return 0;
-            }
-            catch (OperationCanceledException) when (undoCts.IsCancellationRequested)
-            {
-                ui.WriteWarning("Undo cancelled.");
-                return 130;
-            }
-            catch (Exception ex)
-            {
-                var undoAccLabel = cli.AccountFilter ?? (undoAccounts.Count == 1 ? undoAccounts[0].Name : "<account>");
-                ui.WriteError(ImapScanner.FormatImapErrorMessage(undoAccLabel, ex), ex);
-                return 1;
-            }
-        }
-
-        if (cli.SetPasswordAccount is not null)
-        {
-            if (string.IsNullOrWhiteSpace(cli.SetPasswordAccount))
-            {
-                ui.WriteError("Account name cannot be empty.");
-                return 1;
-            }
-
-            if (!resolver.IsStoreAvailable)
-            {
-                var envVar = ConfigLoader.PasswordEnvVarName(cli.SetPasswordAccount);
-                ui.WriteError($"Windows Credential Manager is only available on Windows. Set environment variable {envVar} instead.");
-                return 1;
-            }
-
-            if (!TryLoadAccounts(cli.ConfigPath, ui, out var configuredAccounts))
-                return 1;
-
-            var matched = FindAccount(configuredAccounts, cli.SetPasswordAccount);
-            if (matched is null)
-            {
-                ui.WriteError($"Account '{cli.SetPasswordAccount}' not found in '{cli.ConfigPath}'.");
-                return 1;
-            }
-
-            if (inputRedirected)
-            {
-                ui.WriteError("Interactive terminal required to read password without echo.");
-                return 1;
-            }
-
-            ui.WritePasswordPrompt(matched.Name);
-            var rawPassword = PasswordResolver.ReadPasswordHidden(() => Console.ReadKey(intercept: true), outWriter);
-
-            try
-            {
-                resolver.StorePassword(matched, rawPassword);
-            }
-            catch (Exception ex)
-            {
-                ui.WriteError($"Failed to store credential: {ex.Message}", ex);
-                return 1;
-            }
-
-            ui.WriteSuccess($"Stored credential for '{PasswordResolver.NormalizeAccountName(matched.Name)}' (bound to {PasswordResolver.ComputeBinding(matched)}).");
-            return 0;
-        }
-
-        if (cli.DeletePasswordAccount is not null)
-        {
-            if (string.IsNullOrWhiteSpace(cli.DeletePasswordAccount))
-            {
-                ui.WriteError("Account name cannot be empty.");
-                return 1;
-            }
-
-            if (!resolver.IsStoreAvailable)
-            {
-                ui.WriteError("Windows Credential Manager is only available on Windows.");
-                return 1;
-            }
-
-            if (inputRedirected)
-            {
-                ui.WriteError("Interactive terminal required to delete stored credential.");
-                return 1;
-            }
-
-            try
-            {
-                var normalized = PasswordResolver.NormalizeAccountName(cli.DeletePasswordAccount);
-                var deleted = resolver.DeletePassword(normalized);
-                if (deleted)
-                    ui.WriteSuccess($"Deleted stored credential for '{normalized}'.");
-                else
-                    ui.WriteInfo($"No stored credential found for '{normalized}'.");
-                return 0;
-            }
-            catch (Exception ex)
-            {
-                ui.WriteError($"Failed to delete credential: {ex.Message}", ex);
-                return 1;
-            }
-        }
-
-        if (cli.ListPasswords)
-        {
-            if (!TryLoadAccounts(cli.ConfigPath, ui, out var configuredAccounts))
-                return 1;
-
-            if (!resolver.IsStoreAvailable)
-                ui.WriteWarning("Windows Credential Manager is not available on this OS.");
-
-            try
-            {
-                var entries = configuredAccounts
-                    .Select(account => (account.Name, resolver.HasStoredPassword(account.Name)))
-                    .ToList();
-                ui.WritePasswordList(entries);
-                return 0;
-            }
-            catch (Exception ex)
-            {
-                ui.WriteError($"Failed to query credentials: {ex.Message}", ex);
-                return 1;
-            }
-        }
-
-        if (cli.RebindCredentials)
-        {
-            if (!resolver.IsStoreAvailable)
-            {
-                ui.WriteError("Windows Credential Manager is only available on Windows.");
-                return 1;
-            }
-
-            if (inputRedirected)
-            {
-                ui.WriteError("Interactive terminal required to rebind stored credentials.");
-                return 1;
-            }
-
-            if (!TryLoadAccounts(cli.ConfigPath, ui, out var configuredAccounts))
-                return 1;
-
-            try
-            {
-                var pendingRebinds = new List<(AccountConfig Account, string Normalized, string? OldBinding, string NewBinding)>();
-                foreach (var account in configuredAccounts)
-                {
-                    var normalized = PasswordResolver.NormalizeAccountName(account.Name);
-                    var (hasCredential, storedBinding, targetBinding) = resolver.InspectBinding(account);
-                    if (!hasCredential)
-                    {
-                        ui.WriteInfo($"No stored credential found for '{normalized}'; skipped.");
-                        continue;
-                    }
-                    if (string.Equals(storedBinding, targetBinding, StringComparison.Ordinal))
-                    {
-                        ui.WriteInfo($"Credential for '{normalized}' is already bound to {targetBinding}; unchanged.");
-                        continue;
-                    }
-                    pendingRebinds.Add((account, normalized, storedBinding, targetBinding));
-                }
-
-                if (pendingRebinds.Count == 0)
-                {
-                    ui.WriteInfo("No credentials need rebinding.");
-                    return 0;
-                }
-
-                ui.WriteRebindPreview(pendingRebinds.Select(r => (r.Normalized, r.OldBinding, r.NewBinding)).ToList());
-                var expectedToken = $"REBIND {pendingRebinds.Count.ToString(System.Globalization.CultureInfo.InvariantCulture)}";
-                if (!ConfirmTyped(ui, inReader, expectedToken))
-                    return 1;
-
-                foreach (var (account, normalized, _, _) in pendingRebinds)
-                {
-                    var (_, binding) = resolver.RebindCredential(account);
-                    ui.WriteSuccess($"Rebound credential for '{normalized}' to {binding}.");
-                }
-                return 0;
-            }
-            catch (Exception ex)
-            {
-                ui.WriteError($"Failed to rebind credentials: {ex.Message}", ex);
-                return 1;
-            }
-        }
-
-        if (!TryLoadAccounts(cli.ConfigPath, ui, out var accounts))
+        var ctx = new DispatchContext(
+            cli,
+            outWriter,
+            errWriter,
+            inReader,
+            ui,
+            inputRedirected,
+            outputRedirected,
+            envLookup,
+            defaultAgentDir,
+            agentMode,
+            nowUtc,
+            credentialStore,
+            createLabeler,
+            batchDelay);
+
+        if (cli.Schema) return RunSchema(ctx);
+        if (cli.Summary) return RunSummary(ctx);
+        if (cli.Evidence) return RunEvidence(ctx);
+        if (cli.Query is not null) return RunQuery(ctx);
+        if (cli.SetVerdictAddress is not null) return RunSetVerdict(ctx);
+        if (cli.ImportVerdictsPath is not null) return RunImportVerdicts(ctx);
+        if (cli.Plan) return RunPlan(ctx);
+
+        var resolver = ctx.RequirePasswordResolver();
+
+        if (cli.ApplyPlanId is not null) return await RunApplyAsync(ctx, resolver);
+        if (cli.UndoRunId is not null) return await RunUndoAsync(ctx, resolver);
+        if (cli.SetPasswordAccount is not null) return RunSetPassword(ctx, resolver);
+        if (cli.DeletePasswordAccount is not null) return RunDeletePassword(ctx, resolver);
+        if (cli.ListPasswords) return RunListPasswords(ctx, resolver);
+        if (cli.RebindCredentials) return RunRebindCredentials(ctx, resolver);
+        if (cli.ListFolders) return await RunListFoldersAsync(ctx, resolver);
+        return await RunScanAsync(ctx, resolver);
+    }
+
+    private sealed record DispatchContext(
+        CliOptions Cli,
+        TextWriter OutWriter,
+        TextWriter ErrWriter,
+        TextReader InReader,
+        ConsoleUi Ui,
+        bool InputRedirected,
+        bool OutputRedirected,
+        Func<string, string?> EnvLookup,
+        string? DefaultAgentDir,
+        bool AgentMode,
+        DateTimeOffset NowUtc,
+        ICredentialStore? CredentialStore,
+        Func<AccountConfig, string, IMessageLabeler> CreateLabeler,
+        TimeSpan? BatchDelay)
+    {
+        public string ResolveDbPath() => AgentMode
+            ? ConfigLoader.ResolveAgentStatePath(EnvLookup, DefaultAgentDir)
+            : ConfigLoader.ResolveOutputPaths(Cli.ConfigPath).StatePath;
+
+        public PasswordResolver RequirePasswordResolver() => new(
+            CredentialStore ?? throw new InvalidOperationException("No credential store configured; only the program entry point supplies the Windows store."),
+            EnvLookup);
+    }
+
+    private static int RunSchema(DispatchContext ctx)
+    {
+        ctx.OutWriter.WriteLine(DatabaseQuery.RenderSchema());
+        return 0;
+    }
+
+    private static int RunSummary(DispatchContext ctx)
+    {
+        var cli = ctx.Cli;
+        var summaryStatePath = ctx.ResolveDbPath();
+        if (!TryRequireDatabase(summaryStatePath, msg => ctx.Ui.WriteError(msg)))
             return 1;
 
-        if (cli.AccountFilter is not null)
+        try
         {
-            var matched = FindAccount(accounts, cli.AccountFilter);
+            var summaryOptions = new SummaryOptions(
+                AccountFilter: cli.AccountFilter,
+                Top: cli.Top,
+                MinCount: cli.MinCount,
+                UnsubOnly: cli.UnsubOnly,
+                Sort: cli.Sort,
+                IncludeConversations: cli.IncludeConversations,
+                VerdictFilter: cli.VerdictFilter);
+            var summaryResult = DatabaseQuery.LoadSummary(summaryStatePath, summaryOptions);
+            var format = cli.Format ?? (ctx.AgentMode ? "compact" : "table");
+            switch (format)
+            {
+                case "compact":
+                    ctx.OutWriter.Write(DatabaseQuery.FormatSummaryCompact(summaryResult));
+                    break;
+                case "json":
+                    ctx.OutWriter.WriteLine(DatabaseQuery.FormatSummaryJson(summaryResult));
+                    break;
+                case "md":
+                    ctx.OutWriter.Write(DatabaseQuery.FormatSummaryMarkdown(summaryResult));
+                    break;
+                default:
+                    ctx.Ui.WriteDatabaseSummaryTable(summaryResult);
+                    break;
+            }
+            return 0;
+        }
+        catch (SqliteException ex)
+        {
+            ctx.ErrWriter.WriteLine(ex.Message);
+            return 1;
+        }
+        catch (Exception ex)
+        {
+            ctx.Ui.WriteError(ex.Message, ex);
+            return 1;
+        }
+    }
+
+    private static int RunEvidence(DispatchContext ctx)
+    {
+        var cli = ctx.Cli;
+        var evidenceStatePath = ctx.ResolveDbPath();
+        if (!TryRequireDatabase(evidenceStatePath, msg => ctx.Ui.WriteError(msg)))
+            return 1;
+
+        try
+        {
+            var evidenceOptions = new EvidenceOptions(
+                AccountFilter: cli.AccountFilter,
+                Top: cli.Top,
+                Offset: cli.Offset,
+                MinCount: cli.MinCountSpecified ? cli.MinCount : CliOptions.DefaultEvidenceMinCount,
+                Unverdicted: cli.Unverdicted,
+                VerdictFilter: cli.VerdictFilter);
+            var evidenceResult = DatabaseQuery.LoadEvidence(evidenceStatePath, evidenceOptions);
+            var format = cli.Format ?? "compact";
+            switch (format)
+            {
+                case "json":
+                    ctx.OutWriter.WriteLine(DatabaseQuery.FormatEvidenceJson(evidenceResult));
+                    break;
+                case "table":
+                    ctx.Ui.WriteEvidenceTable(evidenceResult);
+                    break;
+                default:
+                    ctx.OutWriter.Write(DatabaseQuery.FormatEvidenceCompact(evidenceResult));
+                    break;
+            }
+            return 0;
+        }
+        catch (SqliteException ex)
+        {
+            ctx.ErrWriter.WriteLine(ex.Message);
+            return 1;
+        }
+        catch (Exception ex)
+        {
+            ctx.Ui.WriteError(ex.Message, ex);
+            return 1;
+        }
+    }
+
+    private static int RunQuery(DispatchContext ctx)
+    {
+        var cli = ctx.Cli;
+        var queryStatePath = ctx.ResolveDbPath();
+        if (!TryRequireDatabase(queryStatePath, ctx.ErrWriter.WriteLine))
+            return 1;
+
+        try
+        {
+            var queryResult = DatabaseQuery.ExecuteReadOnlyQuery(queryStatePath, cli.Query!, cli.Rows);
+            var format = cli.Format ?? "compact";
+            switch (format)
+            {
+                case "json":
+                    ctx.OutWriter.WriteLine(DatabaseQuery.FormatQueryJson(queryResult));
+                    if (queryResult.TruncatedByOutputLimit)
+                        ctx.ErrWriter.WriteLine($"truncated at {DatabaseQuery.MaxQueryOutputChars} chars");
+                    else if (queryResult.Truncated)
+                        ctx.ErrWriter.WriteLine($"truncated at {queryResult.RowCap} rows");
+                    break;
+                case "table":
+                    ctx.Ui.WriteQueryTable(queryResult);
+                    break;
+                default:
+                    ctx.OutWriter.Write(DatabaseQuery.FormatQueryCompact(queryResult));
+                    break;
+            }
+            return 0;
+        }
+        catch (SqliteException ex)
+        {
+            ctx.ErrWriter.WriteLine(ex.Message);
+            return 1;
+        }
+        catch (Exception ex)
+        {
+            ctx.ErrWriter.WriteLine(ex.Message);
+            return 1;
+        }
+    }
+
+    private static int RunSetVerdict(DispatchContext ctx)
+    {
+        var cli = ctx.Cli;
+        if (ctx.InputRedirected || ctx.OutputRedirected)
+        {
+            ctx.Ui.WriteError("Interactive terminal required for --set-verdict (stdin and stdout must not be redirected).");
+            return 1;
+        }
+
+        var verdictStatePath = ctx.ResolveDbPath();
+        if (!TryRequireDatabase(verdictStatePath, msg => ctx.Ui.WriteError(msg)))
+            return 1;
+
+        try
+        {
+            using var verdictStore = OpenStore(verdictStatePath, ctx.Ui.WriteInfo);
+
+            var (normalizedAddress, normalizedVerdict) = verdictStore.ValidateSetVerdict(
+                cli.SetVerdictAddress!,
+                cli.SetVerdictValue ?? "",
+                force: cli.Force,
+                allowForceHint: true);
+
+            if (string.Equals(normalizedVerdict, "junk", StringComparison.Ordinal))
+            {
+                ctx.Ui.WriteJunkApprovalPreview([normalizedAddress]);
+                if (!ConfirmTyped(ctx.Ui, ctx.InReader, "APPROVE 1"))
+                    return 1;
+            }
+
+            var record = verdictStore.SetVerdict(
+                normalizedAddress,
+                normalizedVerdict,
+                cli.Note,
+                source: "cli",
+                force: cli.Force,
+                allowForceHint: true);
+            var echoNote = record.Note is null ? null : TerminalText.Truncate(record.Note, StateStore.MaxVerdictEchoNoteLength);
+            var noteSuffix = echoNote is null ? "" : $" ({echoNote})";
+            ctx.Ui.WriteSuccess($"Verdict set: {record.SenderAddress} -> {record.Verdict}{noteSuffix}");
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            ctx.Ui.WriteError(ex.Message, ex);
+            return 1;
+        }
+    }
+
+    private static int RunImportVerdicts(DispatchContext ctx)
+    {
+        var cli = ctx.Cli;
+        if (cli.Approve && (ctx.InputRedirected || ctx.OutputRedirected))
+        {
+            ctx.Ui.WriteError("Interactive terminal required for --import-verdicts --approve (stdin and stdout must not be redirected).");
+            return 1;
+        }
+
+        var importStatePath = ctx.ResolveDbPath();
+        if (!TryRequireDatabase(importStatePath, msg => ctx.Ui.WriteError(msg)))
+            return 1;
+
+        try
+        {
+            var parsedRows = VerdictImporter.ParseFile(cli.ImportVerdictsPath!);
+            using var importStore = OpenStore(importStatePath, ctx.Ui.WriteInfo);
+
+            IReadOnlyList<string>? confirmedJunk = null;
+            if (cli.Approve && !cli.DryRun)
+            {
+                var preview = importStore.ImportVerdicts(
+                    parsedRows,
+                    approve: true,
+                    overwriteHuman: cli.OverwriteHuman,
+                    force: cli.Force,
+                    dryRun: true);
+                var junkToApprove = preview.ApprovedJunkSenders ?? [];
+                confirmedJunk = junkToApprove;
+                if (junkToApprove.Count > 0)
+                {
+                    ctx.Ui.WriteJunkApprovalPreview(junkToApprove);
+                    if (!ConfirmTyped(ctx.Ui, ctx.InReader, $"APPROVE {junkToApprove.Count}"))
+                        return 1;
+                }
+            }
+
+            var result = importStore.ImportVerdicts(
+                parsedRows,
+                approve: cli.Approve,
+                overwriteHuman: cli.OverwriteHuman,
+                force: cli.Force,
+                dryRun: cli.DryRun,
+                confirmedJunkSenders: confirmedJunk);
+            ctx.Ui.WriteVerdictImportSummary(result);
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            ctx.Ui.WriteError(ex.Message, ex);
+            return 1;
+        }
+    }
+
+    private static int RunPlan(DispatchContext ctx)
+    {
+        var cli = ctx.Cli;
+        var planStatePath = ctx.ResolveDbPath();
+        if (!TryRequireDatabase(planStatePath, msg => ctx.Ui.WriteError(msg)))
+            return 1;
+
+        try
+        {
+            var policyPath = CleanupPolicy.ResolvePolicyPath(cli.ConfigPath);
+            var policy = CleanupPolicy.LoadOrDefault(policyPath);
+            var ownerMap = CleanupPlanner.TryLoadOwnerAddressesFromConfig(cli.ConfigPath);
+            var planSchemaLog = new StringWriter();
+            var planOptions = new PlanOptions(
+                AccountFilter: cli.AccountFilter,
+                MinAgeDays: cli.MinAgeDays,
+                Top: cli.TopSpecified ? cli.Top : null,
+                AllowIncompleteBackfill: cli.AllowIncompleteBackfill,
+                ConfigPath: cli.ConfigPath);
+
+            var format = cli.Format ?? "table";
+            // Live steps only for the table view: compact/json share stdout and must stay machine-readable.
+            using var planSteps = format == "table" ? ctx.Ui.CreateCleanupProgress() : null;
+            var planResult = CleanupPlanner.CreatePlan(
+                planStatePath,
+                policy,
+                planOptions,
+                nowUtc: ctx.NowUtc,
+                ownerAddressesByAccount: ownerMap,
+                migrationLog: planSchemaLog,
+                progress: planSteps);
+
+            FlushMigrationNotice(planSchemaLog, ctx.Ui.WriteWarning);
+
+            if (cli.AccountFilter is not null && planResult.Accounts.Count == 0)
+            {
+                ctx.Ui.WriteError($"Account '{cli.AccountFilter}' has no scanned messages in state.db.");
+                return 1;
+            }
+
+            switch (format)
+            {
+                case "compact":
+                    ctx.OutWriter.Write(CleanupPlanner.FormatPlanCompact(planResult));
+                    break;
+                case "json":
+                    ctx.OutWriter.WriteLine(CleanupPlanner.FormatPlanJson(planResult));
+                    break;
+                default:
+                    ctx.Ui.WritePlanTable(planResult);
+                    if (planResult.PlanId is not null)
+                    {
+                        foreach (var eligible in planResult.Accounts.Where(a => !a.Refused && a.TotalEligibleMessages > 0))
+                        {
+                            var quotedPlanAccount = TerminalText.SanitizeForTerminal(eligible.Account);
+                            ctx.Ui.WriteCommandHint("Next (dry run):", $"{SelfCommand()} --apply {planResult.PlanId} --account \"{quotedPlanAccount}\" --dry-run");
+                        }
+                    }
+                    break;
+            }
+
+            return planResult.AllAccountsRefused ? 1 : 0;
+        }
+        catch (Exception ex)
+        {
+            ctx.Ui.WriteError(ex.Message, ex);
+            return 1;
+        }
+    }
+
+    private static async Task<int> RunApplyAsync(DispatchContext ctx, PasswordResolver resolver)
+    {
+        var cli = ctx.Cli;
+        if (ctx.InputRedirected || ctx.OutputRedirected)
+        {
+            ctx.Ui.WriteError("Interactive terminal required for --apply (stdin and stdout must not be redirected).");
+            return 1;
+        }
+
+        var applyStatePath = ctx.ResolveDbPath();
+        if (!TryRequireDatabase(applyStatePath, msg => ctx.Ui.WriteError(msg)))
+            return 1;
+
+        if (!TryLoadAccounts(cli.ConfigPath, ctx.Ui, out var applyAccounts))
+            return 1;
+
+        var matchedAccount = FindAccount(applyAccounts, cli.AccountFilter!);
+        if (matchedAccount is null)
+        {
+            ctx.Ui.WriteError($"Account '{cli.AccountFilter}' not found in '{cli.ConfigPath}'.");
+            return 1;
+        }
+
+        if (!TryResolvePassword(resolver, matchedAccount, ctx.Ui, out var applyPassword))
+            return 1;
+
+        using var applyCts = new CancellationTokenSource();
+        using var applyCancelScope = RegisterCancel(applyCts);
+        var applyClock = Stopwatch.StartNew();
+        string? startedRunId = null;
+        var quotedAccount = TerminalText.SanitizeForTerminal(matchedAccount.Name);
+        string FormatUndoCommand(string runId) => $"{SelfCommand()} --undo {runId} --account \"{quotedAccount}\"";
+
+        try
+        {
+            // Declared inside try so it stops (disposes) before a catch block writes the error or cancel line.
+            using var applySteps = ctx.Ui.CreateCleanupProgress();
+            var applyPolicy = CleanupPolicy.LoadOrDefault(CleanupPolicy.ResolvePolicyPath(cli.ConfigPath));
+            using var applyStore = OpenStore(applyStatePath, ctx.Ui.WriteInfo);
+
+            await using var labeler = ctx.CreateLabeler(matchedAccount, applyPassword!.Password);
+            var applyOptions = new ApplyOptions(
+                PlanId: cli.ApplyPlanId!,
+                AccountName: matchedAccount.Name,
+                SenderFilter: cli.SenderFilter,
+                Limit: cli.LimitSpecified ? cli.Limit : null,
+                DryRun: cli.DryRun,
+                ThoroughThreads: cli.ThoroughThreads);
+
+            string? expectedApplyToken = null;
+            string? typedApplyToken = null;
+            var result = await CleanupRunner.ApplyAsync(
+                applyStore,
+                matchedAccount,
+                labeler,
+                applyOptions,
+                onPreview: preview => ctx.Ui.WriteApplyPreview(preview),
+                readConfirmation: expectedToken =>
+                {
+                    applySteps?.Stop();
+                    expectedApplyToken = expectedToken;
+                    ctx.Ui.WriteConfirmationPrompt(expectedToken);
+                    typedApplyToken = ctx.InReader.ReadLine();
+                    return typedApplyToken;
+                },
+                nowUtc: ctx.NowUtc,
+                batchDelay: ctx.BatchDelay,
+                cancellationToken: applyCts.Token,
+                currentPolicy: applyPolicy,
+                onProgress: applySteps is null ? ctx.Ui.WriteInfo : null,
+                onNotice: ctx.Ui.WriteWarning,
+                reporter: applySteps,
+                onRunStarted: runId =>
+                {
+                    startedRunId = runId;
+                    ctx.Ui.WriteInfo($"Run ID: {runId}");
+                    ctx.Ui.WriteCommandHint("To undo:", FormatUndoCommand(runId));
+                });
+
+            if (result.DryRun)
+            {
+                ctx.Ui.WriteInfo($"Dry run complete: {result.CandidateCount} message(s) would be labelled '{result.Label}'.");
+                return 0;
+            }
+
+            if (result.Aborted)
+            {
+                ctx.Ui.WriteWarning(FormatAbortMessage(expectedApplyToken, typedApplyToken));
+                return 1;
+            }
+
+            if (result.LabelledCount == 0)
+            {
+                ctx.Ui.WriteInfo("No messages to label.");
+                return 0;
+            }
+
+            ctx.Ui.WriteApplyResult(result, applyClock.Elapsed);
+            ctx.Ui.WriteCommandHint("To undo:", FormatUndoCommand(result.RunId!));
+            return 0;
+        }
+        catch (OperationCanceledException) when (applyCts.IsCancellationRequested)
+        {
+            ctx.Ui.WriteWarning("Apply cancelled.");
+            if (startedRunId is not null)
+                ctx.Ui.WriteCommandHint("To undo:", FormatUndoCommand(startedRunId));
+            return 130;
+        }
+        catch (Exception ex)
+        {
+            ctx.Ui.WriteError(ImapScanner.FormatImapErrorMessage(matchedAccount.Name, ex), ex);
+            if (startedRunId is not null)
+                ctx.Ui.WriteCommandHint("To undo:", FormatUndoCommand(startedRunId));
+            return 1;
+        }
+    }
+
+    private static async Task<int> RunUndoAsync(DispatchContext ctx, PasswordResolver resolver)
+    {
+        var cli = ctx.Cli;
+        if (ctx.InputRedirected || ctx.OutputRedirected)
+        {
+            ctx.Ui.WriteError("Interactive terminal required for --undo (stdin and stdout must not be redirected).");
+            return 1;
+        }
+
+        var undoStatePath = ctx.ResolveDbPath();
+        if (!TryRequireDatabase(undoStatePath, msg => ctx.Ui.WriteError(msg)))
+            return 1;
+
+        if (!TryLoadAccounts(cli.ConfigPath, ctx.Ui, out var undoAccounts))
+            return 1;
+
+        using var undoCts = new CancellationTokenSource();
+        using var undoCancelScope = RegisterCancel(undoCts);
+        var undoClock = Stopwatch.StartNew();
+
+        try
+        {
+            using var undoSteps = ctx.Ui.CreateCleanupProgress();
+            using var undoStore = OpenStore(undoStatePath, ctx.Ui.WriteInfo);
+
+            var undoOptions = new UndoOptions(cli.UndoRunId!, cli.AccountFilter);
+            string? expectedUndoToken = null;
+            string? typedUndoToken = null;
+            var result = await CleanupRunner.UndoAsync(
+                undoStore,
+                undoAccounts,
+                openLabelerAsync: (account, _) =>
+                {
+                    var resolved = ResolvePasswordOrThrow(resolver, account, wrapLookupException: false);
+                    return Task.FromResult(ctx.CreateLabeler(account, resolved.Password));
+                },
+                undoOptions,
+                onPreview: preview => ctx.Ui.WriteUndoPreview(preview),
+                readConfirmation: expectedToken =>
+                {
+                    undoSteps?.Stop();
+                    expectedUndoToken = expectedToken;
+                    ctx.Ui.WriteConfirmationPrompt(expectedToken);
+                    typedUndoToken = ctx.InReader.ReadLine();
+                    return typedUndoToken;
+                },
+                batchDelay: ctx.BatchDelay,
+                cancellationToken: undoCts.Token,
+                reporter: undoSteps);
+
+            if (result.Accounts.Count == 0)
+            {
+                ctx.Ui.WriteInfo($"Run '{result.RunId}' has no applied actions left to undo.");
+                return 0;
+            }
+
+            if (result.AnyAborted)
+            {
+                ctx.Ui.WriteWarning(FormatAbortMessage(expectedUndoToken, typedUndoToken));
+                return 1;
+            }
+
+            if (result.TotalUndone == 0)
+            {
+                ctx.Ui.WriteInfo("Nothing to undo; see skipped reasons above.");
+                return 0;
+            }
+
+            ctx.Ui.WriteUndoResult(result, undoClock.Elapsed);
+            return 0;
+        }
+        catch (OperationCanceledException) when (undoCts.IsCancellationRequested)
+        {
+            ctx.Ui.WriteWarning("Undo cancelled.");
+            return 130;
+        }
+        catch (Exception ex)
+        {
+            var undoAccLabel = cli.AccountFilter ?? (undoAccounts.Count == 1 ? undoAccounts[0].Name : "<account>");
+            ctx.Ui.WriteError(ImapScanner.FormatImapErrorMessage(undoAccLabel, ex), ex);
+            return 1;
+        }
+    }
+
+    private static int RunSetPassword(DispatchContext ctx, PasswordResolver resolver)
+    {
+        var cli = ctx.Cli;
+        if (string.IsNullOrWhiteSpace(cli.SetPasswordAccount))
+        {
+            ctx.Ui.WriteError("Account name cannot be empty.");
+            return 1;
+        }
+
+        if (!resolver.IsStoreAvailable)
+        {
+            var envVar = ConfigLoader.PasswordEnvVarName(cli.SetPasswordAccount);
+            ctx.Ui.WriteError($"Windows Credential Manager is only available on Windows. Set environment variable {envVar} instead.");
+            return 1;
+        }
+
+        if (!TryLoadAccounts(cli.ConfigPath, ctx.Ui, out var configuredAccounts))
+            return 1;
+
+        var matched = FindAccount(configuredAccounts, cli.SetPasswordAccount);
+        if (matched is null)
+        {
+            ctx.Ui.WriteError($"Account '{cli.SetPasswordAccount}' not found in '{cli.ConfigPath}'.");
+            return 1;
+        }
+
+        if (ctx.InputRedirected)
+        {
+            ctx.Ui.WriteError("Interactive terminal required to read password without echo.");
+            return 1;
+        }
+
+        ctx.Ui.WritePasswordPrompt(matched.Name);
+        var rawPassword = PasswordResolver.ReadPasswordHidden(() => Console.ReadKey(intercept: true), ctx.OutWriter);
+
+        try
+        {
+            resolver.StorePassword(matched, rawPassword);
+        }
+        catch (Exception ex)
+        {
+            ctx.Ui.WriteError($"Failed to store credential: {ex.Message}", ex);
+            return 1;
+        }
+
+        ctx.Ui.WriteSuccess($"Stored credential for '{PasswordResolver.NormalizeAccountName(matched.Name)}' (bound to {PasswordResolver.ComputeBinding(matched)}).");
+        return 0;
+    }
+
+    private static int RunDeletePassword(DispatchContext ctx, PasswordResolver resolver)
+    {
+        var cli = ctx.Cli;
+        if (string.IsNullOrWhiteSpace(cli.DeletePasswordAccount))
+        {
+            ctx.Ui.WriteError("Account name cannot be empty.");
+            return 1;
+        }
+
+        if (!resolver.IsStoreAvailable)
+        {
+            ctx.Ui.WriteError("Windows Credential Manager is only available on Windows.");
+            return 1;
+        }
+
+        if (ctx.InputRedirected)
+        {
+            ctx.Ui.WriteError("Interactive terminal required to delete stored credential.");
+            return 1;
+        }
+
+        try
+        {
+            var normalized = PasswordResolver.NormalizeAccountName(cli.DeletePasswordAccount);
+            var deleted = resolver.DeletePassword(normalized);
+            if (deleted)
+                ctx.Ui.WriteSuccess($"Deleted stored credential for '{normalized}'.");
+            else
+                ctx.Ui.WriteInfo($"No stored credential found for '{normalized}'.");
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            ctx.Ui.WriteError($"Failed to delete credential: {ex.Message}", ex);
+            return 1;
+        }
+    }
+
+    private static int RunListPasswords(DispatchContext ctx, PasswordResolver resolver)
+    {
+        var cli = ctx.Cli;
+        if (!TryLoadAccounts(cli.ConfigPath, ctx.Ui, out var configuredAccounts))
+            return 1;
+
+        if (!resolver.IsStoreAvailable)
+            ctx.Ui.WriteWarning("Windows Credential Manager is not available on this OS.");
+
+        try
+        {
+            var entries = configuredAccounts
+                .Select(account => (account.Name, resolver.HasStoredPassword(account.Name)))
+                .ToList();
+            ctx.Ui.WritePasswordList(entries);
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            ctx.Ui.WriteError($"Failed to query credentials: {ex.Message}", ex);
+            return 1;
+        }
+    }
+
+    private static int RunRebindCredentials(DispatchContext ctx, PasswordResolver resolver)
+    {
+        var cli = ctx.Cli;
+        if (!resolver.IsStoreAvailable)
+        {
+            ctx.Ui.WriteError("Windows Credential Manager is only available on Windows.");
+            return 1;
+        }
+
+        if (ctx.InputRedirected)
+        {
+            ctx.Ui.WriteError("Interactive terminal required to rebind stored credentials.");
+            return 1;
+        }
+
+        if (!TryLoadAccounts(cli.ConfigPath, ctx.Ui, out var configuredAccounts))
+            return 1;
+
+        try
+        {
+            var pendingRebinds = new List<(AccountConfig Account, string Normalized, string? OldBinding, string NewBinding)>();
+            foreach (var account in configuredAccounts)
+            {
+                var normalized = PasswordResolver.NormalizeAccountName(account.Name);
+                var (hasCredential, storedBinding, targetBinding) = resolver.InspectBinding(account);
+                if (!hasCredential)
+                {
+                    ctx.Ui.WriteInfo($"No stored credential found for '{normalized}'; skipped.");
+                    continue;
+                }
+                if (string.Equals(storedBinding, targetBinding, StringComparison.Ordinal))
+                {
+                    ctx.Ui.WriteInfo($"Credential for '{normalized}' is already bound to {targetBinding}; unchanged.");
+                    continue;
+                }
+                pendingRebinds.Add((account, normalized, storedBinding, targetBinding));
+            }
+
+            if (pendingRebinds.Count == 0)
+            {
+                ctx.Ui.WriteInfo("No credentials need rebinding.");
+                return 0;
+            }
+
+            ctx.Ui.WriteRebindPreview(pendingRebinds.Select(r => (r.Normalized, r.OldBinding, r.NewBinding)).ToList());
+            var expectedToken = $"REBIND {pendingRebinds.Count.ToString(System.Globalization.CultureInfo.InvariantCulture)}";
+            if (!ConfirmTyped(ctx.Ui, ctx.InReader, expectedToken))
+                return 1;
+
+            foreach (var (account, normalized, _, _) in pendingRebinds)
+            {
+                var (_, binding) = resolver.RebindCredential(account);
+                ctx.Ui.WriteSuccess($"Rebound credential for '{normalized}' to {binding}.");
+            }
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            ctx.Ui.WriteError($"Failed to rebind credentials: {ex.Message}", ex);
+            return 1;
+        }
+    }
+
+    private static bool TryLoadFilteredAccounts(DispatchContext ctx, out List<AccountConfig> accounts)
+    {
+        if (!TryLoadAccounts(ctx.Cli.ConfigPath, ctx.Ui, out accounts))
+            return false;
+
+        if (ctx.Cli.AccountFilter is not null)
+        {
+            var matched = FindAccount(accounts, ctx.Cli.AccountFilter);
             if (matched is null)
             {
-                ui.WriteError($"Account '{cli.AccountFilter}' not found in '{cli.ConfigPath}'.");
-                return 1;
+                ctx.Ui.WriteError($"Account '{ctx.Cli.AccountFilter}' not found in '{ctx.Cli.ConfigPath}'.");
+                accounts = [];
+                return false;
             }
             accounts = [matched];
         }
 
-        if (cli.ListFolders)
+        return true;
+    }
+
+    private static async Task<int> RunListFoldersAsync(DispatchContext ctx, PasswordResolver resolver)
+    {
+        if (!TryLoadFilteredAccounts(ctx, out var accounts))
+            return 1;
+
+        var listParallel = CliOptions.ResolveParallelism(ctx.Cli.Parallel, accounts.Count);
+        using var listCts = new CancellationTokenSource();
+        using var listCancelScope = RegisterCancel(listCts);
+
+        try
         {
-            var listParallel = CliOptions.ResolveParallelism(cli.Parallel, accounts.Count);
-            using var listCts = new CancellationTokenSource();
-            using var listCancelScope = RegisterCancel(listCts);
+            var listResult = await ImapScanner.ListFoldersForAccountsAsync(
+                accounts,
+                async (account, ct) =>
+                {
+                    var resolved = ResolvePasswordOrThrow(resolver, account, wrapLookupException: true);
+                    return await ImapScanner.ListAccountFoldersAsync(account, resolved.Password, ct);
+                },
+                listParallel,
+                listCts.Token);
 
-            try
-            {
-                var listResult = await ImapScanner.ListFoldersForAccountsAsync(
-                    accounts,
-                    async (account, ct) =>
-                    {
-                        var resolved = ResolvePasswordOrThrow(resolver, account, wrapLookupException: true);
-                        return await ImapScanner.ListAccountFoldersAsync(account, resolved.Password, ct);
-                    },
-                    listParallel,
-                    listCts.Token);
-
-                ui.WriteAccountFolders(listResult.Accounts);
-                ui.WriteErrors(listResult.Errors);
-                return listResult.HadError ? 1 : 0;
-            }
-            catch (OperationCanceledException) when (listCts.IsCancellationRequested)
-            {
-                ui.WriteWarning("Folder listing cancelled.");
-                return 130;
-            }
+            ctx.Ui.WriteAccountFolders(listResult.Accounts);
+            ctx.Ui.WriteErrors(listResult.Errors);
+            return listResult.HadError ? 1 : 0;
         }
+        catch (OperationCanceledException) when (listCts.IsCancellationRequested)
+        {
+            ctx.Ui.WriteWarning("Folder listing cancelled.");
+            return 130;
+        }
+    }
 
+    private static async Task<int> RunScanAsync(DispatchContext ctx, PasswordResolver resolver)
+    {
+        if (!TryLoadFilteredAccounts(ctx, out var accounts))
+            return 1;
+
+        var cli = ctx.Cli;
         var stopwatch = Stopwatch.StartNew();
         var (statePath, reportsDir) = ConfigLoader.ResolveOutputPaths(cli.ConfigPath);
         var options = new ScanOptions(
@@ -907,23 +987,23 @@ public static class CliDispatcher
             IncludeConversations: cli.IncludeConversations);
         var maxParallel = CliOptions.ResolveParallelism(cli.Parallel, accounts.Count);
 
-        ui.WriteHeader(accounts, cli.Backfill);
+        ctx.Ui.WriteHeader(accounts, cli.Backfill);
 
         var redundantGmailAccounts = accounts
             .Where(ImapScanner.HasRedundantGmailInboxAndAll)
             .Select(a => a.Name)
             .ToList();
         if (redundantGmailAccounts.Count > 0)
-            ui.WriteInfo($"Hint: on Gmail ({string.Join(", ", redundantGmailAccounts)}), 'all' already contains INBOX.");
+            ctx.Ui.WriteInfo($"Hint: on Gmail ({string.Join(", ", redundantGmailAccounts)}), 'all' already contains INBOX.");
 
         StateStore state;
         try
         {
-            state = OpenStore(statePath, ui.WriteWarning);
+            state = OpenStore(statePath, ctx.Ui.WriteWarning);
         }
         catch (Exception ex)
         {
-            ui.WriteError(ex.Message, ex);
+            ctx.Ui.WriteError(ex.Message, ex);
             return 1;
         }
         using var _stateScope = state;
@@ -934,7 +1014,7 @@ public static class CliDispatcher
         MultiAccountScanResult scanResult = null!;
         try
         {
-            await ui.RunWithProgressAsync(accounts, async reporter =>
+            await ctx.Ui.RunWithProgressAsync(accounts, async reporter =>
             {
                 scanResult = await ImapScanner.ScanAccountsAsync(
                     accounts,
@@ -958,13 +1038,13 @@ public static class CliDispatcher
         }
         catch (OperationCanceledException) when (cts.IsCancellationRequested)
         {
-            ui.WriteWarning("Scan cancelled; no report written and no state updated.");
+            ctx.Ui.WriteWarning("Scan cancelled; no report written and no state updated.");
             return 130;
         }
 
         if (cts.IsCancellationRequested)
         {
-            ui.WriteWarning("Scan cancelled; no report written and no state updated.");
+            ctx.Ui.WriteWarning("Scan cancelled; no report written and no state updated.");
             return 130;
         }
 
@@ -983,20 +1063,20 @@ public static class CliDispatcher
         }
         catch (Exception ex)
         {
-            ui.WriteErrors([.. scanResult.Errors, new ScanError("report", $"Failed to write report or save state: {ex.Message}", ex)]);
+            ctx.Ui.WriteErrors([.. scanResult.Errors, new ScanError("report", $"Failed to write report or save state: {ex.Message}", ex)]);
             return 1;
         }
 
         stopwatch.Stop();
         var groups = Reporter.GroupBySender(scanResult.Messages);
-        ui.WriteSummary(
+        ctx.Ui.WriteSummary(
             groups,
             scanResult.Messages.Count,
             cli.Backfill,
             scanResult.FolderProgress,
             skippedConversations: scanResult.SkippedConversations);
-        ui.WriteErrors(scanResult.Errors);
-        ui.WriteFooter(reportPath, stopwatch.Elapsed);
+        ctx.Ui.WriteErrors(scanResult.Errors);
+        ctx.Ui.WriteFooter(reportPath, stopwatch.Elapsed);
 
         return scanResult.HadError ? 1 : 0;
     }
