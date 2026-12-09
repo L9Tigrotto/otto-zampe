@@ -1871,7 +1871,7 @@ public class CleanupTests
     }
 
     [Fact]
-    public async Task Hints_IgnoredFlagWarnings_AndLauncherMissingDistExitCode3()
+    public async Task Hints_SelfCommandHints_IgnoredFlagWarnings_AndPlainApplyProgress()
     {
         using var tmp = new TempDir("cleanup");
         var dir = tmp.Path;
@@ -2149,7 +2149,7 @@ public class CleanupTests
             }
             """);
 
-        // S11: Missing database tells the user to scan first or pass --config.
+        // Missing database tells the user to scan first or pass --config.
         var (missCode, _, missErr) = await Cli.RunAsync(["--summary", "--config", cfgPath]);
         Assert.Equal(1, missCode);
         Assert.Contains("Run a scan first, or pass the same --config you scanned with.", missErr);
@@ -2163,7 +2163,7 @@ public class CleanupTests
             store.SetVerdict("promo@shop.example", "junk", null, source: "agent");
         }
 
-        // S12: --plan --account <typo> exits 1 with a clear message.
+        // --plan --account <typo> exits 1 with a clear message.
         var (typoCode, _, typoErr) = await Cli.RunAsync(["--plan", "--account", "nope", "--config", cfgPath]);
         Assert.Equal(1, typoCode);
         Assert.Contains("Account 'nope' has no scanned messages in state.db", typoErr);
@@ -2177,7 +2177,7 @@ public class CleanupTests
         for (uint u = 1; u <= 5; u++)
             fake.LiveMessages[u] = LivePromo(u, 10_000UL + u, 20_000UL + u);
 
-        // S5: --apply with account or --sender not in plan prints a notice.
+        // --apply with account or --sender not in plan prints a notice.
         var (wrongAccCode, _, wrongAccErr) = await Cli.RunAsync(
             ["--apply", plan.PlanId!, "--account", "work", "--config", cfgPath],
             isInputRedirected: false, isOutputRedirected: false,
@@ -2192,7 +2192,7 @@ public class CleanupTests
         Assert.Equal(0, wrongSenderCode);
         Assert.Contains($"Sender 'typo@shop.example' is not in plan '{plan.PlanId}' for account 'personal'", wrongSenderErr);
 
-        // S4: --undo when label was already removed in Gmail prints "Nothing to undo" (not green Undone / Removed 0).
+        // --undo when label was already removed in Gmail prints "Nothing to undo" (not green Undone / Removed 0).
         var (applyCode, applyOut, _) = await Cli.RunAsync(
             ["--apply", plan.PlanId!, "--account", "personal", "--config", cfgPath],
             isInputRedirected: false, isOutputRedirected: false,
@@ -2213,7 +2213,7 @@ public class CleanupTests
         Assert.Contains("Nothing to undo; see skipped reasons above.", undoOut);
         Assert.DoesNotContain("Undo complete", undoOut);
 
-        // S10: MailKit AuthenticationException appends next-step guidance.
+        // MailKit AuthenticationException appends next-step guidance.
         var scanRes = await ImapScanner.ScanAccountsAsync(
             [new AccountConfig { Name = "personal", Provider = "gmail", Username = "me@example.com" }],
             (_, _, _) => throw new MailKit.Security.AuthenticationException("Invalid credentials (Failure)"),
@@ -2227,14 +2227,14 @@ public class CleanupTests
     [Fact]
     public async Task CliUx_ParseErrorPrintsShortHelpHint_RichUsageDropsPanelBorder_AndAgentPathErrorOmitsFakeStateFlag()
     {
-        // S7: Parse error prints error + "Run with --help for usage." instead of dumping the full usage text.
+        // Parse error prints error + "Run with --help for usage." instead of dumping the full usage text.
         var (badCode, badOut, badErr) = await Cli.RunAsync(["--bogus"]);
         Assert.Equal(1, badCode);
         Assert.Contains("--bogus", badErr);
         Assert.Contains("Run with --help for usage.", badOut);
         Assert.DoesNotContain("--rebind-credentials", badOut);
 
-        // S7: Rich --help omits Panel border characters and separates commands from indented options.
+        // Rich --help omits Panel border characters and separates commands from indented options.
         var (richUi, richOut, richErr) = CreateRichUi(width: 120);
         var (helpCode, _, _) = await Cli.RunAsync(["--help"], consoleUi: richUi, stdout: richOut, stderr: richErr);
         Assert.Equal(0, helpCode);
@@ -2244,7 +2244,7 @@ public class CleanupTests
         Assert.DoesNotContain('│', richText);
         Assert.DoesNotContain('┌', richText);
 
-        // S15: Agent path error does not advertise nonexistent --state option.
+        // Agent path error does not advertise nonexistent --state option.
         var (agCode, _, agErr) = await Cli.RunAsync(["--agent", "--config", "other.json", "--summary"]);
         Assert.Equal(2, agCode);
         Assert.Contains("not allowed in agent mode", agErr, StringComparison.OrdinalIgnoreCase);
@@ -2663,7 +2663,7 @@ public class CleanupTests
         Assert.Contains(" done ", beforePrompt[beforePrompt.LastIndexOf(CleanupRunner.MetadataStep, StringComparison.Ordinal)..]);
         Before("Senders to label");
         Before("To label");
-        // Rich preview panel repeats Account and Label right above the prompt (S3).
+        // Rich preview panel repeats Account and Label right above the prompt.
         var applyPreviewTail = beforePrompt[beforePrompt.LastIndexOf("Preview", StringComparison.Ordinal)..];
         Assert.Contains("Account", applyPreviewTail);
         Assert.Contains("personal", applyPreviewTail);
