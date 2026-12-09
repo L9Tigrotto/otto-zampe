@@ -88,81 +88,11 @@ public sealed partial class StateStore
 
         InTransaction(tx =>
         {
-            var humanApprovedSenders = new HashSet<string>(StringComparer.Ordinal);
-            if (!overwriteHuman)
-            {
-                using var existingCmd = _connection.CreateCommand();
-                existingCmd.Transaction = tx;
-                existingCmd.CommandText = "SELECT sender_address, source, approved_by FROM verdicts;";
-                using var reader = existingCmd.ExecuteReader();
-                while (reader.Read())
-                {
-                    var existingSource = reader.IsDBNull(1) ? null : reader.GetString(1);
-                    var existingApprovedBy = reader.IsDBNull(2) ? null : reader.GetString(2);
-                    if (IsProtectedHumanVerdict(existingSource, existingApprovedBy))
-                        humanApprovedSenders.Add(NormalizeSenderAddress(reader.GetString(0)));
-                }
-            }
+            var humanApprovedSenders = overwriteHuman
+                ? new HashSet<string>(StringComparer.Ordinal)
+                : LoadProtectedSenders(tx);
 
-            using var existsCmd = _connection.CreateCommand();
-            existsCmd.Transaction = tx;
-            existsCmd.CommandText = SenderExistsSql;
-            var pExistsSender = existsCmd.Parameters.Add("$sender_address", SqliteType.Text);
-
-            // Validate rows first and deduplicate duplicate senders in one file (keep the last valid row).
-            var effectiveRows = new List<(string Address, string Verdict, string? Note)>();
-            var senderIndex = new Dictionary<string, int>(StringComparer.Ordinal);
-
-            foreach (var row in rows)
-            {
-                if (row.ParseError is not null)
-                {
-                    rejected.Add(new VerdictImportRejection(row.LineNumber, row.ParseError));
-                    continue;
-                }
-
-                var normalizedAddress = NormalizeSenderAddress(row.RawSender);
-                if (normalizedAddress.Length == 0)
-                {
-                    rejected.Add(new VerdictImportRejection(row.LineNumber, "empty sender_address"));
-                    continue;
-                }
-
-                var normalizedVerdict = row.RawVerdict.Trim().ToLowerInvariant();
-                if (!IsValidVerdict(normalizedVerdict))
-                {
-                    var cleanRaw = TerminalText.SanitizeForTerminal(row.RawVerdict);
-                    rejected.Add(new VerdictImportRejection(
-                        row.LineNumber,
-                        $"invalid verdict '{cleanRaw}' (use keep, junk, mixed, or unsure)"));
-                    continue;
-                }
-
-                if (!force)
-                {
-                    pExistsSender.Value = normalizedAddress;
-                    if (existsCmd.ExecuteScalar() is null)
-                    {
-                        rejected.Add(new VerdictImportRejection(
-                            row.LineNumber,
-                            $"sender '{normalizedAddress}' not found in messages (pass --force to import anyway)"));
-                        continue;
-                    }
-                }
-
-                var normalizedNote = CleanVerdictNote(row.RawNote);
-
-                if (senderIndex.TryGetValue(normalizedAddress, out var prevIdx))
-                {
-                    effectiveRows[prevIdx] = (normalizedAddress, normalizedVerdict, normalizedNote);
-                    duplicateCount++;
-                }
-                else
-                {
-                    senderIndex[normalizedAddress] = effectiveRows.Count;
-                    effectiveRows.Add((normalizedAddress, normalizedVerdict, normalizedNote));
-                }
-            }
+            var effectiveRows = ValidateRows(rows, force, tx, rejected, out duplicateCount);
 
             using var upsertCmd = _connection.CreateCommand();
             upsertCmd.Transaction = tx;
@@ -231,6 +161,95 @@ public sealed partial class StateStore
             OverwriteHuman: overwriteHuman,
             DuplicateCount: duplicateCount,
             ApprovedJunkSenders: approvedJunkSenders);
+    }
+
+    private HashSet<string> LoadProtectedSenders(SqliteTransaction tx)
+    {
+        var protectedSenders = new HashSet<string>(StringComparer.Ordinal);
+        using var existingCmd = _connection.CreateCommand();
+        existingCmd.Transaction = tx;
+        existingCmd.CommandText = "SELECT sender_address, source, approved_by FROM verdicts;";
+        using var reader = existingCmd.ExecuteReader();
+        while (reader.Read())
+        {
+            var existingSource = reader.IsDBNull(1) ? null : reader.GetString(1);
+            var existingApprovedBy = reader.IsDBNull(2) ? null : reader.GetString(2);
+            if (IsProtectedHumanVerdict(existingSource, existingApprovedBy))
+                protectedSenders.Add(NormalizeSenderAddress(reader.GetString(0)));
+        }
+
+        return protectedSenders;
+    }
+
+    private List<(string Address, string Verdict, string? Note)> ValidateRows(
+        IReadOnlyList<VerdictCsvRow> rows,
+        bool force,
+        SqliteTransaction tx,
+        List<VerdictImportRejection> rejected,
+        out int duplicateCount)
+    {
+        using var existsCmd = _connection.CreateCommand();
+        existsCmd.Transaction = tx;
+        existsCmd.CommandText = SenderExistsSql;
+        var pExistsSender = existsCmd.Parameters.Add("$sender_address", SqliteType.Text);
+
+        // Validate rows first and deduplicate duplicate senders in one file (keep the last valid row).
+        var effectiveRows = new List<(string Address, string Verdict, string? Note)>();
+        var senderIndex = new Dictionary<string, int>(StringComparer.Ordinal);
+        duplicateCount = 0;
+
+        foreach (var row in rows)
+        {
+            if (row.ParseError is not null)
+            {
+                rejected.Add(new VerdictImportRejection(row.LineNumber, row.ParseError));
+                continue;
+            }
+
+            var normalizedAddress = NormalizeSenderAddress(row.RawSender);
+            if (normalizedAddress.Length == 0)
+            {
+                rejected.Add(new VerdictImportRejection(row.LineNumber, "empty sender_address"));
+                continue;
+            }
+
+            var normalizedVerdict = row.RawVerdict.Trim().ToLowerInvariant();
+            if (!IsValidVerdict(normalizedVerdict))
+            {
+                var cleanRaw = TerminalText.SanitizeForTerminal(row.RawVerdict);
+                rejected.Add(new VerdictImportRejection(
+                    row.LineNumber,
+                    $"invalid verdict '{cleanRaw}' (use keep, junk, mixed, or unsure)"));
+                continue;
+            }
+
+            if (!force)
+            {
+                pExistsSender.Value = normalizedAddress;
+                if (existsCmd.ExecuteScalar() is null)
+                {
+                    rejected.Add(new VerdictImportRejection(
+                        row.LineNumber,
+                        $"sender '{normalizedAddress}' not found in messages (pass --force to import anyway)"));
+                    continue;
+                }
+            }
+
+            var normalizedNote = CleanVerdictNote(row.RawNote);
+
+            if (senderIndex.TryGetValue(normalizedAddress, out var prevIdx))
+            {
+                effectiveRows[prevIdx] = (normalizedAddress, normalizedVerdict, normalizedNote);
+                duplicateCount++;
+            }
+            else
+            {
+                senderIndex[normalizedAddress] = effectiveRows.Count;
+                effectiveRows.Add((normalizedAddress, normalizedVerdict, normalizedNote));
+            }
+        }
+
+        return effectiveRows;
     }
 
     public (string NormalizedAddress, string NormalizedVerdict) ValidateSetVerdict(
