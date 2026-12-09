@@ -99,7 +99,7 @@ public static class CliDispatcher
         {
             if (cli.ConfigSpecified || cli.StateSpecified)
             {
-                ui.WriteError("Path options (--config, --state) are not allowed in agent mode.");
+                ui.WriteError("Path overrides (--config) are not allowed in agent mode.");
                 return AgentBlockedExitCode;
             }
 
@@ -140,7 +140,7 @@ public static class CliDispatcher
             if (cli.Error is not null)
             {
                 ui.WriteError(cli.Error);
-                ui.WriteUsage();
+                ui.WriteInfo("Run with --help for usage.");
                 return 1;
             }
 
@@ -160,7 +160,7 @@ public static class CliDispatcher
         if (cli.Error is not null)
         {
             ui.WriteError(cli.Error);
-            ui.WriteUsage();
+            ui.WriteInfo("Run with --help for usage.");
             return 1;
         }
 

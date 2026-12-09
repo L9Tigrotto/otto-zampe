@@ -2482,6 +2482,36 @@ public class CleanupTests
         }
     }
 
+    [Fact]
+    public async Task CliUx_ParseErrorPrintsShortHelpHint_RichUsageDropsPanelBorder_AndAgentPathErrorOmitsFakeStateFlag()
+    {
+        // S7: Parse error prints error + "Run with --help for usage." instead of dumping the full usage text.
+        var badOut = new StringWriter();
+        var badErr = new StringWriter();
+        var badCode = await CliDispatcher.RunAsync(["--bogus"], badOut, badErr, _ => null, isInputRedirected: true);
+        Assert.Equal(1, badCode);
+        Assert.Contains("--bogus", badErr.ToString());
+        Assert.Contains("Run with --help for usage.", badOut.ToString());
+        Assert.DoesNotContain("--rebind-credentials", badOut.ToString());
+
+        // S7: Rich --help omits Panel border characters and separates commands from indented options.
+        var (richUi, richOut, richErr) = CreateRichUi(width: 120);
+        var helpCode = await CliDispatcher.RunAsync(["--help"], richOut, richErr, _ => null, isInputRedirected: true, consoleUi: richUi);
+        Assert.Equal(0, helpCode);
+        var richText = StripAnsi(richOut.ToString());
+        Assert.Contains("Usage:", richText);
+        Assert.Contains("--help | -h", richText);
+        Assert.DoesNotContain('│', richText);
+        Assert.DoesNotContain('┌', richText);
+
+        // S15: Agent path error does not advertise nonexistent --state option.
+        var agErr = new StringWriter();
+        var agCode = await CliDispatcher.RunAsync(["--agent", "--config", "other.json", "--summary"], new StringWriter(), agErr, _ => null, isInputRedirected: true);
+        Assert.Equal(2, agCode);
+        Assert.Contains("not allowed in agent mode", agErr.ToString(), StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("--state", agErr.ToString());
+    }
+
     private static LiveMessageMetadata LivePromo(uint uid, ulong gmMsgId, ulong threadId, string sender = "promo@shop.example", DateTimeOffset? date = null) =>
         new(uid, gmMsgId, threadId, sender, date ?? OldDate, MessageFlags.None, ["\\Inbox"], "Weekly deals 50% off");
 

@@ -627,38 +627,38 @@ public sealed class ConsoleUi
         }
 
         var escapedCmd = EscapeMarkup(cmd);
-        var panel = new Panel(new Markup(
-            "[bold]otto-zampe[/] [dim]- read-only IMAP inbox scanner[/]\n\n" +
-            "[bold]Usage:[/]\n" +
-            $"  {escapedCmd} [[--config accounts.json]] [[--account <name>]] [[--limit 2000]] [[--backfill]] [[--backfill-size 5000]] [[--parallel N]] [[--include-conversations]] [[--plain]] [[--verbose]]\n" +
-            $"  {escapedCmd} --list-folders [[--config accounts.json]] [[--account <name>]] [[--parallel N]] [[--plain]] [[--verbose]]\n" +
-            $"  {escapedCmd} --summary [[--config accounts.json]] [[--account <name>]] [[--top 30]] [[--min-count 1]] [[--unsub-only]] [[--sort count|recent]] [[--verdict keep|junk|unsure|mixed|none|agent|human]] [[--format table|md|json|compact]] [[--include-conversations]] [[--plain]]\n" +
-            $"  {escapedCmd} --evidence [[--config accounts.json]] [[--account <name>]] [[--top 30]] [[--offset 0]] [[--min-count 3]] [[--unverdicted]] [[--verdict keep|junk|unsure|mixed|none]] [[--format compact|json|table]] [[--plain]]\n" +
-            $"  {escapedCmd} --schema\n" +
-            $"  {escapedCmd} --query \"SELECT ...\" [[--config accounts.json]] [[--rows 200]] [[--format compact|json|table]] [[--plain]]\n" +
-            $"  {escapedCmd} --set-verdict <sender_address> <keep|junk|unsure|mixed> [[--note \"text\"]] [[--force]] [[--config accounts.json]] [[--plain]]\n" +
-            $"  {escapedCmd} --import-verdicts <file.csv> [[--dry-run]] [[--approve]] [[--overwrite-human]] [[--force]] [[--config accounts.json]] [[--plain]]\n" +
-            $"  {escapedCmd} --plan [[--account <name>]] [[--min-age-days 30]] [[--top N]] [[--allow-incomplete-backfill]] [[--format table|compact|json]] [[--config accounts.json]] [[--plain]]\n" +
-            $"  {escapedCmd} --apply <plan_id> --account <name> [[--sender <address>]] [[--limit N]] [[--dry-run]] [[--thorough-threads]] [[--config accounts.json]] [[--plain]]\n" +
-            $"  {escapedCmd} --undo <run_id> [[--account <name>]] [[--config accounts.json]] [[--plain]]\n" +
-            $"  {escapedCmd} --agent <command> (or OTTOZAMPE_AGENT=1; allows --schema, --query, --summary, --evidence, --help)\n" +
-            $"  {escapedCmd} --set-password <account> [[--config accounts.json]] [[--plain]]\n" +
-            $"  {escapedCmd} --delete-password <account> [[--plain]]\n" +
-            $"  {escapedCmd} --list-passwords [[--config accounts.json]] [[--plain]]\n" +
-            $"  {escapedCmd} --rebind-credentials [[--config accounts.json]] [[--plain]]\n" +
-            $"  {escapedCmd} --help | -h\n\n" +
-            "[bold]Notes:[/]\n" +
-            "  [dim]--sender applies only to --apply; --approve and --overwrite-human apply only to --import-verdicts; --dry-run applies only to --import-verdicts and --apply.[/]\n" +
-            "  [dim]--limit caps newest messages per folder on a first scan (default 2000), or caps messages to label in --apply.[/]\n" +
-            "  [dim]--apply --dry-run still requires an interactive terminal and stored password because it fetches live IMAP metadata.[/]\n" +
-            "  [dim]--thorough-threads (apply only) checks every candidate thread with its own IMAP search instead of one search for mail newer than the plan; much slower.[/]"))
+        _out.MarkupLine("[bold]otto-zampe[/] [dim]- read-only IMAP inbox scanner[/]");
+        _out.WriteLine();
+        _out.MarkupLine("[bold]Usage:[/]");
+        void WriteCmd(string command, string? options = null)
         {
-            Border = PanelBorder(_out),
-            UseSafeBorder = true,
-            BorderStyle = new Style(Color.SteelBlue),
-            Padding = new Padding(1, 0, 1, 0)
-        };
-        _out.Write(panel);
+            _out.MarkupLine($"  {escapedCmd}{(command.Length > 0 ? " " + Markup.Escape(command) : "")}");
+            if (!string.IsNullOrEmpty(options))
+                _out.MarkupLine($"      [dim]{Markup.Escape(options)}[/]");
+        }
+        WriteCmd("", "[--config accounts.json] [--account <name>] [--limit 2000] [--backfill] [--backfill-size 5000] [--parallel N] [--include-conversations] [--plain] [--verbose]");
+        WriteCmd("--list-folders", "[--config accounts.json] [--account <name>] [--parallel N] [--plain] [--verbose]");
+        WriteCmd("--summary", "[--config accounts.json] [--account <name>] [--top 30] [--min-count 1] [--unsub-only] [--sort count|recent] [--verdict keep|junk|unsure|mixed|none|agent|human] [--format table|md|json|compact] [--include-conversations] [--plain]");
+        WriteCmd("--evidence", "[--config accounts.json] [--account <name>] [--top 30] [--offset 0] [--min-count 3] [--unverdicted] [--verdict keep|junk|unsure|mixed|none] [--format compact|json|table] [--plain]");
+        WriteCmd("--schema");
+        WriteCmd("--query \"SELECT ...\"", "[--config accounts.json] [--rows 200] [--format compact|json|table] [--plain]");
+        WriteCmd("--set-verdict <sender_address> <keep|junk|unsure|mixed>", "[--note \"text\"] [--force] [--config accounts.json] [--plain]");
+        WriteCmd("--import-verdicts <file.csv>", "[--dry-run] [--approve] [--overwrite-human] [--force] [--config accounts.json] [--plain]");
+        WriteCmd("--plan", "[--account <name>] [--min-age-days 30] [--top N] [--allow-incomplete-backfill] [--format table|compact|json] [--config accounts.json] [--plain]");
+        WriteCmd("--apply <plan_id> --account <name>", "[--sender <address>] [--limit N] [--dry-run] [--thorough-threads] [--config accounts.json] [--plain]");
+        WriteCmd("--undo <run_id>", "[--account <name>] [--config accounts.json] [--plain]");
+        WriteCmd("--agent <command>", "(or OTTOZAMPE_AGENT=1; allows --schema, --query, --summary, --evidence, --help)");
+        WriteCmd("--set-password <account>", "[--config accounts.json] [--plain]");
+        WriteCmd("--delete-password <account>", "[--plain]");
+        WriteCmd("--list-passwords", "[--config accounts.json] [--plain]");
+        WriteCmd("--rebind-credentials", "[--config accounts.json] [--plain]");
+        WriteCmd("--help | -h");
+        _out.WriteLine();
+        _out.MarkupLine("[bold]Notes:[/]");
+        _out.MarkupLine("  [dim]--sender applies only to --apply; --approve and --overwrite-human apply only to --import-verdicts; --dry-run applies only to --import-verdicts and --apply.[/]");
+        _out.MarkupLine("  [dim]--limit caps newest messages per folder on a first scan (default 2000), or caps messages to label in --apply.[/]");
+        _out.MarkupLine("  [dim]--apply --dry-run still requires an interactive terminal and stored password because it fetches live IMAP metadata.[/]");
+        _out.MarkupLine("  [dim]--thorough-threads (apply only) checks every candidate thread with its own IMAP search instead of one search for mail newer than the plan; much slower.[/]");
     }
 
     public static ProgressLayout ComputeProgressLayout(
