@@ -246,42 +246,7 @@ public static partial class CleanupPlanner
         if (!allRefused && accountResults.Count > 0 && persistedMessages.Count > 0)
         {
             progress?.Status(SaveStep, "saving");
-            var paramsObj = new
-            {
-                account = options.AccountFilter,
-                min_age_days = effectivePolicy.MinAgeDays,
-                top = options.Top
-            };
-            var paramsJson = JsonSerializer.Serialize(paramsObj, CompactJsonOptions);
-            var policyJson = JsonSerializer.Serialize(effectivePolicy, CompactJsonOptions);
-            var totalsList = accountResults
-                .Select(a => new AccountPlanTotals(
-                    a.Account,
-                    a.AllFolder,
-                    a.Refused,
-                    a.RefusalReason,
-                    a.TotalEligibleSenders,
-                    a.TotalEligibleMessages,
-                    a.SkippedSenders.Count,
-                    a.ExcludedMessagesByReason,
-                    a.HumanOverrideSenders,
-                    a.RefusalCode,
-                    a.HumanOverrideSenderAddresses))
-                .ToList();
-            var totalsJson = JsonSerializer.Serialize(totalsList, CompactJsonOptions);
-
-            planId = GenerateDeterministicPlanId(store, utcNow, paramsJson, policyJson, persistedMessages);
-            var stampedMessages = persistedMessages
-                .Select(m => m with { PlanId = planId })
-                .ToList();
-
-            store.SavePlan(new StoredPlanRecord(
-                PlanId: planId,
-                CreatedAt: createdAtStr,
-                ParamsJson: paramsJson,
-                PolicyJson: policyJson,
-                AccountTotalsJson: totalsJson,
-                Messages: stampedMessages));
+            planId = PersistPlan(store, options, effectivePolicy, utcNow, createdAtStr, accountResults, persistedMessages);
             persisted = true;
         }
 
@@ -303,6 +268,54 @@ public static partial class CleanupPlanner
             Persisted: persisted,
             AllAccountsRefused: allRefused,
             TotalHumanOverrideSenders: totalHumanOverrideSenders);
+    }
+
+    private static string PersistPlan(
+        StateStore store,
+        PlanOptions options,
+        CleanupPolicy effectivePolicy,
+        DateTimeOffset utcNow,
+        string createdAtStr,
+        List<AccountPlanResult> accountResults,
+        List<PlanMessageRecord> persistedMessages)
+    {
+        var paramsObj = new
+        {
+            account = options.AccountFilter,
+            min_age_days = effectivePolicy.MinAgeDays,
+            top = options.Top
+        };
+        var paramsJson = JsonSerializer.Serialize(paramsObj, CompactJsonOptions);
+        var policyJson = JsonSerializer.Serialize(effectivePolicy, CompactJsonOptions);
+        var totalsList = accountResults
+            .Select(a => new AccountPlanTotals(
+                a.Account,
+                a.AllFolder,
+                a.Refused,
+                a.RefusalReason,
+                a.TotalEligibleSenders,
+                a.TotalEligibleMessages,
+                a.SkippedSenders.Count,
+                a.ExcludedMessagesByReason,
+                a.HumanOverrideSenders,
+                a.RefusalCode,
+                a.HumanOverrideSenderAddresses))
+            .ToList();
+        var totalsJson = JsonSerializer.Serialize(totalsList, CompactJsonOptions);
+
+        var planId = GenerateDeterministicPlanId(store, utcNow, paramsJson, policyJson, persistedMessages);
+        var stampedMessages = persistedMessages
+            .Select(m => m with { PlanId = planId })
+            .ToList();
+
+        store.SavePlan(new StoredPlanRecord(
+            PlanId: planId,
+            CreatedAt: createdAtStr,
+            ParamsJson: paramsJson,
+            PolicyJson: policyJson,
+            AccountTotalsJson: totalsJson,
+            Messages: stampedMessages));
+        return planId;
     }
 
     private static (AccountPlanResult Result, List<PlanMessageRecord> PlannedMessages) PlanAccount(
@@ -381,19 +394,10 @@ public static partial class CleanupPlanner
                 || (row.GmThreadId is not null && conversationThreads.Contains(row.GmThreadId));
         }
 
-        // Group ALL folder copies by gm_thread_id for thread-safety inspection.
-        var copiesByThread = new Dictionary<string, List<RawMessageRow>>(StringComparer.Ordinal);
-        foreach (var copy in allCopies)
-        {
-            if (copy.GmThreadId is null)
-                continue;
-            if (!copiesByThread.TryGetValue(copy.GmThreadId, out var list))
-            {
-                list = [];
-                copiesByThread[copy.GmThreadId] = list;
-            }
-            list.Add(copy);
-        }
+        var copiesByThread = allCopies
+            .Where(c => c.GmThreadId is not null)
+            .GroupBy(c => c.GmThreadId!, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
 
         // Index all-folder copies by deduplication key so planned UIDs always target the Gmail all folder.
         var allFolderByKey = new Dictionary<string, RawMessageRow>(StringComparer.Ordinal);
@@ -406,17 +410,9 @@ public static partial class CleanupPlanner
             allFolderByKey.TryAdd(key, copy);
         }
 
-        // Compute sender-level metrics from messages_unique.
-        var uniqueBySender = new Dictionary<string, List<RawMessageRow>>(StringComparer.Ordinal);
-        foreach (var row in uniqueRows)
-        {
-            if (!uniqueBySender.TryGetValue(row.SenderAddress, out var list))
-            {
-                list = [];
-                uniqueBySender[row.SenderAddress] = list;
-            }
-            list.Add(row);
-        }
+        var uniqueBySender = uniqueRows
+            .GroupBy(r => r.SenderAddress, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
 
         var eligibleCandidates = new List<(EligibleSenderPlanRow Row, List<PlanMessageRecord> Messages)>();
         var skippedSenders = new List<SkippedSenderPlanRow>();
@@ -467,77 +463,18 @@ public static partial class CleanupPlanner
                 continue;
             }
 
-            // Sender passed sender gate; now evaluate message gate + thread safety per unique message.
-            var senderEligibleMessages = new List<(RawMessageRow Copy, PlanMessageRecord Record)>();
-            var senderExcludedReasons = new HashSet<string>(StringComparer.Ordinal);
-            var threadSafetyCache = new Dictionary<string, bool>(StringComparer.Ordinal);
-
-            foreach (var uRow in senderUniqueRows)
-            {
-                var lookupKey = uRow.MessageKey ?? $"{uRow.Folder}:{uRow.Uid}";
-                if (!allFolderByKey.TryGetValue(lookupKey, out var allCopy))
-                {
-                    Counts.Increment(excludedByReason, CleanupReasons.NotInAllFolder);
-                    senderExcludedReasons.Add(CleanupReasons.NotInAllFolder);
-                    continue;
-                }
-
-                var formattedKey = CleanupGate.FormatGmailPlanMessageKey(allCopy.MessageKey);
-                if (formattedKey is null)
-                {
-                    Counts.Increment(excludedByReason, CleanupReasons.MissingMessageKey);
-                    senderExcludedReasons.Add(CleanupReasons.MissingMessageKey);
-                    continue;
-                }
-
-                var directFail = CleanupGate.EvaluateMessageBasicRules(
-                    allCopy.Date,
-                    allCopy.Labels,
-                    IsEffectiveConversation(allCopy),
-                    allCopy.Subject,
-                    cutoffUtc);
-                if (directFail is not null)
-                {
-                    Counts.Increment(excludedByReason, directFail);
-                    senderExcludedReasons.Add(directFail);
-                    continue;
-                }
-
-                // An all-folder thread member without a Gmail key could never be planned, so the thread is not fully covered by the plan.
-                bool threadSafe;
-                if (allCopy.GmThreadId is null)
-                {
-                    threadSafe = false;
-                }
-                else if (!threadSafetyCache.TryGetValue(allCopy.GmThreadId, out threadSafe))
-                {
-                    threadSafe = copiesByThread.TryGetValue(allCopy.GmThreadId, out var threadCopies)
-                        && IsThreadSafe(threadCopies, sender, ownerAddresses, cutoffUtc, IsEffectiveConversation)
-                        && !threadCopies.Any(c => string.Equals(c.Folder, allFolder, StringComparison.Ordinal)
-                            && CleanupGate.FormatGmailPlanMessageKey(c.MessageKey) is null);
-                    threadSafetyCache[allCopy.GmThreadId] = threadSafe;
-                }
-
-                if (!threadSafe)
-                {
-                    Counts.Increment(excludedByReason, CleanupReasons.ThreadUnsafe);
-                    senderExcludedReasons.Add(CleanupReasons.ThreadUnsafe);
-                    continue;
-                }
-
-                var record = new PlanMessageRecord(
-                    PlanId: "",
-                    Account: account,
-                    Folder: allCopy.Folder,
-                    UidValidity: allCopy.UidValidity,
-                    Uid: allCopy.Uid,
-                    MessageKey: formattedKey,
-                    SenderAddress: sender,
-                    SubjectHash: ComputeSubjectHash(allCopy.Subject),
-                    GmThreadId: allCopy.GmThreadId,
-                    SnapshotLastUid: SnapshotLastUidFor(allFolderState, allCopy.UidValidity));
-                senderEligibleMessages.Add((allCopy, record));
-            }
+            var (senderEligibleMessages, senderExcludedReasons) = EvaluateSenderMessages(
+                account,
+                sender,
+                allFolder,
+                allFolderState,
+                senderUniqueRows,
+                allFolderByKey,
+                copiesByThread,
+                ownerAddresses,
+                cutoffUtc,
+                IsEffectiveConversation,
+                excludedByReason);
 
             if (senderEligibleMessages.Count == 0)
             {
@@ -605,6 +542,95 @@ public static partial class CleanupPlanner
             HumanOverrideSenderAddresses: humanOverrideSenderAddresses);
 
         return (accountResult, finalMessages);
+    }
+
+    private static (List<(RawMessageRow Copy, PlanMessageRecord Record)> Eligible, HashSet<string> ExcludedReasons) EvaluateSenderMessages(
+        string account,
+        string sender,
+        string allFolder,
+        FolderState? allFolderState,
+        List<RawMessageRow> senderUniqueRows,
+        Dictionary<string, RawMessageRow> allFolderByKey,
+        Dictionary<string, List<RawMessageRow>> copiesByThread,
+        IReadOnlySet<string> ownerAddresses,
+        DateTimeOffset cutoffUtc,
+        Func<RawMessageRow, bool> isEffectiveConversation,
+        Dictionary<string, int> excludedByReason)
+    {
+        var senderEligibleMessages = new List<(RawMessageRow Copy, PlanMessageRecord Record)>();
+        var senderExcludedReasons = new HashSet<string>(StringComparer.Ordinal);
+        var threadSafetyCache = new Dictionary<string, bool>(StringComparer.Ordinal);
+
+        void Exclude(string reason)
+        {
+            Counts.Increment(excludedByReason, reason);
+            senderExcludedReasons.Add(reason);
+        }
+
+        foreach (var uRow in senderUniqueRows)
+        {
+            var lookupKey = uRow.MessageKey ?? $"{uRow.Folder}:{uRow.Uid}";
+            if (!allFolderByKey.TryGetValue(lookupKey, out var allCopy))
+            {
+                Exclude(CleanupReasons.NotInAllFolder);
+                continue;
+            }
+
+            var formattedKey = CleanupGate.FormatGmailPlanMessageKey(allCopy.MessageKey);
+            if (formattedKey is null)
+            {
+                Exclude(CleanupReasons.MissingMessageKey);
+                continue;
+            }
+
+            var directFail = CleanupGate.EvaluateMessageBasicRules(
+                allCopy.Date,
+                allCopy.Labels,
+                isEffectiveConversation(allCopy),
+                allCopy.Subject,
+                cutoffUtc);
+            if (directFail is not null)
+            {
+                Exclude(directFail);
+                continue;
+            }
+
+            // An all-folder thread member without a Gmail key could never be planned, so the thread is not fully covered by the plan.
+            bool threadSafe;
+            if (allCopy.GmThreadId is null)
+            {
+                threadSafe = false;
+            }
+            else if (!threadSafetyCache.TryGetValue(allCopy.GmThreadId, out threadSafe))
+            {
+                threadSafe = copiesByThread.TryGetValue(allCopy.GmThreadId, out var threadCopies)
+                    && IsThreadSafe(threadCopies, sender, ownerAddresses, cutoffUtc, isEffectiveConversation)
+                    && !threadCopies.Any(c => string.Equals(c.Folder, allFolder, StringComparison.Ordinal)
+                        && CleanupGate.FormatGmailPlanMessageKey(c.MessageKey) is null);
+                threadSafetyCache[allCopy.GmThreadId] = threadSafe;
+            }
+
+            if (!threadSafe)
+            {
+                Exclude(CleanupReasons.ThreadUnsafe);
+                continue;
+            }
+
+            var record = new PlanMessageRecord(
+                PlanId: "",
+                Account: account,
+                Folder: allCopy.Folder,
+                UidValidity: allCopy.UidValidity,
+                Uid: allCopy.Uid,
+                MessageKey: formattedKey,
+                SenderAddress: sender,
+                SubjectHash: ComputeSubjectHash(allCopy.Subject),
+                GmThreadId: allCopy.GmThreadId,
+                SnapshotLastUid: SnapshotLastUidFor(allFolderState, allCopy.UidValidity));
+            senderEligibleMessages.Add((allCopy, record));
+        }
+
+        return (senderEligibleMessages, senderExcludedReasons);
     }
 
     // Fast apply thread check needs proof that every all-folder UID up to the snapshot was scanned:
