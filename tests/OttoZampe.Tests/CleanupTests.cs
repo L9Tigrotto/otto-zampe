@@ -3403,4 +3403,106 @@ public class CleanupTests
             TryDeleteDir(dir);
         }
     }
+
+    [Fact]
+    public void Plan_NonJunkSendersAreSkippedWithoutAffectingPlanOutputOrThreadSafety()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var baseDb = Path.Combine(dir, "base.db");
+            var extraDb = Path.Combine(dir, "extra.db");
+
+            void Seed(string dbPath, bool includeExtraNonJunkSenders)
+            {
+                var msgs = new List<ScannedMessage>();
+                uint uid = 1;
+
+                // Eligible agent junk (5 clean messages + 1 message sharing thread 88001 with a keep sender -> thread_unsafe).
+                for (int i = 0; i < 5; i++)
+                    msgs.Add(MakePromoMessage("personal", "eligible@shop.example", uid, gmMsgId: 20_000UL + uid, gmThreadId: 80_000UL + uid++));
+                msgs.Add(MakePromoMessage("personal", "eligible@shop.example", uid, gmMsgId: 20_000UL + uid, gmThreadId: 88_001UL));
+                uid++;
+                // Non-reply message from a keep sender in the junk sender's thread must still block that thread.
+                msgs.Add(MakePromoMessage("personal", "friend@keep.example", uid, gmMsgId: 20_000UL + uid, gmThreadId: 88_001UL, subject: "Follow-up", listUnsub: null));
+                uid++;
+
+                // Skipped agent junk: has a transactional subject (meets MinSenderMessages = 5).
+                for (int i = 0; i < 5; i++)
+                {
+                    var subj = i == 0 ? "Your invoice #42" : "Weekly deals 50% off";
+                    msgs.Add(MakePromoMessage("personal", "txjunk@shop.example", uid, gmMsgId: 20_000UL + uid, gmThreadId: 81_000UL + uid++, subject: subj));
+                }
+
+                // Eligible human-override junk: 1 message with a clean subject (below MinSenderMessages, overridden by human).
+                msgs.Add(MakePromoMessage("personal", "humanjunk@shop.example", uid, gmMsgId: 20_000UL + uid, gmThreadId: 82_000UL + uid++));
+
+                // Skipped human junk: protected domain (paypal.com).
+                msgs.Add(MakePromoMessage("personal", "promo@paypal.com", uid, gmMsgId: 20_000UL + uid, gmThreadId: 83_000UL + uid++));
+
+                if (includeExtraNonJunkSenders)
+                {
+                    var nonJunkSpecs = new (string Sender, string? Verdict, string Source)[]
+                    {
+                        ("unverdicted@news.example", null, ""),
+                        ("keep-agent@bank.example", "keep", "agent"),
+                        ("keep-human@bank.example", "keep", "cli"),
+                        ("mixed-agent@store.example", "mixed", "agent"),
+                        ("mixed-human@store.example", "mixed", "cli"),
+                        ("unsure-agent@misc.example", "unsure", "agent"),
+                        ("unsure-human@misc.example", "unsure", "cli")
+                    };
+                    var subjects = new[] { "Reset your password", "50% off sale", "", "Regular newsletter" };
+                    foreach (var (sender, _, _) in nonJunkSpecs)
+                    {
+                        foreach (var subj in subjects)
+                            msgs.Add(MakePromoMessage("personal", sender, uid, gmMsgId: 20_000UL + uid, gmThreadId: 84_000UL + uid++, subject: subj));
+                    }
+
+                    using var store = new StateStore(dbPath, TextWriter.Null);
+                    store.ApplyUpdates([new PendingStateUpdate("personal", AllFolder, 100, 1, uid - 1, (int)(uid - 1), SpecialUse: "All")], msgs);
+                    store.SetVerdict("eligible@shop.example", "junk", null, source: "agent");
+                    store.SetVerdict("friend@keep.example", "keep", null, source: "cli");
+                    store.SetVerdict("txjunk@shop.example", "junk", null, source: "agent");
+                    store.SetVerdict("humanjunk@shop.example", "junk", null, source: "cli");
+                    store.SetVerdict("promo@paypal.com", "junk", null, source: "cli");
+                    foreach (var (sender, verdict, source) in nonJunkSpecs)
+                    {
+                        if (verdict is not null)
+                            store.SetVerdict(sender, verdict, null, source: source);
+                    }
+                    return;
+                }
+
+                using (var store = new StateStore(dbPath, TextWriter.Null))
+                {
+                    store.ApplyUpdates([new PendingStateUpdate("personal", AllFolder, 100, 1, uid - 1, (int)(uid - 1), SpecialUse: "All")], msgs);
+                    store.SetVerdict("eligible@shop.example", "junk", null, source: "agent");
+                    store.SetVerdict("friend@keep.example", "keep", null, source: "cli");
+                    store.SetVerdict("txjunk@shop.example", "junk", null, source: "agent");
+                    store.SetVerdict("humanjunk@shop.example", "junk", null, source: "cli");
+                    store.SetVerdict("promo@paypal.com", "junk", null, source: "cli");
+                }
+            }
+
+            Seed(baseDb, includeExtraNonJunkSenders: false);
+            Seed(extraDb, includeExtraNonJunkSenders: true);
+
+            var basePlan = CleanupPlanner.CreatePlan(baseDb, CleanupPolicy.Default, new PlanOptions(), NowUtc);
+            var extraPlan = CleanupPlanner.CreatePlan(extraDb, CleanupPolicy.Default, new PlanOptions(), NowUtc);
+
+            Assert.Equal(basePlan.PlanId, extraPlan.PlanId);
+            Assert.Equal(CleanupPlanner.FormatPlanCompact(basePlan), CleanupPlanner.FormatPlanCompact(extraPlan));
+            Assert.Equal(CleanupPlanner.FormatPlanJson(basePlan), CleanupPlanner.FormatPlanJson(extraPlan));
+            Assert.Equal(6, extraPlan.TotalEligibleMessages);
+            var acc = Assert.Single(extraPlan.Accounts);
+            Assert.Equal(2, acc.EligibleSenders.Count);
+            Assert.Equal(2, acc.SkippedSenders.Count);
+            Assert.Equal(1, acc.ExcludedMessagesByReason[CleanupReasons.ThreadUnsafe]);
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
 }

@@ -443,6 +443,10 @@ public static class CleanupPlanner
 
         foreach (var (sender, senderUniqueRows) in uniqueBySender.OrderBy(kv => kv.Key, StringComparer.Ordinal))
         {
+            verdicts.TryGetValue(sender, out var verdict);
+            if (verdict is null || !string.Equals(verdict.Verdict, "junk", StringComparison.OrdinalIgnoreCase))
+                continue;
+
             int unsubCount = 0;
             int importantCount = 0;
             int convCount = 0;
@@ -460,7 +464,6 @@ public static class CleanupPlanner
                     txCount++;
             }
 
-            verdicts.TryGetValue(sender, out var verdict);
             var metrics = new SenderGateMetrics(
                 SenderAddress: sender,
                 TotalMessages: senderUniqueRows.Count,
