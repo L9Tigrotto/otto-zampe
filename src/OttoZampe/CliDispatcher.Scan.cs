@@ -64,7 +64,7 @@ public static partial class CliDispatcher
         var stopwatch = Stopwatch.StartNew();
         var (statePath, reportsDir) = ConfigLoader.ResolveOutputPaths(cli.ConfigPath);
         var options = new ScanOptions(
-            Limit: cli.Limit,
+            Limit: cli.Limit ?? CliOptions.DefaultScanLimit,
             Backfill: cli.Backfill,
             BackfillSize: cli.BackfillSize,
             IncludeConversations: cli.IncludeConversations);

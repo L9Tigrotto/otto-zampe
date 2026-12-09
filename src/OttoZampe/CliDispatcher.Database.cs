@@ -20,8 +20,8 @@ public static partial class CliDispatcher
         {
             var summaryOptions = new SummaryOptions(
                 AccountFilter: cli.AccountFilter,
-                Top: cli.Top,
-                MinCount: cli.MinCount,
+                Top: cli.Top ?? CliOptions.DefaultEvidenceTop,
+                MinCount: cli.MinCount ?? CliOptions.DefaultSummaryMinCount,
                 UnsubOnly: cli.UnsubOnly,
                 Sort: cli.Sort,
                 IncludeConversations: cli.IncludeConversations,
@@ -68,9 +68,9 @@ public static partial class CliDispatcher
         {
             var evidenceOptions = new EvidenceOptions(
                 AccountFilter: cli.AccountFilter,
-                Top: cli.Top,
+                Top: cli.Top ?? CliOptions.DefaultEvidenceTop,
                 Offset: cli.Offset,
-                MinCount: cli.MinCountSpecified ? cli.MinCount : CliOptions.DefaultEvidenceMinCount,
+                MinCount: cli.MinCount ?? CliOptions.DefaultEvidenceMinCount,
                 Unverdicted: cli.Unverdicted,
                 VerdictFilter: cli.VerdictFilter);
             var evidenceResult = DatabaseQuery.LoadEvidence(evidenceStatePath, evidenceOptions);

@@ -64,9 +64,9 @@ public sealed record FolderScanResult(
     Exception? Failure = null);
 
 public sealed record ScanOptions(
-    int Limit = 2000,
+    int Limit = CliOptions.DefaultScanLimit,
     bool Backfill = false,
-    int BackfillSize = 5000,
+    int BackfillSize = CliOptions.DefaultBackfillSize,
     bool IncludeConversations = false);
 
 public sealed record AccountScanResult(

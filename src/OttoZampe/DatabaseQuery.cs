@@ -4,8 +4,8 @@ namespace OttoZampe;
 
 public sealed record SummaryOptions(
     string? AccountFilter = null,
-    int Top = 30,
-    int MinCount = 1,
+    int Top = CliOptions.DefaultEvidenceTop,
+    int MinCount = CliOptions.DefaultSummaryMinCount,
     bool UnsubOnly = false,
     string Sort = "count",
     bool IncludeConversations = false,

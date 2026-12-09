@@ -19,7 +19,7 @@ public static partial class CliDispatcher
             var planOptions = new PlanOptions(
                 AccountFilter: cli.AccountFilter,
                 MinAgeDays: cli.MinAgeDays,
-                Top: cli.TopSpecified ? cli.Top : null,
+                Top: cli.Top,
                 AllowIncompleteBackfill: cli.AllowIncompleteBackfill,
                 ConfigPath: cli.ConfigPath);
 
@@ -118,7 +118,7 @@ public static partial class CliDispatcher
                 PlanId: cli.ApplyPlanId!,
                 AccountName: matchedAccount.Name,
                 SenderFilter: cli.SenderFilter,
-                Limit: cli.LimitSpecified ? cli.Limit : null,
+                Limit: cli.Limit,
                 DryRun: cli.DryRun,
                 ThoroughThreads: cli.ThoroughThreads);
 

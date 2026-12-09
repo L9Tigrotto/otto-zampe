@@ -2,7 +2,7 @@ namespace OttoZampe;
 
 public sealed record CliOptions(
     string ConfigPath,
-    int Limit,
+    int? Limit,
     bool Backfill,
     int BackfillSize,
     int? Parallel,
@@ -17,8 +17,8 @@ public sealed record CliOptions(
     bool IncludeConversations,
     string? Error,
     bool Summary,
-    int Top,
-    int MinCount,
+    int? Top,
+    int? MinCount,
     bool UnsubOnly,
     string Sort,
     string? Format,
@@ -38,26 +38,26 @@ public sealed record CliOptions(
     bool Evidence,
     int Offset,
     bool Unverdicted,
-    bool MinCountSpecified,
     string? ImportVerdictsPath,
     bool DryRun,
     bool Approve,
     bool OverwriteHuman,
     bool Plan,
     int? MinAgeDays,
-    bool TopSpecified,
     string? ApplyPlanId,
     string? UndoRunId,
     string? SenderFilter,
-    bool LimitSpecified,
     bool AllowIncompleteBackfill,
     bool ThoroughThreads)
 {
+    public const int DefaultScanLimit = 2000;
+    public const int DefaultBackfillSize = 5000;
     public const int MaxDefaultParallelism = 6;
     public const int DefaultQueryRows = 200;
     public const int MaxQueryRows = 2000;
     public const int DefaultEvidenceTop = 30;
     public const int MaxEvidenceTop = 200;
+    public const int DefaultSummaryMinCount = 1;
     public const int DefaultEvidenceMinCount = 3;
 
     private static bool HasValueToken(string[] args, int index) =>
@@ -78,9 +78,9 @@ public sealed record CliOptions(
     public static CliOptions Parse(string[] args)
     {
         var configPath = "accounts.json";
-        var limit = 2000;
+        int? limit = null;
         var backfill = false;
-        var backfillSize = 5000;
+        var backfillSize = DefaultBackfillSize;
         int? parallel = null;
         var plain = false;
         var verbose = false;
@@ -94,10 +94,9 @@ public sealed record CliOptions(
         var includeConversations = false;
         var summary = false;
         var evidence = false;
-        var top = 30;
+        int? top = null;
         var offset = 0;
-        var minCount = 1;
-        var minCountSpecified = false;
+        int? minCount = null;
         var unverdicted = false;
         var unsubOnly = false;
         var sort = "count";
@@ -120,11 +119,9 @@ public sealed record CliOptions(
         var overwriteHuman = false;
         var plan = false;
         int? minAgeDays = null;
-        var topSpecified = false;
         string? applyPlanId = null;
         string? undoRunId = null;
         string? senderFilter = null;
-        var limitSpecified = false;
         var allowIncompleteBackfill = false;
         var thoroughThreads = false;
         string? argError = null;
@@ -232,9 +229,10 @@ public sealed record CliOptions(
                     force = true;
                     break;
                 case "--limit" when HasValueToken(args, i + 1):
-                    limitSpecified = true;
-                    if (!int.TryParse(args[++i], out limit) || limit <= 0)
+                    if (!int.TryParse(args[++i], out var parsedLimit) || parsedLimit <= 0)
                         argError ??= "--limit must be a positive integer.";
+                    else
+                        limit = parsedLimit;
                     break;
                 case "--backfill":
                     backfill = true;
@@ -296,9 +294,10 @@ public sealed record CliOptions(
                     evidence = true;
                     break;
                 case "--top" when HasValueToken(args, i + 1):
-                    topSpecified = true;
-                    if (!int.TryParse(args[++i], out top) || top <= 0)
+                    if (!int.TryParse(args[++i], out var parsedTop) || parsedTop <= 0)
                         argError ??= "--top must be a positive integer.";
+                    else
+                        top = parsedTop;
                     break;
                 case "--plan":
                     hasDisallowedAgentCommand = true;
@@ -343,9 +342,10 @@ public sealed record CliOptions(
                         argError ??= "--offset must be a non-negative integer.";
                     break;
                 case "--min-count" when HasValueToken(args, i + 1):
-                    minCountSpecified = true;
-                    if (!int.TryParse(args[++i], out minCount) || minCount <= 0)
+                    if (!int.TryParse(args[++i], out var parsedMinCount) || parsedMinCount <= 0)
                         argError ??= "--min-count must be a positive integer.";
+                    else
+                        minCount = parsedMinCount;
                     break;
                 case "--unverdicted":
                     unverdicted = true;
@@ -477,18 +477,15 @@ public sealed record CliOptions(
             Evidence: evidence,
             Offset: offset,
             Unverdicted: unverdicted,
-            MinCountSpecified: minCountSpecified,
             ImportVerdictsPath: importVerdictsPath,
             DryRun: dryRun,
             Approve: approve,
             OverwriteHuman: overwriteHuman,
             Plan: plan,
             MinAgeDays: minAgeDays,
-            TopSpecified: topSpecified,
             ApplyPlanId: applyPlanId,
             UndoRunId: undoRunId,
             SenderFilter: senderFilter,
-            LimitSpecified: limitSpecified,
             AllowIncompleteBackfill: allowIncompleteBackfill,
             ThoroughThreads: thoroughThreads);
     }
