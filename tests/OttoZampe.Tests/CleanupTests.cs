@@ -1373,6 +1373,9 @@ public class CleanupTests
         ("Subscribe/Unsubscribe", new Regex(@"\.\s*(?:Sub|Unsub)scribe(?:Async)?\b", RegexOptions.Compiled)),
         ("SetMetadata/SetQuota", new Regex(@"\bSet(?:Metadata|Quota)(?:Async)?\b", RegexOptions.Compiled)),
         ("AccessRights/RemoveAccess", new Regex(@"\b(?:(?:Set|Add|Remove)AccessRights|RemoveAccess)(?:Async)?\b", RegexOptions.Compiled)),
+        ("GetMessageAsync/GetMessage", new Regex(@"\bGetMessage(?:Async)?\b", RegexOptions.Compiled)),
+        ("GetBodyPartAsync/GetBodyPart", new Regex(@"\bGetBodyPart(?:Async)?\b", RegexOptions.Compiled)),
+        ("GetStreamAsync/GetStream", new Regex(@"\bGetStream(?:Async)?\b", RegexOptions.Compiled)),
         ("Numeric FolderAccess cast", new Regex(@"\(\s*FolderAccess\s*\)\s*(?:0x[0-9a-fA-F]+|\d+)", RegexOptions.Compiled)),
         ("Dynamic FolderAccess conversion", new Regex(@"\bEnum\s*\.\s*(?:ToObject|Parse)\b[^;\n]*\bFolderAccess\b", RegexOptions.Compiled)),
         ("System.Reflection", new Regex(@"\bSystem\s*\.\s*Reflection\b", RegexOptions.Compiled)),
@@ -1507,6 +1510,12 @@ public class CleanupTests
     [InlineData("await labeler.EnsureLabelExistsAsync(label, ct);")]
     [InlineData("await labeler.OpenFolderReadWriteAsync(folder, ct);")]
     [InlineData("using var l = new GmailLabeler(acc, pwd);")]
+    [InlineData("await folder.GetMessageAsync(uid, ct);")]
+    [InlineData("folder.GetMessage(uid);")]
+    [InlineData("await folder.GetBodyPartAsync(uid, part, ct);")]
+    [InlineData("folder.GetBodyPart(uid, part);")]
+    [InlineData("await folder.GetStreamAsync(uid, part, ct);")]
+    [InlineData("folder.GetStream(uid, part);")]
     public void SourceScan_CatchesBypassSnippetsOutsideGmailLabeler(string snippet)
     {
         var violations = ScanSourceText("OtherFile.cs", snippet, out _);
