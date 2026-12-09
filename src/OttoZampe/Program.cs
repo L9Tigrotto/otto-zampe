@@ -182,17 +182,11 @@ public static class CliDispatcher
             ? ConfigLoader.ResolveAgentStatePath(envLookup, defaultAgentDir)
             : ConfigLoader.ResolveOutputPaths(cli.ConfigPath).StatePath;
 
-        static string MissingDatabaseMessage(string path) =>
-            $"Database not found: {path}. Run a scan first, or pass the same --config you scanned with.";
-
         if (cli.Summary)
         {
             var summaryStatePath = ResolveDbPath();
-            if (!File.Exists(summaryStatePath))
-            {
-                ui.WriteError(MissingDatabaseMessage(summaryStatePath));
+            if (!TryRequireDatabase(summaryStatePath, msg => ui.WriteError(msg)))
                 return 1;
-            }
 
             try
             {
@@ -238,11 +232,8 @@ public static class CliDispatcher
         if (cli.Evidence)
         {
             var evidenceStatePath = ResolveDbPath();
-            if (!File.Exists(evidenceStatePath))
-            {
-                ui.WriteError(MissingDatabaseMessage(evidenceStatePath));
+            if (!TryRequireDatabase(evidenceStatePath, msg => ui.WriteError(msg)))
                 return 1;
-            }
 
             try
             {
@@ -284,11 +275,8 @@ public static class CliDispatcher
         if (cli.Query is not null)
         {
             var queryStatePath = ResolveDbPath();
-            if (!File.Exists(queryStatePath))
-            {
-                errWriter.WriteLine(MissingDatabaseMessage(queryStatePath));
+            if (!TryRequireDatabase(queryStatePath, errWriter.WriteLine))
                 return 1;
-            }
 
             try
             {
@@ -333,19 +321,12 @@ public static class CliDispatcher
             }
 
             var verdictStatePath = ResolveDbPath();
-            if (!File.Exists(verdictStatePath))
-            {
-                ui.WriteError(MissingDatabaseMessage(verdictStatePath));
+            if (!TryRequireDatabase(verdictStatePath, msg => ui.WriteError(msg)))
                 return 1;
-            }
 
             try
             {
-                var verdictSchemaLog = new StringWriter();
-                using var verdictStore = new StateStore(verdictStatePath, verdictSchemaLog, allowMigrate: true);
-                var verdictSchemaMsg = verdictSchemaLog.ToString().Trim();
-                if (verdictSchemaMsg.Length > 0)
-                    ui.WriteInfo(verdictSchemaMsg);
+                using var verdictStore = OpenStore(verdictStatePath, ui.WriteInfo);
 
                 var (normalizedAddress, normalizedVerdict) = verdictStore.ValidateSetVerdict(
                     cli.SetVerdictAddress,
@@ -356,14 +337,8 @@ public static class CliDispatcher
                 if (string.Equals(normalizedVerdict, "junk", StringComparison.Ordinal))
                 {
                     ui.WriteJunkApprovalPreview([normalizedAddress]);
-                    const string expectedToken = "APPROVE 1";
-                    ui.WriteConfirmationPrompt(expectedToken);
-                    var typed = inReader.ReadLine();
-                    if (!string.Equals(typed, expectedToken, StringComparison.Ordinal))
-                    {
-                        ui.WriteWarning(FormatAbortMessage(expectedToken, typed));
+                    if (!ConfirmTyped(ui, inReader, "APPROVE 1"))
                         return 1;
-                    }
                 }
 
                 var record = verdictStore.SetVerdict(
@@ -394,20 +369,13 @@ public static class CliDispatcher
             }
 
             var importStatePath = ResolveDbPath();
-            if (!File.Exists(importStatePath))
-            {
-                ui.WriteError(MissingDatabaseMessage(importStatePath));
+            if (!TryRequireDatabase(importStatePath, msg => ui.WriteError(msg)))
                 return 1;
-            }
 
             try
             {
                 var parsedRows = VerdictImporter.ParseFile(cli.ImportVerdictsPath);
-                var importSchemaLog = new StringWriter();
-                using var importStore = new StateStore(importStatePath, importSchemaLog, allowMigrate: true);
-                var importSchemaMsg = importSchemaLog.ToString().Trim();
-                if (importSchemaMsg.Length > 0)
-                    ui.WriteInfo(importSchemaMsg);
+                using var importStore = OpenStore(importStatePath, ui.WriteInfo);
 
                 IReadOnlyList<string>? confirmedJunk = null;
                 if (cli.Approve && !cli.DryRun)
@@ -423,14 +391,8 @@ public static class CliDispatcher
                     if (junkToApprove.Count > 0)
                     {
                         ui.WriteJunkApprovalPreview(junkToApprove);
-                        var expectedToken = $"APPROVE {junkToApprove.Count}";
-                        ui.WriteConfirmationPrompt(expectedToken);
-                        var typed = inReader.ReadLine();
-                        if (!string.Equals(typed, expectedToken, StringComparison.Ordinal))
-                        {
-                            ui.WriteWarning(FormatAbortMessage(expectedToken, typed));
+                        if (!ConfirmTyped(ui, inReader, $"APPROVE {junkToApprove.Count}"))
                             return 1;
-                        }
                     }
                 }
 
@@ -454,11 +416,8 @@ public static class CliDispatcher
         if (cli.Plan)
         {
             var planStatePath = ResolveDbPath();
-            if (!File.Exists(planStatePath))
-            {
-                ui.WriteError(MissingDatabaseMessage(planStatePath));
+            if (!TryRequireDatabase(planStatePath, msg => ui.WriteError(msg)))
                 return 1;
-            }
 
             try
             {
@@ -485,9 +444,7 @@ public static class CliDispatcher
                     migrationLog: planSchemaLog,
                     progress: planSteps);
 
-                var planSchemaMsg = planSchemaLog.ToString().Trim();
-                if (planSchemaMsg.Length > 0)
-                    ui.WriteWarning(planSchemaMsg);
+                FlushMigrationNotice(planSchemaLog, ui.WriteWarning);
 
                 if (cli.AccountFilter is not null && planResult.Accounts.Count == 0)
                 {
@@ -538,56 +495,24 @@ public static class CliDispatcher
             }
 
             var applyStatePath = ResolveDbPath();
-            if (!File.Exists(applyStatePath))
-            {
-                ui.WriteError(MissingDatabaseMessage(applyStatePath));
+            if (!TryRequireDatabase(applyStatePath, msg => ui.WriteError(msg)))
                 return 1;
-            }
 
             if (!TryLoadAccounts(cli.ConfigPath, ui, out var applyAccounts))
                 return 1;
 
-            var matchedAccount = applyAccounts.FirstOrDefault(
-                a => string.Equals(a.Name, cli.AccountFilter!.Trim(), StringComparison.OrdinalIgnoreCase));
+            var matchedAccount = FindAccount(applyAccounts, cli.AccountFilter!);
             if (matchedAccount is null)
             {
                 ui.WriteError($"Account '{cli.AccountFilter}' not found in '{cli.ConfigPath}'.");
                 return 1;
             }
 
-            PasswordResolutionResult resolution;
-            try
-            {
-                resolution = resolver.Resolve(matchedAccount);
-            }
-            catch (Exception ex)
-            {
-                ui.WriteError($"Credential lookup failed: {ex.Message}", ex);
+            if (!TryResolvePassword(resolver, matchedAccount, ui, out var applyPassword))
                 return 1;
-            }
-
-            if (resolution.Resolved is null)
-            {
-                ui.WriteError(resolution.ErrorMessage ?? "No password found.");
-                return 1;
-            }
 
             using var applyCts = new CancellationTokenSource();
-            ConsoleCancelEventHandler applyCancelHandler = (_, e) =>
-            {
-                try
-                {
-                    if (!applyCts.IsCancellationRequested)
-                    {
-                        e.Cancel = true;
-                        applyCts.Cancel();
-                    }
-                }
-                catch (ObjectDisposedException)
-                {
-                }
-            };
-            Console.CancelKeyPress += applyCancelHandler;
+            using var applyCancelScope = RegisterCancel(applyCts);
             var applyClock = Stopwatch.StartNew();
             string? startedRunId = null;
             var quotedAccount = TerminalText.SanitizeForTerminal(matchedAccount.Name);
@@ -598,13 +523,9 @@ public static class CliDispatcher
                 // Declared inside try so it stops (disposes) before a catch block writes the error or cancel line.
                 using var applySteps = ui.CreateCleanupProgress();
                 var applyPolicy = CleanupPolicy.LoadOrDefault(CleanupPolicy.ResolvePolicyPath(cli.ConfigPath));
-                var applySchemaLog = new StringWriter();
-                using var applyStore = new StateStore(applyStatePath, applySchemaLog, allowMigrate: true);
-                var applySchemaMsg = applySchemaLog.ToString().Trim();
-                if (applySchemaMsg.Length > 0)
-                    ui.WriteInfo(applySchemaMsg);
+                using var applyStore = OpenStore(applyStatePath, ui.WriteInfo);
 
-                await using var labeler = createLabeler(matchedAccount, resolution.Resolved.Password);
+                await using var labeler = createLabeler(matchedAccount, applyPassword!.Password);
                 var applyOptions = new ApplyOptions(
                     PlanId: cli.ApplyPlanId,
                     AccountName: matchedAccount.Name,
@@ -679,10 +600,6 @@ public static class CliDispatcher
                     ui.WriteCommandHint("To undo:", FormatUndoCommand(startedRunId));
                 return 1;
             }
-            finally
-            {
-                Console.CancelKeyPress -= applyCancelHandler;
-            }
         }
 
         if (cli.UndoRunId is not null)
@@ -694,41 +611,20 @@ public static class CliDispatcher
             }
 
             var undoStatePath = ResolveDbPath();
-            if (!File.Exists(undoStatePath))
-            {
-                ui.WriteError(MissingDatabaseMessage(undoStatePath));
+            if (!TryRequireDatabase(undoStatePath, msg => ui.WriteError(msg)))
                 return 1;
-            }
 
             if (!TryLoadAccounts(cli.ConfigPath, ui, out var undoAccounts))
                 return 1;
 
             using var undoCts = new CancellationTokenSource();
-            ConsoleCancelEventHandler undoCancelHandler = (_, e) =>
-            {
-                try
-                {
-                    if (!undoCts.IsCancellationRequested)
-                    {
-                        e.Cancel = true;
-                        undoCts.Cancel();
-                    }
-                }
-                catch (ObjectDisposedException)
-                {
-                }
-            };
-            Console.CancelKeyPress += undoCancelHandler;
+            using var undoCancelScope = RegisterCancel(undoCts);
             var undoClock = Stopwatch.StartNew();
 
             try
             {
                 using var undoSteps = ui.CreateCleanupProgress();
-                var undoSchemaLog = new StringWriter();
-                using var undoStore = new StateStore(undoStatePath, undoSchemaLog, allowMigrate: true);
-                var undoSchemaMsg = undoSchemaLog.ToString().Trim();
-                if (undoSchemaMsg.Length > 0)
-                    ui.WriteInfo(undoSchemaMsg);
+                using var undoStore = OpenStore(undoStatePath, ui.WriteInfo);
 
                 var undoOptions = new UndoOptions(cli.UndoRunId, cli.AccountFilter);
                 string? expectedUndoToken = null;
@@ -738,10 +634,8 @@ public static class CliDispatcher
                     undoAccounts,
                     openLabelerAsync: (account, _) =>
                     {
-                        var res = resolver.Resolve(account);
-                        if (res.Resolved is null)
-                            throw new InvalidOperationException(res.ErrorMessage ?? "No password found.");
-                        return Task.FromResult(createLabeler(account, res.Resolved.Password));
+                        var resolved = ResolvePasswordOrThrow(resolver, account, wrapLookupException: false);
+                        return Task.FromResult(createLabeler(account, resolved.Password));
                     },
                     undoOptions,
                     onPreview: preview => ui.WriteUndoPreview(preview),
@@ -789,10 +683,6 @@ public static class CliDispatcher
                 ui.WriteError(ImapScanner.FormatImapErrorMessage(undoAccLabel, ex), ex);
                 return 1;
             }
-            finally
-            {
-                Console.CancelKeyPress -= undoCancelHandler;
-            }
         }
 
         if (cli.SetPasswordAccount is not null)
@@ -813,8 +703,7 @@ public static class CliDispatcher
             if (!TryLoadAccounts(cli.ConfigPath, ui, out var configuredAccounts))
                 return 1;
 
-            var matched = configuredAccounts.FirstOrDefault(
-                a => string.Equals(a.Name, cli.SetPasswordAccount.Trim(), StringComparison.OrdinalIgnoreCase));
+            var matched = FindAccount(configuredAccounts, cli.SetPasswordAccount);
             if (matched is null)
             {
                 ui.WriteError($"Account '{cli.SetPasswordAccount}' not found in '{cli.ConfigPath}'.");
@@ -949,13 +838,8 @@ public static class CliDispatcher
 
                 ui.WriteRebindPreview(pendingRebinds.Select(r => (r.Normalized, r.OldBinding, r.NewBinding)).ToList());
                 var expectedToken = $"REBIND {pendingRebinds.Count.ToString(System.Globalization.CultureInfo.InvariantCulture)}";
-                ui.WriteConfirmationPrompt(expectedToken);
-                var typed = inReader.ReadLine();
-                if (!string.Equals(typed, expectedToken, StringComparison.Ordinal))
-                {
-                    ui.WriteWarning(FormatAbortMessage(expectedToken, typed));
+                if (!ConfirmTyped(ui, inReader, expectedToken))
                     return 1;
-                }
 
                 foreach (var (account, normalized, _, _) in pendingRebinds)
                 {
@@ -976,36 +860,20 @@ public static class CliDispatcher
 
         if (cli.AccountFilter is not null)
         {
-            var filtered = accounts
-                .Where(a => string.Equals(a.Name, cli.AccountFilter.Trim(), StringComparison.OrdinalIgnoreCase))
-                .ToList();
-            if (filtered.Count == 0)
+            var matched = FindAccount(accounts, cli.AccountFilter);
+            if (matched is null)
             {
                 ui.WriteError($"Account '{cli.AccountFilter}' not found in '{cli.ConfigPath}'.");
                 return 1;
             }
-            accounts = filtered;
+            accounts = [matched];
         }
 
         if (cli.ListFolders)
         {
             var listParallel = CliOptions.ResolveParallelism(cli.Parallel, accounts.Count);
             using var listCts = new CancellationTokenSource();
-            ConsoleCancelEventHandler listCancelHandler = (_, e) =>
-            {
-                try
-                {
-                    if (!listCts.IsCancellationRequested)
-                    {
-                        e.Cancel = true;
-                        listCts.Cancel();
-                    }
-                }
-                catch (ObjectDisposedException)
-                {
-                }
-            };
-            Console.CancelKeyPress += listCancelHandler;
+            using var listCancelScope = RegisterCancel(listCts);
 
             try
             {
@@ -1013,20 +881,8 @@ public static class CliDispatcher
                     accounts,
                     async (account, ct) =>
                     {
-                        PasswordResolutionResult resolution;
-                        try
-                        {
-                            resolution = resolver.Resolve(account);
-                        }
-                        catch (Exception ex)
-                        {
-                            throw new InvalidOperationException($"Credential lookup failed: {ex.Message}", ex);
-                        }
-
-                        if (resolution.Resolved is null)
-                            throw new InvalidOperationException(resolution.ErrorMessage ?? "No password found.");
-
-                        return await ImapScanner.ListAccountFoldersAsync(account, resolution.Resolved.Password, ct);
+                        var resolved = ResolvePasswordOrThrow(resolver, account, wrapLookupException: true);
+                        return await ImapScanner.ListAccountFoldersAsync(account, resolved.Password, ct);
                     },
                     listParallel,
                     listCts.Token);
@@ -1039,10 +895,6 @@ public static class CliDispatcher
             {
                 ui.WriteWarning("Folder listing cancelled.");
                 return 130;
-            }
-            finally
-            {
-                Console.CancelKeyPress -= listCancelHandler;
             }
         }
 
@@ -1064,11 +916,10 @@ public static class CliDispatcher
         if (redundantGmailAccounts.Count > 0)
             ui.WriteInfo($"Hint: on Gmail ({string.Join(", ", redundantGmailAccounts)}), 'all' already contains INBOX.");
 
-        var schemaLog = new StringWriter();
         StateStore state;
         try
         {
-            state = new StateStore(statePath, schemaLog);
+            state = OpenStore(statePath, ui.WriteWarning);
         }
         catch (Exception ex)
         {
@@ -1076,12 +927,88 @@ public static class CliDispatcher
             return 1;
         }
         using var _stateScope = state;
-        var schemaMessage = schemaLog.ToString().Trim();
-        if (schemaMessage.Length > 0)
-            ui.WriteWarning(schemaMessage);
 
         using var cts = new CancellationTokenSource();
-        ConsoleCancelEventHandler cancelHandler = (_, e) =>
+        using var scanCancelScope = RegisterCancel(cts);
+
+        MultiAccountScanResult scanResult = null!;
+        try
+        {
+            await ui.RunWithProgressAsync(accounts, async reporter =>
+            {
+                scanResult = await ImapScanner.ScanAccountsAsync(
+                    accounts,
+                    async (account, accountReporter, ct) =>
+                    {
+                        var resolved = ResolvePasswordOrThrow(resolver, account, wrapLookupException: true);
+                        accountReporter.ReportStatus(account.Name, null, $"password from {resolved.SourceLabel}");
+
+                        return await ImapScanner.ScanAccountAsync(
+                            account,
+                            resolved.Password,
+                            state,
+                            options,
+                            accountReporter,
+                            cancellationToken: ct);
+                    },
+                    maxParallel,
+                    reporter,
+                    cts.Token);
+            });
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested)
+        {
+            ui.WriteWarning("Scan cancelled; no report written and no state updated.");
+            return 130;
+        }
+
+        if (cts.IsCancellationRequested)
+        {
+            ui.WriteWarning("Scan cancelled; no report written and no state updated.");
+            return 130;
+        }
+
+        string reportPath;
+        try
+        {
+            reportPath = Reporter.WriteReportAndCommit(
+                reportsDir,
+                DateTimeOffset.Now,
+                scanResult.Messages,
+                scanResult.FolderProgress,
+                state,
+                scanResult.PendingStateUpdates,
+                scanResult.SkippedConversations,
+                scanResult.PersistedMessages);
+        }
+        catch (Exception ex)
+        {
+            ui.WriteErrors([.. scanResult.Errors, new ScanError("report", $"Failed to write report or save state: {ex.Message}", ex)]);
+            return 1;
+        }
+
+        stopwatch.Stop();
+        var groups = Reporter.GroupBySender(scanResult.Messages);
+        ui.WriteSummary(
+            groups,
+            scanResult.Messages.Count,
+            cli.Backfill,
+            scanResult.FolderProgress,
+            skippedConversations: scanResult.SkippedConversations);
+        ui.WriteErrors(scanResult.Errors);
+        ui.WriteFooter(reportPath, stopwatch.Elapsed);
+
+        return scanResult.HadError ? 1 : 0;
+    }
+
+    private sealed class CancelKeyRegistration(ConsoleCancelEventHandler handler) : IDisposable
+    {
+        public void Dispose() => Console.CancelKeyPress -= handler;
+    }
+
+    private static IDisposable RegisterCancel(CancellationTokenSource cts)
+    {
+        ConsoleCancelEventHandler handler = (_, e) =>
         {
             // First Ctrl+C cancels gracefully without writing report or state; a second falls back to default abort.
             try
@@ -1096,96 +1023,97 @@ public static class CliDispatcher
             {
             }
         };
-        Console.CancelKeyPress += cancelHandler;
+        Console.CancelKeyPress += handler;
+        return new CancelKeyRegistration(handler);
+    }
 
-        MultiAccountScanResult scanResult = null!;
+    private static bool TryRequireDatabase(string path, Action<string> writeError)
+    {
+        if (File.Exists(path))
+            return true;
+
+        writeError($"Database not found: {path}. Run a scan first, or pass the same --config you scanned with.");
+        return false;
+    }
+
+    private static void FlushMigrationNotice(StringWriter schemaLog, Action<string> writeNotice)
+    {
+        var message = schemaLog.ToString().Trim();
+        if (message.Length > 0)
+            writeNotice(message);
+    }
+
+    private static StateStore OpenStore(string path, Action<string> writeNotice)
+    {
+        var schemaLog = new StringWriter();
+        var store = new StateStore(path, schemaLog, allowMigrate: true);
+        FlushMigrationNotice(schemaLog, writeNotice);
+        return store;
+    }
+
+    private static bool TryResolvePassword(PasswordResolver resolver, AccountConfig account, ConsoleUi ui, out ResolvedPassword? resolved)
+    {
+        PasswordResolutionResult resolution;
         try
+        {
+            resolution = resolver.Resolve(account);
+        }
+        catch (Exception ex)
+        {
+            ui.WriteError($"Credential lookup failed: {ex.Message}", ex);
+            resolved = null;
+            return false;
+        }
+
+        if (resolution.Resolved is null)
+        {
+            ui.WriteError(resolution.ErrorMessage ?? "No password found.");
+            resolved = null;
+            return false;
+        }
+
+        resolved = resolution.Resolved;
+        return true;
+    }
+
+    private static ResolvedPassword ResolvePasswordOrThrow(PasswordResolver resolver, AccountConfig account, bool wrapLookupException)
+    {
+        PasswordResolutionResult resolution;
+        if (wrapLookupException)
         {
             try
             {
-                await ui.RunWithProgressAsync(accounts, async reporter =>
-                {
-                    scanResult = await ImapScanner.ScanAccountsAsync(
-                        accounts,
-                        async (account, accountReporter, ct) =>
-                        {
-                            PasswordResolutionResult resolution;
-                            try
-                            {
-                                resolution = resolver.Resolve(account);
-                            }
-                            catch (Exception ex)
-                            {
-                                throw new InvalidOperationException($"Credential lookup failed: {ex.Message}", ex);
-                            }
-
-                            if (resolution.Resolved is null)
-                                throw new InvalidOperationException(resolution.ErrorMessage ?? "No password found.");
-
-                            accountReporter.ReportStatus(account.Name, null, $"password from {resolution.Resolved.SourceLabel}");
-
-                            return await ImapScanner.ScanAccountAsync(
-                                account,
-                                resolution.Resolved.Password,
-                                state,
-                                options,
-                                accountReporter,
-                                cancellationToken: ct);
-                        },
-                        maxParallel,
-                        reporter,
-                        cts.Token);
-                });
-            }
-            catch (OperationCanceledException) when (cts.IsCancellationRequested)
-            {
-                ui.WriteWarning("Scan cancelled; no report written and no state updated.");
-                return 130;
-            }
-
-            if (cts.IsCancellationRequested)
-            {
-                ui.WriteWarning("Scan cancelled; no report written and no state updated.");
-                return 130;
-            }
-
-            string reportPath;
-            try
-            {
-                reportPath = Reporter.WriteReportAndCommit(
-                    reportsDir,
-                    DateTimeOffset.Now,
-                    scanResult.Messages,
-                    scanResult.FolderProgress,
-                    state,
-                    scanResult.PendingStateUpdates,
-                    scanResult.SkippedConversations,
-                    scanResult.PersistedMessages);
+                resolution = resolver.Resolve(account);
             }
             catch (Exception ex)
             {
-                ui.WriteErrors([.. scanResult.Errors, new ScanError("report", $"Failed to write report or save state: {ex.Message}", ex)]);
-                return 1;
+                throw new InvalidOperationException($"Credential lookup failed: {ex.Message}", ex);
             }
-
-            stopwatch.Stop();
-            var groups = Reporter.GroupBySender(scanResult.Messages);
-            ui.WriteSummary(
-                groups,
-                scanResult.Messages.Count,
-                cli.Backfill,
-                scanResult.FolderProgress,
-                skippedConversations: scanResult.SkippedConversations);
-            ui.WriteErrors(scanResult.Errors);
-            ui.WriteFooter(reportPath, stopwatch.Elapsed);
-
-            return scanResult.HadError ? 1 : 0;
         }
-        finally
+        else
         {
-            Console.CancelKeyPress -= cancelHandler;
+            resolution = resolver.Resolve(account);
         }
+
+        if (resolution.Resolved is null)
+            throw new InvalidOperationException(resolution.ErrorMessage ?? "No password found.");
+
+        return resolution.Resolved;
     }
+
+    private static bool ConfirmTyped(ConsoleUi ui, TextReader inReader, string expectedToken)
+    {
+        ui.WriteConfirmationPrompt(expectedToken);
+        var typed = inReader.ReadLine();
+        if (string.Equals(typed, expectedToken, StringComparison.Ordinal))
+            return true;
+
+        ui.WriteWarning(FormatAbortMessage(expectedToken, typed));
+        return false;
+    }
+
+    private static AccountConfig? FindAccount(IEnumerable<AccountConfig> accounts, string name) =>
+        accounts.FirstOrDefault(a => string.Equals(a.Name, name.Trim(), StringComparison.OrdinalIgnoreCase));
 
     private static string FormatAbortMessage(string? expectedToken, string? typed)
     {
