@@ -5,6 +5,7 @@ public static partial class ImapScanner
     public static bool HasListSignal(ScannedMessage message) =>
         HasHeaderValue(message.ListId) || HasHeaderValue(message.ListUnsubscribe);
 
+    // Scan-time conversation rule (paired with DatabaseQuery.IsConversation, StateStore.PropagateConversationThreads, CleanupPlanner.PlanAccount); uses raw References and excludes junk folders for own-sent mail.
     public static List<ScannedMessage> ClassifyConversations(
         IReadOnlyList<ScannedMessage> messages,
         IReadOnlyCollection<string> ownerAddresses)

@@ -618,6 +618,30 @@ public static class CleanupRunner
         var skippedByReason = new Dictionary<string, int>(StringComparer.Ordinal);
         var readyToUndo = new List<(CleanupActionRecord Action, uint LiveUid, string LiveSender)>();
 
+        void TryAcceptUndo(CleanupActionRecord action, uint liveUid, Dictionary<uint, LiveMessageMetadata> liveByUid)
+        {
+            if (!liveByUid.TryGetValue(liveUid, out var live))
+            {
+                Counts.Increment(skippedByReason, CleanupReasons.MissingLive);
+                return;
+            }
+
+            var liveKey = CleanupGate.FormatGmailMessageKey(live.GmailMessageId);
+            if (!string.Equals(liveKey, action.MessageKey, StringComparison.Ordinal))
+            {
+                Counts.Increment(skippedByReason, CleanupReasons.MessageKeyMismatch);
+                return;
+            }
+
+            if (!live.GmailLabels.Any(l => string.Equals(l, action.Label, StringComparison.OrdinalIgnoreCase)))
+            {
+                Counts.Increment(skippedByReason, CleanupReasons.LabelNotPresent);
+                return;
+            }
+
+            readyToUndo.Add((action, live.Uid, StateStore.NormalizeSenderAddress(live.FromAddress)));
+        }
+
         if (!uidValidityChanged)
         {
             for (int offset = 0; offset < activeActions.Count; offset += FetchChunkSize)
@@ -629,28 +653,7 @@ public static class CleanupRunner
                 reporter?.Count(MetadataStep, offset + chunk.Count, activeActions.Count, "fetching");
 
                 foreach (var action in chunk)
-                {
-                    if (!liveByUid.TryGetValue(action.Uid, out var live))
-                    {
-                        Counts.Increment(skippedByReason, CleanupReasons.MissingLive);
-                        continue;
-                    }
-
-                    var liveKey = CleanupGate.FormatGmailMessageKey(live.GmailMessageId);
-                    if (!string.Equals(liveKey, action.MessageKey, StringComparison.Ordinal))
-                    {
-                        Counts.Increment(skippedByReason, CleanupReasons.MessageKeyMismatch);
-                        continue;
-                    }
-
-                    if (!live.GmailLabels.Any(l => string.Equals(l, action.Label, StringComparison.OrdinalIgnoreCase)))
-                    {
-                        Counts.Increment(skippedByReason, CleanupReasons.LabelNotPresent);
-                        continue;
-                    }
-
-                    readyToUndo.Add((action, live.Uid, StateStore.NormalizeSenderAddress(live.FromAddress)));
-                }
+                    TryAcceptUndo(action, action.Uid, liveByUid);
             }
         }
         else
@@ -691,28 +694,7 @@ public static class CleanupRunner
                 reporter?.Count(MetadataStep, offset + chunk.Count, located.Count, "fetching");
 
                 foreach (var (action, liveUid) in chunk)
-                {
-                    if (!liveByUid.TryGetValue(liveUid, out var live))
-                    {
-                        Counts.Increment(skippedByReason, CleanupReasons.MissingLive);
-                        continue;
-                    }
-
-                    var liveKey = CleanupGate.FormatGmailMessageKey(live.GmailMessageId);
-                    if (!string.Equals(liveKey, action.MessageKey, StringComparison.Ordinal))
-                    {
-                        Counts.Increment(skippedByReason, CleanupReasons.MessageKeyMismatch);
-                        continue;
-                    }
-
-                    if (!live.GmailLabels.Any(l => string.Equals(l, action.Label, StringComparison.OrdinalIgnoreCase)))
-                    {
-                        Counts.Increment(skippedByReason, CleanupReasons.LabelNotPresent);
-                        continue;
-                    }
-
-                    readyToUndo.Add((action, live.Uid, StateStore.NormalizeSenderAddress(live.FromAddress)));
-                }
+                    TryAcceptUndo(action, liveUid, liveByUid);
             }
         }
 

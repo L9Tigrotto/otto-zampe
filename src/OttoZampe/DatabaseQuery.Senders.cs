@@ -40,6 +40,26 @@ public static partial class DatabaseQuery
     private static int ComputePercent(int part, int total) =>
         total <= 0 ? 0 : (int)Math.Round(100.0 * part / total, MidpointRounding.AwayFromZero);
 
+    internal static bool HasStoredListSignal(bool hasListUnsubscribe, string? listId) =>
+        hasListUnsubscribe || ImapScanner.HasHeaderValue(listId);
+
+    // Read-time conversation rule (paired with ImapScanner.ClassifyConversations, StateStore.PropagateConversationThreads, CleanupPlanner.PlanAccount).
+    private static bool IsConversation(StoredMessageRow m, HashSet<(string Account, string ThreadId)> conversationThreads) =>
+        !m.HasListSignal
+        && (m.StoredIsConversation
+            || m.HasInReplyTo
+            || (m.GmThreadId is not null && conversationThreads.Contains((m.Account, m.GmThreadId))));
+
+    private static void UpdateDateRange(ref string? firstDate, ref string? lastDate, string? date)
+    {
+        if (string.IsNullOrWhiteSpace(date))
+            return;
+        if (firstDate is null || string.CompareOrdinal(date, firstDate) < 0)
+            firstDate = date;
+        if (lastDate is null || string.CompareOrdinal(date, lastDate) > 0)
+            lastDate = date;
+    }
+
     private static bool MatchesVerdictFilter(VerdictRecord? verdictRecord, string? filter)
     {
         if (filter is null)
@@ -95,7 +115,7 @@ public static partial class DatabaseQuery
             var storedIsConversation = reader.GetInt64(8) != 0;
             var rawLabels = reader.IsDBNull(9) ? null : reader.GetString(9);
 
-            var hasListSignal = hasUnsub || ImapScanner.HasHeaderValue(listId);
+            var hasListSignal = HasStoredListSignal(hasUnsub, listId);
             if (!hasListSignal
                 && (hasInReplyTo || storedIsConversation)
                 && !string.IsNullOrWhiteSpace(gmThreadId))
@@ -152,10 +172,7 @@ public static partial class DatabaseQuery
                 Counts.Increment(labelTotals, label);
 
             // Evaluate conversations at read time from stored signals so batching across runs cannot change results.
-            var isConversation = !m.HasListSignal
-                && (m.StoredIsConversation
-                    || m.HasInReplyTo
-                    || (m.GmThreadId is not null && conversationThreads.Contains((m.Account, m.GmThreadId))));
+            var isConversation = IsConversation(m, conversationThreads);
 
             if (isConversation && !options.IncludeConversations)
             {
@@ -178,13 +195,7 @@ public static partial class DatabaseQuery
             if (m.HasListUnsubscribe)
                 bucket.HasListUnsubscribe = true;
 
-            if (!string.IsNullOrWhiteSpace(m.Date))
-            {
-                if (bucket.FirstDate is null || string.CompareOrdinal(m.Date, bucket.FirstDate) < 0)
-                    bucket.FirstDate = m.Date;
-                if (bucket.LastDate is null || string.CompareOrdinal(m.Date, bucket.LastDate) > 0)
-                    bucket.LastDate = m.Date;
-            }
+            bucket.TrackDate(m.Date);
 
             foreach (var label in labels)
                 Counts.Increment(bucket.LabelCounts, label);
@@ -302,11 +313,7 @@ public static partial class DatabaseQuery
             if (m.HasListUnsubscribe)
                 bucket.UnsubCount++;
 
-            var isConversation = !m.HasListSignal
-                && (m.StoredIsConversation
-                    || m.HasInReplyTo
-                    || (m.GmThreadId is not null && conversationThreads.Contains((m.Account, m.GmThreadId))));
-            if (isConversation)
+            if (IsConversation(m, conversationThreads))
                 bucket.ConversationCount++;
 
             if (ParseStoredLabels(m.RawLabels)
@@ -315,13 +322,7 @@ public static partial class DatabaseQuery
                 bucket.ImportantCount++;
             }
 
-            if (!string.IsNullOrWhiteSpace(m.Date))
-            {
-                if (bucket.FirstDate is null || string.CompareOrdinal(m.Date, bucket.FirstDate) < 0)
-                    bucket.FirstDate = m.Date;
-                if (bucket.LastDate is null || string.CompareOrdinal(m.Date, bucket.LastDate) > 0)
-                    bucket.LastDate = m.Date;
-            }
+            bucket.TrackDate(m.Date);
 
             var cleanSubject = TerminalText.SanitizeForTerminal(m.Subject);
             var normalizedSubject = NormalizeSubjectForDistinct(cleanSubject);
@@ -473,8 +474,16 @@ public static partial class DatabaseQuery
         public int Count { get; set; }
         public bool HasListUnsubscribe { get; set; }
         public HashSet<string> Accounts { get; } = new(StringComparer.OrdinalIgnoreCase);
-        public string? FirstDate { get; set; }
-        public string? LastDate { get; set; }
+        public string? FirstDate { get; private set; }
+        public string? LastDate { get; private set; }
+        public void TrackDate(string? date)
+        {
+            var first = FirstDate;
+            var last = LastDate;
+            UpdateDateRange(ref first, ref last, date);
+            FirstDate = first;
+            LastDate = last;
+        }
         public Dictionary<string, int> LabelCounts { get; } = new(StringComparer.Ordinal);
         public List<string> SampleSubjects { get; } = [];
         public HashSet<string> SeenSubjects { get; } = new(StringComparer.OrdinalIgnoreCase);
@@ -485,8 +494,16 @@ public static partial class DatabaseQuery
         public string Sender { get; } = sender;
         public int Count { get; set; }
         public HashSet<string> Accounts { get; } = new(StringComparer.OrdinalIgnoreCase);
-        public string? FirstDate { get; set; }
-        public string? LastDate { get; set; }
+        public string? FirstDate { get; private set; }
+        public string? LastDate { get; private set; }
+        public void TrackDate(string? date)
+        {
+            var first = FirstDate;
+            var last = LastDate;
+            UpdateDateRange(ref first, ref last, date);
+            FirstDate = first;
+            LastDate = last;
+        }
         public HashSet<string> DistinctSubjects { get; } = new(StringComparer.Ordinal);
         public int UnsubCount { get; set; }
         public int ConversationCount { get; set; }

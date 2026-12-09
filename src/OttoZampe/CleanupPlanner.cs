@@ -318,24 +318,29 @@ public static partial class CleanupPlanner
         IReadOnlySet<string> ownerAddresses,
         string? configPath = null)
     {
+        (AccountPlanResult, List<PlanMessageRecord>) Refuse(string code, string reason, string? refusedAllFolder) =>
+        (
+            new AccountPlanResult(
+                Account: account,
+                AllFolder: refusedAllFolder,
+                Refused: true,
+                RefusalReason: reason,
+                EligibleSenders: [],
+                SkippedSenders: BuildRefusedSkippedSenders(uniqueRows, verdicts, code),
+                TotalEligibleMessages: 0,
+                TotalEligibleSenders: 0,
+                ExcludedMessagesByReason: new Dictionary<string, int>(StringComparer.Ordinal),
+                RefusalCode: code),
+            []
+        );
+
         var allFolder = FindGmailAllFolder(allCopies, accountFolderStates);
         if (allFolder is null)
         {
-            var skippedJunk = BuildRefusedSkippedSenders(uniqueRows, verdicts, CleanupReasons.NoAllFolder);
-            var refusalMsg = $"Account '{account}' has no scanned Gmail 'all' folder with gm_thread_id; thread safety cannot be checked.";
-            return (
-                new AccountPlanResult(
-                    Account: account,
-                    AllFolder: null,
-                    Refused: true,
-                    RefusalReason: refusalMsg,
-                    EligibleSenders: [],
-                    SkippedSenders: skippedJunk,
-                    TotalEligibleMessages: 0,
-                    TotalEligibleSenders: 0,
-                    ExcludedMessagesByReason: new Dictionary<string, int>(StringComparer.Ordinal),
-                    RefusalCode: CleanupReasons.NoAllFolder),
-                []);
+            return Refuse(
+                CleanupReasons.NoAllFolder,
+                $"Account '{account}' has no scanned Gmail 'all' folder with gm_thread_id; thread safety cannot be checked.",
+                refusedAllFolder: null);
         }
 
         // Fail closed: a missing folder_state row or first_uid != 1 means coverage down to UID 1 is not proven.
@@ -344,33 +349,20 @@ public static partial class CleanupPlanner
         if (!allowIncompleteBackfill && allFolderState is not { FirstUid: 1 })
         {
             var firstUidText = allFolderState is null ? "missing" : allFolderState.FirstUid.ToString(CultureInfo.InvariantCulture);
-            var skippedJunk = BuildRefusedSkippedSenders(uniqueRows, verdicts, CleanupReasons.IncompleteBackfill);
             var configArg = !string.IsNullOrWhiteSpace(configPath) && ConfigLoader.IsNonDefaultConfigPath(configPath)
                 ? $" --config \"{configPath}\""
                 : "";
             var refusalMsg =
                 $"Account '{account}' all-mail folder '{allFolder}' backfill is incomplete (first_uid={firstUidText}, need 1). " +
                 $"Run '{CliDispatcher.SelfCommand()} --backfill --account \"{account}\"{configArg}' until fully covered (or pass --allow-incomplete-backfill).";
-            return (
-                new AccountPlanResult(
-                    Account: account,
-                    AllFolder: allFolder,
-                    Refused: true,
-                    RefusalReason: refusalMsg,
-                    EligibleSenders: [],
-                    SkippedSenders: skippedJunk,
-                    TotalEligibleMessages: 0,
-                    TotalEligibleSenders: 0,
-                    ExcludedMessagesByReason: new Dictionary<string, int>(StringComparer.Ordinal),
-                    RefusalCode: CleanupReasons.IncompleteBackfill),
-                []);
+            return Refuse(CleanupReasons.IncompleteBackfill, refusalMsg, refusedAllFolder: allFolder);
         }
 
-        // Propagate conversation signal across all scanned folder copies of this account.
+        // Differs from DatabaseQuery.IsConversation/ImapScanner.ClassifyConversations: also treats Sent-labelled copies and current accounts.json aliases (even in Spam) as conversations.
         var conversationThreads = new HashSet<string>(StringComparer.Ordinal);
         foreach (var copy in allCopies)
         {
-            var hasListSignal = copy.HasListUnsubscribe || ImapScanner.HasHeaderValue(copy.ListId);
+            var hasListSignal = DatabaseQuery.HasStoredListSignal(copy.HasListUnsubscribe, copy.ListId);
             var isOwnerSent = IsOwnerSentCopy(copy, ownerAddresses);
             if ((!hasListSignal && (copy.StoredIsConversation || copy.HasInReplyTo || isOwnerSent))
                 && copy.GmThreadId is not null)
@@ -381,8 +373,7 @@ public static partial class CleanupPlanner
 
         bool IsEffectiveConversation(RawMessageRow row)
         {
-            var hasListSignal = row.HasListUnsubscribe || ImapScanner.HasHeaderValue(row.ListId);
-            if (hasListSignal)
+            if (DatabaseQuery.HasStoredListSignal(row.HasListUnsubscribe, row.ListId))
                 return false;
             return row.StoredIsConversation
                 || row.HasInReplyTo

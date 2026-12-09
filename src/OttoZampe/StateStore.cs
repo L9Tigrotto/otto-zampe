@@ -310,6 +310,7 @@ public sealed partial class StateStore : IDisposable
         });
     }
 
+    // SQL conversation propagation (paired with ImapScanner.ClassifyConversations, DatabaseQuery.IsConversation, CleanupPlanner.PlanAccount); tests list_id IS NULL rather than C# HasHeaderValue.
     private void PropagateConversationThreads(SqliteTransaction transaction, IReadOnlyList<ScannedMessage> batchMessages)
     {
         // Restrict propagation to the distinct (account, gm_thread_id) pairs touched by this batch using idx_messages_account_thread.
