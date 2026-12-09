@@ -859,7 +859,7 @@ public class ApplyUndoTests
         var progress = new List<string>();
         var quiet = await CleanupRunner.ApplyAsync(
             openStore, account, fake, new ApplyOptions(planId, "personal", DryRun: true),
-            _ => { }, _ => null, nowUtc: NowUtc, batchDelay: TimeSpan.Zero, onProgress: progress.Add);
+            _ => { }, _ => null, nowUtc: NowUtc, batchDelay: TimeSpan.Zero, onLine: progress.Add);
         Assert.Equal(5, quiet.CandidateCount);
         Assert.False(quiet.SkippedByReason.ContainsKey(CleanupReasons.ThreadUnsafe));
         Assert.Equal(new uint[] { 6 }, fake.UidFromSearches);
@@ -909,7 +909,7 @@ public class ApplyUndoTests
             var thoroughProgress = new List<string>();
             var thorough = await CleanupRunner.ApplyAsync(
                 openStore, account, fake, new ApplyOptions(planId, "personal", DryRun: true, ThoroughThreads: true),
-                _ => { }, _ => null, nowUtc: NowUtc, batchDelay: TimeSpan.Zero, onProgress: thoroughProgress.Add);
+                _ => { }, _ => null, nowUtc: NowUtc, batchDelay: TimeSpan.Zero, onLine: thoroughProgress.Add);
             Assert.Equal(3, thorough.CandidateCount);
             Assert.Equal(2, thorough.SkippedByReason[CleanupReasons.ThreadUnsafe]);
             Assert.Equal(3, fake.ThreadSearchCount);
@@ -993,7 +993,7 @@ public class ApplyUndoTests
         var progress = new List<string>();
         var res = await CleanupRunner.ApplyAsync(
             openStore, account, fake, new ApplyOptions(plan.PlanId!, "personal", DryRun: true),
-            _ => { }, _ => null, nowUtc: NowUtc, batchDelay: TimeSpan.Zero, onProgress: progress.Add);
+            _ => { }, _ => null, nowUtc: NowUtc, batchDelay: TimeSpan.Zero, onLine: progress.Add);
 
         Assert.Equal((int)planned - 2, res.CandidateCount);
         Assert.Equal(2, res.SkippedByReason[CleanupReasons.ThreadUnsafe]);
@@ -1015,7 +1015,7 @@ public class ApplyUndoTests
         var thoroughProgress = new List<string>();
         var thorough = await CleanupRunner.ApplyAsync(
             openStore, account, thoroughFake, new ApplyOptions(plan.PlanId!, "personal", DryRun: true, ThoroughThreads: true),
-            _ => { }, _ => null, nowUtc: NowUtc, batchDelay: TimeSpan.Zero, onProgress: thoroughProgress.Add);
+            _ => { }, _ => null, nowUtc: NowUtc, batchDelay: TimeSpan.Zero, onLine: thoroughProgress.Add);
         Assert.Equal(res.CandidateCount, thorough.CandidateCount);
         Assert.Equal(6000, thoroughFake.ThreadSearchCount);
         Assert.Empty(thoroughFake.UidFromSearches);

@@ -151,7 +151,7 @@ public static partial class CleanupPlanner
         DateTimeOffset? nowUtc = null,
         IReadOnlyDictionary<string, IReadOnlySet<string>>? ownerAddressesByAccount = null,
         TextWriter? migrationLog = null,
-        ICleanupProgress? progress = null)
+        ICleanupProgress? steps = null)
     {
         if (!File.Exists(dbPath))
             throw new FileNotFoundException($"Database not found: {dbPath}", dbPath);
@@ -170,8 +170,8 @@ public static partial class CleanupPlanner
         var createdAtStr = Iso.Utc(utcNow);
         var expiresAtStr = Iso.Utc(utcNow.AddDays(PlanExpiryDays));
 
-        progress?.Start([ReadStep, EvaluateStep, SaveStep]);
-        progress?.Status(ReadStep, "reading");
+        steps?.Start([ReadStep, EvaluateStep, SaveStep]);
+        steps?.Status(ReadStep, "reading");
         using var store = new StateStore(dbPath, migrationLog ?? TextWriter.Null, allowMigrate: true);
         using var readConn = DatabaseQuery.OpenReadOnlyConnection(dbPath, allowReadTransaction: true);
 
@@ -190,7 +190,7 @@ public static partial class CleanupPlanner
             readTx.Commit();
         }
 
-        progress?.Done(ReadStep);
+        steps?.Done(ReadStep);
 
         var accountNames = allCopies
             .Select(r => r.Account)
@@ -200,7 +200,7 @@ public static partial class CleanupPlanner
 
         var accountResults = new List<AccountPlanResult>(accountNames.Count);
         var persistedMessages = new List<PlanMessageRecord>();
-        progress?.Count(EvaluateStep, 0, accountNames.Count, "evaluating");
+        steps?.Count(EvaluateStep, 0, accountNames.Count, "evaluating");
 
         foreach (var account in accountNames)
         {
@@ -228,10 +228,10 @@ public static partial class CleanupPlanner
 
             accountResults.Add(accountResult);
             persistedMessages.AddRange(accountPlannedMessages);
-            progress?.Count(EvaluateStep, accountResults.Count, accountNames.Count, "evaluating");
+            steps?.Count(EvaluateStep, accountResults.Count, accountNames.Count, "evaluating");
         }
 
-        progress?.Done(EvaluateStep, accountNames.Count == 0 ? "no accounts" : null, skipped: accountNames.Count == 0);
+        steps?.Done(EvaluateStep, accountNames.Count == 0 ? "no accounts" : null, skipped: accountNames.Count == 0);
 
         persistedMessages = persistedMessages
             .OrderBy(m => m.Account, StringComparer.OrdinalIgnoreCase)
@@ -246,13 +246,13 @@ public static partial class CleanupPlanner
 
         if (!allRefused && accountResults.Count > 0 && persistedMessages.Count > 0)
         {
-            progress?.Status(SaveStep, "saving");
+            steps?.Status(SaveStep, "saving");
             planId = PersistPlan(store, options, effectivePolicy, utcNow, createdAtStr, accountResults, persistedMessages);
             persisted = true;
         }
 
-        progress?.Done(SaveStep, persisted ? null : "nothing to save", skipped: !persisted);
-        progress?.Stop();
+        steps?.Done(SaveStep, persisted ? null : "nothing to save", skipped: !persisted);
+        steps?.Stop();
 
         int totalEligibleSenders = accountResults.Sum(a => a.TotalEligibleSenders);
         int totalEligibleMessages = accountResults.Sum(a => a.TotalEligibleMessages);

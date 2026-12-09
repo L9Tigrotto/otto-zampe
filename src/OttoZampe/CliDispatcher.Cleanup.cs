@@ -33,7 +33,7 @@ public static partial class CliDispatcher
                 nowUtc: ctx.NowUtc,
                 ownerAddressesByAccount: ownerMap,
                 migrationLog: planSchemaLog,
-                progress: planSteps);
+                steps: planSteps);
 
             FlushMigrationNotice(planSchemaLog, ctx.Ui.WriteWarning);
 
@@ -142,9 +142,9 @@ public static partial class CliDispatcher
                 batchDelay: ctx.BatchDelay,
                 cancellationToken: applyCts.Token,
                 currentPolicy: applyPolicy,
-                onProgress: applySteps is null ? ctx.Ui.WriteInfo : null,
+                onLine: applySteps is null ? ctx.Ui.WriteInfo : null,
                 onNotice: ctx.Ui.WriteWarning,
-                reporter: applySteps,
+                steps: applySteps,
                 onRunStarted: runId =>
                 {
                     startedRunId = runId;
@@ -238,7 +238,7 @@ public static partial class CliDispatcher
                 },
                 batchDelay: ctx.BatchDelay,
                 cancellationToken: undoCts.Token,
-                reporter: undoSteps);
+                steps: undoSteps);
 
             if (result.Accounts.Count == 0)
             {

@@ -636,7 +636,7 @@ public class ConsoleUiTests
                     Assert.Fail("no prompt after cancel");
                     return null;
                 },
-                nowUtc: NowUtc, batchDelay: TimeSpan.Zero, cancellationToken: cts.Token, reporter: steps);
+                nowUtc: NowUtc, batchDelay: TimeSpan.Zero, cancellationToken: cts.Token, steps: steps);
         });
         Assert.False(ui.IsLiveDisplayActive);
         var text = StripAnsi(outW.ToString());
