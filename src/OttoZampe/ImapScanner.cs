@@ -551,6 +551,13 @@ public static class ImapScanner
         }
     }
 
+    public static string FormatImapErrorMessage(string accountName, Exception ex)
+    {
+        if (ex is AuthenticationException)
+            return $"{ex.Message} Check the app password (--set-password {accountName}) and that IMAP is enabled in Gmail.";
+        return ex.Message;
+    }
+
     public static async Task<MultiAccountFoldersResult> ListFoldersForAccountsAsync(
         IReadOnlyList<AccountConfig> accounts,
         Func<AccountConfig, CancellationToken, Task<IReadOnlyList<FolderEntry>>> listSingleAccountAsync,
@@ -578,7 +585,7 @@ public static class ImapScanner
             }
             catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
             {
-                slots[index] = (null, new ScanError(account.Name, ex.Message, ex));
+                slots[index] = (null, new ScanError(account.Name, FormatImapErrorMessage(account.Name, ex), ex));
             }
         });
 
@@ -803,7 +810,7 @@ public static class ImapScanner
             }
             catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
             {
-                accountErrors.Add(new ScanError(account.Name, ex.Message, ex));
+                accountErrors.Add(new ScanError(account.Name, FormatImapErrorMessage(account.Name, ex), ex));
                 foreach (var folder in folders)
                     innerReporter.ReportFolderFailed(account.Name, folder, ex);
 

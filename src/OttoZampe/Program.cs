@@ -182,12 +182,15 @@ public static class CliDispatcher
             ? ConfigLoader.ResolveAgentStatePath(envLookup, defaultAgentDir)
             : ConfigLoader.ResolveOutputPaths(cli.ConfigPath).StatePath;
 
+        static string MissingDatabaseMessage(string path) =>
+            $"Database not found: {path}. Run a scan first, or pass the same --config you scanned with.";
+
         if (cli.Summary)
         {
             var summaryStatePath = ResolveDbPath();
             if (!File.Exists(summaryStatePath))
             {
-                ui.WriteError($"Database not found: {summaryStatePath}");
+                ui.WriteError(MissingDatabaseMessage(summaryStatePath));
                 return 1;
             }
 
@@ -237,7 +240,7 @@ public static class CliDispatcher
             var evidenceStatePath = ResolveDbPath();
             if (!File.Exists(evidenceStatePath))
             {
-                ui.WriteError($"Database not found: {evidenceStatePath}");
+                ui.WriteError(MissingDatabaseMessage(evidenceStatePath));
                 return 1;
             }
 
@@ -283,7 +286,7 @@ public static class CliDispatcher
             var queryStatePath = ResolveDbPath();
             if (!File.Exists(queryStatePath))
             {
-                errWriter.WriteLine($"Database not found: {queryStatePath}");
+                errWriter.WriteLine(MissingDatabaseMessage(queryStatePath));
                 return 1;
             }
 
@@ -332,7 +335,7 @@ public static class CliDispatcher
             var verdictStatePath = ResolveDbPath();
             if (!File.Exists(verdictStatePath))
             {
-                ui.WriteError($"Database not found: {verdictStatePath}");
+                ui.WriteError(MissingDatabaseMessage(verdictStatePath));
                 return 1;
             }
 
@@ -393,7 +396,7 @@ public static class CliDispatcher
             var importStatePath = ResolveDbPath();
             if (!File.Exists(importStatePath))
             {
-                ui.WriteError($"Database not found: {importStatePath}");
+                ui.WriteError(MissingDatabaseMessage(importStatePath));
                 return 1;
             }
 
@@ -453,7 +456,7 @@ public static class CliDispatcher
             var planStatePath = ResolveDbPath();
             if (!File.Exists(planStatePath))
             {
-                ui.WriteError($"Database not found: {planStatePath}");
+                ui.WriteError(MissingDatabaseMessage(planStatePath));
                 return 1;
             }
 
@@ -485,6 +488,12 @@ public static class CliDispatcher
                 var planSchemaMsg = planSchemaLog.ToString().Trim();
                 if (planSchemaMsg.Length > 0)
                     ui.WriteWarning(planSchemaMsg);
+
+                if (cli.AccountFilter is not null && planResult.Accounts.Count == 0)
+                {
+                    ui.WriteError($"Account '{cli.AccountFilter}' has no scanned messages in state.db.");
+                    return 1;
+                }
 
                 switch (format)
                 {
@@ -531,7 +540,7 @@ public static class CliDispatcher
             var applyStatePath = ResolveDbPath();
             if (!File.Exists(applyStatePath))
             {
-                ui.WriteError($"Database not found: {applyStatePath}");
+                ui.WriteError(MissingDatabaseMessage(applyStatePath));
                 return 1;
             }
 
@@ -661,7 +670,7 @@ public static class CliDispatcher
             }
             catch (Exception ex)
             {
-                ui.WriteError(ex.Message, ex);
+                ui.WriteError(ImapScanner.FormatImapErrorMessage(matchedAccount.Name, ex), ex);
                 if (startedRunId is not null)
                     ui.WriteCommandHint("To undo:", FormatUndoCommand(startedRunId));
                 return 1;
@@ -683,7 +692,7 @@ public static class CliDispatcher
             var undoStatePath = ResolveDbPath();
             if (!File.Exists(undoStatePath))
             {
-                ui.WriteError($"Database not found: {undoStatePath}");
+                ui.WriteError(MissingDatabaseMessage(undoStatePath));
                 return 1;
             }
 
@@ -752,6 +761,12 @@ public static class CliDispatcher
                     return 1;
                 }
 
+                if (result.TotalUndone == 0)
+                {
+                    ui.WriteInfo("Nothing to undo; see skipped reasons above.");
+                    return 0;
+                }
+
                 ui.WriteUndoResult(result, undoClock.Elapsed);
                 return 0;
             }
@@ -762,7 +777,8 @@ public static class CliDispatcher
             }
             catch (Exception ex)
             {
-                ui.WriteError(ex.Message, ex);
+                var undoAccLabel = cli.AccountFilter ?? (undoAccounts.Count == 1 ? undoAccounts[0].Name : "<account>");
+                ui.WriteError(ImapScanner.FormatImapErrorMessage(undoAccLabel, ex), ex);
                 return 1;
             }
             finally

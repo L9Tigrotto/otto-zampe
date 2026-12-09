@@ -2385,6 +2385,103 @@ public class CleanupTests
         }
     }
 
+    [Fact]
+    public async Task CliUx_ErrorMessagesAndEmptyOutcomes_UndoZeroApplyFilterAuthErrorMissingDbAndPlanUnknownAccount()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var cfgPath = Path.Combine(dir, "accounts.json");
+            var dbPath = Path.Combine(dir, "state.db");
+            File.WriteAllText(cfgPath, """
+                {
+                  "accounts": [
+                    { "name": "personal", "provider": "gmail", "username": "me@example.com", "folders": ["all"] },
+                    { "name": "work", "provider": "gmail", "username": "work@example.com", "folders": ["all"] }
+                  ]
+                }
+                """);
+
+            // S11: Missing database tells the user to scan first or pass --config.
+            var missErr = new StringWriter();
+            Assert.Equal(1, await CliDispatcher.RunAsync(["--summary", "--config", cfgPath], new StringWriter(), missErr, _ => null, isInputRedirected: true));
+            Assert.Contains("Run a scan first, or pass the same --config you scanned with.", missErr.ToString());
+
+            using (var store = new StateStore(dbPath, TextWriter.Null))
+            {
+                var msgs = Enumerable.Range(1, 5)
+                    .Select(i => MakePromoMessage("personal", "promo@shop.example", (uint)i, gmMsgId: 10_000UL + (ulong)i, gmThreadId: 20_000UL + (ulong)i))
+                    .ToList();
+                store.ApplyUpdates([new PendingStateUpdate("personal", AllFolder, 100, 1, 5, 5, SpecialUse: "All")], msgs);
+                store.SetVerdict("promo@shop.example", "junk", null, source: "agent");
+            }
+
+            // S12: --plan --account <typo> exits 1 with a clear message.
+            var typoErr = new StringWriter();
+            Assert.Equal(1, await CliDispatcher.RunAsync(["--plan", "--account", "nope", "--config", cfgPath], new StringWriter(), typoErr, _ => null, isInputRedirected: true));
+            Assert.Contains("Account 'nope' has no scanned messages in state.db", typoErr.ToString());
+
+            var plan = CleanupPlanner.CreatePlan(dbPath, CleanupPolicy.Default, new PlanOptions(), NowUtc);
+            var creds = new FakeCredentialStore(isAvailable: true);
+            creds.Set("personal", "app-pw", "imap.gmail.com|993|me@example.com");
+            creds.Set("work", "app-pw", "imap.gmail.com|993|work@example.com");
+
+            var fake = new FakeMessageLabeler { LiveUidValidity = 100 };
+            for (uint u = 1; u <= 5; u++)
+                fake.LiveMessages[u] = LivePromo(u, 10_000UL + u, 20_000UL + u);
+
+            // S5: --apply with account or --sender not in plan prints a notice.
+            var wrongAccErr = new StringWriter();
+            Assert.Equal(0, await CliDispatcher.RunAsync(
+                ["--apply", plan.PlanId!, "--account", "work", "--config", cfgPath],
+                new StringWriter(), wrongAccErr, _ => null, isInputRedirected: false, isOutputRedirected: false,
+                credentialStore: creds, clock: () => NowUtc, labelerFactory: (_, _) => fake, batchDelay: TimeSpan.Zero));
+            Assert.Contains($"Plan '{plan.PlanId}' has no messages for account 'work'", wrongAccErr.ToString());
+
+            var wrongSenderErr = new StringWriter();
+            Assert.Equal(0, await CliDispatcher.RunAsync(
+                ["--apply", plan.PlanId!, "--account", "personal", "--sender", "typo@shop.example", "--config", cfgPath],
+                new StringWriter(), wrongSenderErr, _ => null, isInputRedirected: false, isOutputRedirected: false,
+                credentialStore: creds, clock: () => NowUtc, labelerFactory: (_, _) => fake, batchDelay: TimeSpan.Zero));
+            Assert.Contains($"Sender 'typo@shop.example' is not in plan '{plan.PlanId}' for account 'personal'", wrongSenderErr.ToString());
+
+            // S4: --undo when label was already removed in Gmail prints "Nothing to undo" (not green Undone / Removed 0).
+            var applyOut = new StringWriter();
+            Assert.Equal(0, await CliDispatcher.RunAsync(
+                ["--apply", plan.PlanId!, "--account", "personal", "--config", cfgPath],
+                applyOut, new StringWriter(), _ => null, isInputRedirected: false, isOutputRedirected: false,
+                credentialStore: creds, clock: () => NowUtc, stdin: new StringReader("LABEL 5\n"),
+                labelerFactory: (_, _) => fake, batchDelay: TimeSpan.Zero));
+            var runId = Regex.Match(applyOut.ToString(), @"run-\d{8}-\d{6}-[0-9a-f]{8}").Value;
+            Assert.NotEmpty(runId);
+            // Simulate user already removing the label in Gmail.
+            foreach (var uid in fake.LiveMessages.Keys.ToList())
+                fake.LiveMessages[uid] = fake.LiveMessages[uid] with { GmailLabels = ["\\Inbox"] };
+
+            var undoOut = new StringWriter();
+            Assert.Equal(0, await CliDispatcher.RunAsync(
+                ["--undo", runId, "--account", "personal", "--config", cfgPath],
+                undoOut, new StringWriter(), _ => null, isInputRedirected: false, isOutputRedirected: false,
+                credentialStore: creds, clock: () => NowUtc, labelerFactory: (_, _) => fake, batchDelay: TimeSpan.Zero));
+            Assert.Contains("Nothing to undo; see skipped reasons above.", undoOut.ToString());
+            Assert.DoesNotContain("Undo complete", undoOut.ToString());
+
+            // S10: MailKit AuthenticationException appends next-step guidance.
+            var scanRes = await ImapScanner.ScanAccountsAsync(
+                [new AccountConfig { Name = "personal", Provider = "gmail", Username = "me@example.com" }],
+                (_, _, _) => throw new MailKit.Security.AuthenticationException("Invalid credentials (Failure)"),
+                maxDegreeOfParallelism: 1);
+            Assert.True(scanRes.HadError);
+            var scanErr = Assert.Single(scanRes.Errors);
+            Assert.Contains("--set-password personal", scanErr.Message);
+            Assert.Contains("IMAP is enabled in Gmail", scanErr.Message);
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
     private static LiveMessageMetadata LivePromo(uint uid, ulong gmMsgId, ulong threadId, string sender = "promo@shop.example", DateTimeOffset? date = null) =>
         new(uid, gmMsgId, threadId, sender, date ?? OldDate, MessageFlags.None, ["\\Inbox"], "Weekly deals 50% off");
 

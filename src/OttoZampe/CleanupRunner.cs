@@ -169,6 +169,7 @@ public static class CleanupRunner
 
         if (accountPlanMessages.Count == 0)
         {
+            notice($"Plan '{options.PlanId}' has no messages for account '{account.Name}'.");
             var emptySkipped = new Dictionary<string, int>(StringComparer.Ordinal);
             reporter?.Header(Head("(none)"));
             Preview(new ApplyPreview(options.PlanId, account.Name, "(none)", runLabel, 0, emptySkipped, options.DryRun, storedPlan.CreatedAt, planAge, []));
@@ -213,6 +214,7 @@ public static class CleanupRunner
 
         if (foldersAndValidities.Count == 0)
         {
+            notice($"Sender '{options.SenderFilter}' is not in plan '{options.PlanId}' for account '{account.Name}'.");
             var emptySkipped = new Dictionary<string, int>(StringComparer.Ordinal);
             var folderName = accountPlanMessages[0].Folder;
             reporter?.Header(Head(folderName));
