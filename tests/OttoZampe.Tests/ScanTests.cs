@@ -47,7 +47,6 @@ public class ScanTests
     {
         using var store = new StateStore(":memory:", TextWriter.Null);
         var uids = Enumerable.Range(1, 50).Select(i => (uint)i).ToList();
-        var log = new StringWriter();
 
         var result = await ImapScanner.ScanFolderAsync(
             "personal",
@@ -57,8 +56,7 @@ public class ScanTests
             (min, max, _) => FakeSearch(uids, min, max),
             (batch, _) => FakeFetch("personal", "INBOX", batch),
             store,
-            new ScanOptions(Limit: 10),
-            log);
+            new ScanOptions(Limit: 10));
 
         Assert.Equal(10, result.Messages.Count);
         Assert.Equal(Enumerable.Range(41, 10).Select(i => (uint)i), result.Messages.Select(m => m.Uid).OrderBy(u => u));
@@ -83,7 +81,7 @@ public class ScanTests
         using var store = new StateStore(":memory:", TextWriter.Null);
         var uids = Enumerable.Range(1, 5).Select(i => (uint)i).ToList();
         var fetchedOrder = new List<uint>();
-        var log = new StringWriter();
+        var reporter = new RecordingScanReporter();
 
         var result = await ImapScanner.ScanFolderAsync(
             "personal",
@@ -94,11 +92,11 @@ public class ScanTests
             (batch, _) => FakeFetch("personal", "INBOX", batch, fetchedOrder),
             store,
             new ScanOptions(Limit: 10),
-            log);
+            reporter: reporter);
 
         Assert.Equal(5, result.Messages.Count);
         Assert.Equal(new uint[] { 5, 4, 3, 2, 1 }, fetchedOrder);
-        Assert.Contains("fetching headers for 5 message(s)", log.ToString());
+        Assert.Contains(reporter.Progress, p => p.Done == 5 && p.Total == 5);
 
         CommitIfAny(store, result.PendingUpdate);
         var state = store.Get("personal", "INBOX")!;
@@ -113,7 +111,6 @@ public class ScanTests
     {
         using var store = new StateStore(":memory:", TextWriter.Null);
         var uids = Enumerable.Range(1, 50).Select(i => (uint)i).ToList();
-        var log = new StringWriter();
 
         // First run caps at limit = 10 -> covers 41..50.
         var first = await ImapScanner.ScanFolderAsync(
@@ -124,8 +121,7 @@ public class ScanTests
             (min, max, _) => FakeSearch(uids, min, max),
             (batch, _) => FakeFetch("personal", "INBOX", batch),
             store,
-            new ScanOptions(Limit: 10),
-            log);
+            new ScanOptions(Limit: 10));
         CommitIfAny(store, first.PendingUpdate);
 
         // 450 new messages arrive (> Limit=10 and > BatchSize=200); none may be skipped.
@@ -140,8 +136,7 @@ public class ScanTests
             (min, max, _) => FakeSearch(uids, min, max),
             (batch, _) => FakeFetch("personal", "INBOX", batch, fetchedOrder),
             store,
-            new ScanOptions(Limit: 10),
-            log);
+            new ScanOptions(Limit: 10));
         CommitIfAny(store, second.PendingUpdate);
 
         Assert.Equal(450, second.Messages.Count);
@@ -163,7 +158,7 @@ public class ScanTests
         store.RecordScanned("personal", "INBOX", uidValidity: 100, batchMinUid: 1, batchMaxUid: 20, scannedInBatch: 20);
         var uids = Enumerable.Range(1, 20).Select(i => (uint)i).ToList();
         var fetchCalled = false;
-        var log = new StringWriter();
+        var reporter = new RecordingScanReporter();
 
         var result = await ImapScanner.ScanFolderAsync(
             "personal",
@@ -178,12 +173,12 @@ public class ScanTests
             },
             store,
             new ScanOptions(Limit: 10),
-            log);
+            reporter: reporter);
 
         Assert.False(fetchCalled);
         Assert.Empty(result.Messages);
         Assert.Null(result.PendingUpdate);
-        Assert.Contains("No new messages", log.ToString());
+        Assert.Contains(reporter.Finished, f => f.Note == "no new messages");
         Assert.Equal(20, result.Progress.ScannedApprox);
     }
 
@@ -193,7 +188,7 @@ public class ScanTests
         var uids = Enumerable.Range(1, 10).Select(i => (uint)i).ToList();
         var first = await ImapScanner.ScanFolderAsync("personal", "INBOX", 100, uids.Count,
             (min, max, _) => FakeSearch(uids, min, max), (batch, _) => FakeFetch("personal", "INBOX", batch),
-            store, new ScanOptions(Limit: 10), TextWriter.Null);
+            store, new ScanOptions(Limit: 10));
         store.ApplyUpdates([first.PendingUpdate!], first.Messages);
         return store;
     }
@@ -208,11 +203,11 @@ public class ScanTests
             new ScannedMessage("personal", "INBOX", 2, "a@example.com", "s", DateTimeOffset.UtcNow, null, null, UidValidity: 99)
         ]);
         uint[] live = [1, 3, 5];
-        var log = new StringWriter();
+        var reporter = new RecordingScanReporter();
 
         var result = await ImapScanner.ScanFolderAsync("personal", "INBOX", 100, live.Length,
             (min, max, _) => FakeSearch(live, min, max), (batch, _) => FakeFetch("personal", "INBOX", batch),
-            store, new ScanOptions(Limit: 10), log);
+            store, new ScanOptions(Limit: 10), reporter: reporter);
         Assert.Equal(new uint[] { 1, 3, 5 }, store.GetStoredUids("personal", "INBOX", 100, 10)
             .Except(result.PendingUpdate!.RemovedUids!).OrderBy(u => u));
         store.ApplyUpdates([result.PendingUpdate!], result.Messages);
@@ -223,7 +218,7 @@ public class ScanTests
         var state = store.Get("personal", "INBOX")!;
         Assert.Equal(1u, state.FirstUid);
         Assert.Equal(10u, state.LastUid);
-        Assert.Contains("Removed 7 deleted message(s)", log.ToString());
+        Assert.Contains(reporter.Finished, f => f.Note == "removed 7");
     }
 
     [Fact]
@@ -234,7 +229,7 @@ public class ScanTests
 
         var result = await ImapScanner.ScanFolderAsync("personal", "INBOX", 100, live.Length,
             (min, max, _) => FakeSearch(live, min, max), (batch, _) => FakeFetch("personal", "INBOX", batch),
-            store, new ScanOptions(Limit: 10), TextWriter.Null);
+            store, new ScanOptions(Limit: 10));
         store.ApplyUpdates([result.PendingUpdate!], result.Messages);
 
         Assert.Equal(new uint[] { 2, 4, 11, 12 }, store.GetStoredUids("personal", "INBOX", 100, uint.MaxValue).OrderBy(u => u));
@@ -245,16 +240,15 @@ public class ScanTests
     public async Task NormalRun_EmptyLiveSearch_WithMessages_DoesNotPrune()
     {
         using var store = await StoreWithTenInboxRowsAsync();
-        var log = new StringWriter();
         var reporter = new RecordingScanReporter();
 
         var result = await ImapScanner.ScanFolderAsync("personal", "INBOX", 100, folderCount: 10,
             (_, _, _) => Task.FromResult<IReadOnlyList<uint>>([]), (batch, _) => FakeFetch("personal", "INBOX", batch),
-            store, new ScanOptions(Limit: 10), log, reporter: reporter);
+            store, new ScanOptions(Limit: 10), reporter: reporter);
 
         Assert.Null(result.PendingUpdate);
         Assert.Contains(reporter.Finished, f => f.Note == "prune skipped");
-        Assert.Contains("skipping prune", log.ToString());
+        Assert.Single(reporter.Finished);
         Assert.Equal(10, store.GetStoredUids("personal", "INBOX", 100, uint.MaxValue).Count);
     }
 
@@ -262,18 +256,17 @@ public class ScanTests
     public async Task NormalRun_PartialLiveSearch_DoesNotPrune()
     {
         using var store = await StoreWithTenInboxRowsAsync();
-        var log = new StringWriter();
         var reporter = new RecordingScanReporter();
 
         // Server says folder has 10 messages (0 new), but UID SEARCH 1:10 returns only 1 UID.
         var result = await ImapScanner.ScanFolderAsync("personal", "INBOX", 100, folderCount: 10,
             (min, max, _) => min == 1 ? Task.FromResult<IReadOnlyList<uint>>([1]) : Task.FromResult<IReadOnlyList<uint>>([]),
             (batch, _) => FakeFetch("personal", "INBOX", batch),
-            store, new ScanOptions(Limit: 10), log, reporter: reporter);
+            store, new ScanOptions(Limit: 10), reporter: reporter);
 
         Assert.Null(result.PendingUpdate);
         Assert.Contains(reporter.Finished, f => f.Note == "prune skipped");
-        Assert.Contains("skipping prune", log.ToString());
+        Assert.Single(reporter.Finished);
         Assert.Equal(10, store.GetStoredUids("personal", "INBOX", 100, uint.MaxValue).Count);
     }
 
@@ -285,7 +278,7 @@ public class ScanTests
         await Assert.ThrowsAsync<IOException>(() => ImapScanner.ScanFolderAsync("personal", "INBOX", 100, folderCount: 10,
             (min, max, _) => min == 1 ? throw new IOException("search failed") : FakeSearch([], min, max),
             (batch, _) => FakeFetch("personal", "INBOX", batch),
-            store, new ScanOptions(Limit: 10), TextWriter.Null));
+            store, new ScanOptions(Limit: 10)));
 
         Assert.Equal(10, store.GetStoredUids("personal", "INBOX", 100, uint.MaxValue).Count);
     }
@@ -298,7 +291,7 @@ public class ScanTests
 
         var result = await ImapScanner.ScanFolderAsync("personal", "INBOX", 100, live.Length,
             (min, max, _) => FakeSearch(live, min, max), (batch, _) => FakeFetch("personal", "INBOX", batch),
-            store, new ScanOptions(Limit: 10, Backfill: true), TextWriter.Null);
+            store, new ScanOptions(Limit: 10, Backfill: true));
         if (result.PendingUpdate is not null)
             store.ApplyUpdates([result.PendingUpdate], result.Messages);
 
@@ -311,7 +304,6 @@ public class ScanTests
         using var store = new StateStore(":memory:", TextWriter.Null);
         // Lowest UID is 5 (not 1) to also verify covered detection when older UIDs are absent.
         var uids = Enumerable.Range(5, 46).Select(i => (uint)i).ToList(); // 5..50
-        var log = new StringWriter();
 
         // First run with limit 10 -> covers 41..50.
         var first = await ImapScanner.ScanFolderAsync(
@@ -322,8 +314,7 @@ public class ScanTests
             (min, max, _) => FakeSearch(uids, min, max),
             (batch, _) => FakeFetch("personal", "INBOX", batch),
             store,
-            new ScanOptions(Limit: 10),
-            log);
+            new ScanOptions(Limit: 10));
         CommitIfAny(store, first.PendingUpdate);
 
         // New mail arrives after first run (51..60); backfill must NOT scan it.
@@ -339,8 +330,7 @@ public class ScanTests
             (min, max, _) => FakeSearch(uids, min, max),
             (batch, _) => FakeFetch("personal", "INBOX", batch, run1Order),
             store,
-            new ScanOptions(Backfill: true, BackfillSize: 20),
-            log);
+            new ScanOptions(Backfill: true, BackfillSize: 20));
         CommitIfAny(store, bf1.PendingUpdate);
 
         Assert.Equal(20, bf1.Messages.Count);
@@ -350,7 +340,7 @@ public class ScanTests
         Assert.Equal(50u, stateAfter1.LastUid);
 
         // Backfill #2: backfill-size 20 -> scans remaining 16 messages (20 down to 5) and reports covered.
-        var run2Log = new StringWriter();
+        var run2Reporter = new RecordingScanReporter();
         var run2Order = new List<uint>();
         var bf2 = await ImapScanner.ScanFolderAsync(
             "personal",
@@ -361,12 +351,12 @@ public class ScanTests
             (batch, _) => FakeFetch("personal", "INBOX", batch, run2Order),
             store,
             new ScanOptions(Backfill: true, BackfillSize: 20),
-            run2Log);
+            reporter: run2Reporter);
         CommitIfAny(store, bf2.PendingUpdate);
 
         Assert.Equal(16, bf2.Messages.Count);
         Assert.Equal(Enumerable.Range(5, 16).Reverse().Select(i => (uint)i), run2Order);
-        Assert.Contains("fully covered", run2Log.ToString(), StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(run2Reporter.Finished, f => f.Note == "fully covered");
 
         // Coverage reached the start, so first_uid is recorded as 1 even though UIDs 1-4 do not exist.
         var stateAfter2 = store.Get("personal", "INBOX")!;
@@ -374,7 +364,7 @@ public class ScanTests
         Assert.Equal(50u, stateAfter2.LastUid);
 
         // Backfill #3: no UIDs remain below first_uid (5) -> scans nothing, prints fully covered.
-        var run3Log = new StringWriter();
+        var run3Reporter = new RecordingScanReporter();
         var bf3 = await ImapScanner.ScanFolderAsync(
             "personal",
             "INBOX",
@@ -384,11 +374,11 @@ public class ScanTests
             (batch, _) => FakeFetch("personal", "INBOX", batch),
             store,
             new ScanOptions(Backfill: true, BackfillSize: 20),
-            run3Log);
+            reporter: run3Reporter);
         CommitIfAny(store, bf3.PendingUpdate);
 
         Assert.Empty(bf3.Messages);
-        Assert.Contains("fully covered", run3Log.ToString(), StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(run3Reporter.Finished, f => f.Note == "fully covered");
         Assert.Equal(1u, store.Get("personal", "INBOX")!.FirstUid);
         Assert.Equal(50u, store.Get("personal", "INBOX")!.LastUid);
     }
@@ -400,7 +390,7 @@ public class ScanTests
         store.RecordScanned("personal", "INBOX", uidValidity: 100, batchMinUid: 1, batchMaxUid: 20, scannedInBatch: 20);
         var searchCalled = false;
         var fetchCalled = false;
-        var log = new StringWriter();
+        var reporter = new RecordingScanReporter();
 
         var result = await ImapScanner.ScanFolderAsync(
             "personal",
@@ -419,20 +409,20 @@ public class ScanTests
             },
             store,
             new ScanOptions(Backfill: true, BackfillSize: 10),
-            log);
+            reporter: reporter);
 
         Assert.False(searchCalled);
         Assert.False(fetchCalled);
         Assert.Empty(result.Messages);
         Assert.Null(result.PendingUpdate);
-        Assert.Contains("fully covered", log.ToString(), StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(reporter.Finished, f => f.Note == "fully covered");
     }
 
     [Fact]
     public async Task EmptyFolder_NormalAndBackfill_RecordsResetAndReturnsEmpty()
     {
         using var store = new StateStore(":memory:", TextWriter.Null);
-        var normalLog = new StringWriter();
+        var normalReporter = new RecordingScanReporter();
 
         var normalResult = await ImapScanner.ScanFolderAsync(
             "personal",
@@ -443,14 +433,14 @@ public class ScanTests
             (_, _) => throw new InvalidOperationException("Fetch must not be called for empty folder."),
             store,
             new ScanOptions(),
-            normalLog);
+            reporter: normalReporter);
 
         Assert.Empty(normalResult.Messages);
         Assert.Equal(0, normalResult.Progress.ScannedApprox);
         Assert.Equal(0, normalResult.Progress.TotalMessages);
         Assert.NotNull(normalResult.PendingUpdate);
         Assert.True(normalResult.PendingUpdate!.IsReset);
-        Assert.Contains("Folder is empty", normalLog.ToString());
+        Assert.Contains(normalReporter.Finished, f => f.Note == "empty");
 
         CommitIfAny(store, normalResult.PendingUpdate);
         var saved = store.Get("personal", "INBOX")!;
@@ -458,7 +448,7 @@ public class ScanTests
         Assert.Equal(0u, saved.FirstUid);
         Assert.Equal(0u, saved.LastUid);
 
-        var bfLog = new StringWriter();
+        var bfReporter = new RecordingScanReporter();
         var bfResult = await ImapScanner.ScanFolderAsync(
             "personal",
             "INBOX",
@@ -468,11 +458,11 @@ public class ScanTests
             (_, _) => throw new InvalidOperationException("Fetch must not be called for empty folder."),
             store,
             new ScanOptions(Backfill: true),
-            bfLog);
+            reporter: bfReporter);
 
         Assert.Empty(bfResult.Messages);
         Assert.Null(bfResult.PendingUpdate);
-        Assert.Contains("fully covered", bfLog.ToString(), StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(bfReporter.Finished, f => f.Note == "empty, fully covered");
     }
 
     [Fact]
@@ -497,7 +487,7 @@ public class ScanTests
         }
 
         var fetchCalled = false;
-        var normalLog = new StringWriter();
+        var normalReporter = new RecordingScanReporter();
         var normalResult = await ImapScanner.ScanFolderAsync(
             "personal",
             "INBOX",
@@ -511,14 +501,14 @@ public class ScanTests
             },
             store,
             new ScanOptions(Limit: 10),
-            normalLog);
+            reporter: normalReporter);
 
         Assert.False(fetchCalled);
         Assert.Empty(normalResult.Messages);
         Assert.Null(normalResult.PendingUpdate);
-        Assert.Contains("No new messages", normalLog.ToString());
+        Assert.Contains(normalReporter.Finished, f => f.Note == "no new messages");
 
-        var bfLog = new StringWriter();
+        var bfReporter = new RecordingScanReporter();
         var bfResult = await ImapScanner.ScanFolderAsync(
             "personal",
             "INBOX",
@@ -532,7 +522,7 @@ public class ScanTests
             },
             store,
             new ScanOptions(Backfill: true, BackfillSize: 10),
-            bfLog);
+            reporter: bfReporter);
 
         Assert.False(fetchCalled);
         Assert.Empty(bfResult.Messages);
@@ -540,7 +530,7 @@ public class ScanTests
         Assert.NotNull(bfResult.PendingUpdate);
         Assert.Equal(1u, bfResult.PendingUpdate!.MinUid);
         Assert.Equal(0, bfResult.PendingUpdate.ScannedCount);
-        Assert.Contains("fully covered", bfLog.ToString(), StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(bfReporter.Finished, f => f.Note == "fully covered");
     }
 
     [Fact]
@@ -558,8 +548,6 @@ public class ScanTests
 
         var inboxBatchCount = 0;
         var sentBatchCount = 0;
-        var log = new StringWriter();
-        var errorLog = new StringWriter();
         var reporter = new RecordingScanReporter();
 
         var accountResult = await ImapScanner.ScanFoldersAsync(
@@ -571,7 +559,7 @@ public class ScanTests
                     "personal", "Archive", 200, archiveUids.Count,
                     (min, max, _) => FakeSearch(archiveUids, min, max),
                     (batch, _) => FakeFetch("personal", "Archive", batch),
-                    store, new ScanOptions(Limit: 50), log, ct, reporter: reporter),
+                    store, new ScanOptions(Limit: 50), ct, reporter: reporter),
                 "INBOX" => ImapScanner.ScanFolderAsync(
                     "personal", "INBOX", 100, inboxUids.Count,
                     (min, max, _) => FakeSearch(inboxUids, min, max),
@@ -582,7 +570,7 @@ public class ScanTests
                             throw new IOException("Simulated IMAP drop on batch 2");
                         return FakeFetch("personal", "INBOX", batch);
                     },
-                    store, new ScanOptions(Limit: 50), log, ct, reporter: reporter),
+                    store, new ScanOptions(Limit: 50), ct, reporter: reporter),
                 "Sent" => ImapScanner.ScanFolderAsync(
                     "personal", "Sent", 300, sentUids.Count,
                     (min, max, _) => FakeSearch(sentUids, min, max),
@@ -593,29 +581,28 @@ public class ScanTests
                             throw new IOException("Simulated IMAP drop on Sent batch 2");
                         return FakeFetch("personal", "Sent", batch);
                     },
-                    store, new ScanOptions(Limit: 500), log, ct, reporter: reporter),
+                    store, new ScanOptions(Limit: 500), ct, reporter: reporter),
                 "Spam" => ImapScanner.ScanFolderAsync(
                     "personal", "Spam", 350, spamUids.Count,
                     (min, max, _) => FakeSearch(spamUids, min, max),
                     (_, _) => throw new IOException("Simulated IMAP drop on Spam batch 1"),
-                    store, new ScanOptions(Limit: 50), log, ct, reporter: reporter),
+                    store, new ScanOptions(Limit: 50), ct, reporter: reporter),
                 "Receipts" => ImapScanner.ScanFolderAsync(
                     "personal", "Receipts", 400, receiptsUids.Count,
                     (min, max, _) => FakeSearch(receiptsUids, min, max),
                     (batch, _) => FakeFetch("personal", "Receipts", batch),
-                    store, new ScanOptions(Limit: 50), log, ct, reporter: reporter),
+                    store, new ScanOptions(Limit: 50), ct, reporter: reporter),
                 _ => throw new InvalidOperationException($"Unexpected folder {folderName}")
             },
-            errorLog,
             reporter: reporter);
 
         // Batch 1 succeeded and batch 2 threw for both mid-fetch failing folders.
         Assert.Equal(2, inboxBatchCount);
         Assert.Equal(2, sentBatchCount);
         Assert.Equal(["INBOX", "Sent", "Spam"], accountResult.FailedFolders);
-        Assert.Contains("INBOX", errorLog.ToString());
-        Assert.Contains("Sent", errorLog.ToString());
-        Assert.Contains("Spam", errorLog.ToString());
+        Assert.Contains(reporter.Failed, f => f.Folder == "INBOX");
+        Assert.Contains(reporter.Failed, f => f.Folder == "Sent");
+        Assert.Contains(reporter.Failed, f => f.Folder == "Spam");
 
         // Finished folders + completed batches from mid-fetch failures are returned (10 + 200 + 200 + 5 = 415).
         Assert.Equal(415, accountResult.Messages.Count);
@@ -671,7 +658,7 @@ public class ScanTests
                 "personal", "INBOX", 100, 350,
                 (min, max, _) => FakeSearch(olderUids, min, max),
                 (batch, _) => ++batchNo == 2 ? throw new IOException("drop on backfill batch 2") : FakeFetch("personal", "INBOX", batch),
-                store, new ScanOptions(Backfill: true, BackfillSize: 500), TextWriter.Null);
+                store, new ScanOptions(Backfill: true, BackfillSize: 500));
 
             Assert.NotNull(res.PendingUpdate);
             Assert.Equal(200, res.Messages.Count);
@@ -691,7 +678,7 @@ public class ScanTests
                 "personal", "INBOX", 100, live.Count,
                 (min, max, _) => FakeSearch(live, min, max),
                 (batch, _) => ++batchNo == 2 ? throw new IOException("drop on normal batch 2") : FakeFetch("personal", "INBOX", batch),
-                store, new ScanOptions(Limit: 10), TextWriter.Null);
+                store, new ScanOptions(Limit: 10));
 
             Assert.NotNull(res.PendingUpdate);
             Assert.Null(res.PendingUpdate!.RemovedUids);
@@ -754,8 +741,7 @@ public class ScanTests
             (min, max, _) => FakeSearch(uids, min, max),
             (batch, _) => FakeFetch("personal", "INBOX", batch),
             store,
-            new ScanOptions(Limit: 10),
-            TextWriter.Null);
+            new ScanOptions(Limit: 10));
 
         Assert.NotNull(folderResult.PendingUpdate);
 
@@ -785,7 +771,7 @@ public class ScanTests
         var newUids = Enumerable.Range(1, 20).Select(i => (uint)i).ToList();
 
         // Backfill sees UIDVALIDITY change -> resets markers and performs first scan under new UIDVALIDITY.
-        var bfLog = new StringWriter();
+        var bfReporter = new RecordingScanReporter();
         var bfResult = await ImapScanner.ScanFolderAsync(
             "personal",
             "INBOX",
@@ -795,18 +781,17 @@ public class ScanTests
             (batch, _) => FakeFetch("personal", "INBOX", batch),
             store,
             new ScanOptions(Limit: 5, Backfill: true, BackfillSize: 10),
-            bfLog);
+            reporter: bfReporter);
         CommitIfAny(store, bfResult.PendingUpdate);
 
         Assert.Equal(10, bfResult.Messages.Count);
-        Assert.Contains("UIDVALIDITY changed", bfLog.ToString());
+        Assert.Contains(bfReporter.Statuses, s => s.Message.Contains("UIDVALIDITY changed", StringComparison.Ordinal));
         var resetState = store.Get("personal", "INBOX")!;
         Assert.Equal(101u, resetState.UidValidity);
         Assert.Equal(11u, resetState.FirstUid);
         Assert.Equal(20u, resetState.LastUid);
 
         // Subsequent backfill covers remaining older messages (1..10).
-        var bf2Log = new StringWriter();
         var bf2Result = await ImapScanner.ScanFolderAsync(
             "personal",
             "INBOX",
@@ -815,8 +800,7 @@ public class ScanTests
             (min, max, _) => FakeSearch(newUids, min, max),
             (batch, _) => FakeFetch("personal", "INBOX", batch),
             store,
-            new ScanOptions(Limit: 5, Backfill: true, BackfillSize: 10),
-            bf2Log);
+            new ScanOptions(Limit: 5, Backfill: true, BackfillSize: 10));
         CommitIfAny(store, bf2Result.PendingUpdate);
 
         Assert.Equal(10, bf2Result.Messages.Count);
@@ -848,7 +832,6 @@ public class ScanTests
             (batch, _) => FakeFetch("personal", "INBOX", batch),
             store,
             new ScanOptions(Limit: 500),
-            TextWriter.Null,
             CancellationToken.None,
             reporter);
 
@@ -867,7 +850,6 @@ public class ScanTests
             "personal",
             ["Broken"],
             (_, _) => throw new IOException("connection reset"),
-            TextWriter.Null,
             CancellationToken.None,
             reporter);
 
@@ -956,10 +938,8 @@ public class ScanTests
                                 (batch, _) => DeterministicFetch(account.Name, folderName, batch),
                                 store,
                                 new ScanOptions(Limit: 10),
-                                TextWriter.Null,
                                 fct,
                                 reporter),
-                            TextWriter.Null,
                             ct,
                             reporter);
 
@@ -1079,11 +1059,9 @@ public class ScanTests
                             (batch, _) => FakeFetch(account.Name, folderName, batch),
                             store,
                             new ScanOptions(Limit: 5),
-                            TextWriter.Null,
                             fct,
                             accReporter);
                     },
-                    TextWriter.Null,
                     ct,
                     accReporter);
             },
@@ -1160,11 +1138,9 @@ public class ScanTests
                         (batch, _) => FakeFetch(account.Name, folderName, batch),
                         store,
                         new ScanOptions(Limit: 10),
-                        TextWriter.Null,
                         fct,
                         accReporter);
                 },
-                TextWriter.Null,
                 ct,
                 accReporter),
             maxDegreeOfParallelism: 6);
@@ -1227,8 +1203,8 @@ public class ScanTests
                             account.Name, folderName, 100, uids.Count,
                             (min, max, _) => FakeSearch(uids, min, max),
                             (batch, _) => FakeFetch(account.Name, folderName, batch),
-                            store, new ScanOptions(Limit: 5), TextWriter.Null, fct, accReporter),
-                        TextWriter.Null, ct, accReporter);
+                            store, new ScanOptions(Limit: 5), fct, accReporter),
+                        ct, accReporter);
                     fastDone.TrySetResult();
                     return res;
                 }
@@ -1324,7 +1300,6 @@ public class ScanTests
             [new FolderEntry("INBOX", FolderAttributes.None, 5)],
             specialMap: new Dictionary<SpecialFolder, string>());
         var uids = new uint[] { 1, 2, 3, 4, 5 };
-        var errorLog = new StringWriter();
         var reporter = new RecordingScanReporter();
 
         var result = await ImapScanner.ScanFoldersAsync(
@@ -1342,12 +1317,10 @@ public class ScanTests
                     (batch, _) => FakeFetch("work", resolved, batch),
                     store,
                     new ScanOptions(Limit: 10),
-                    TextWriter.Null,
                     ct,
                     reporter,
                     reporterFolderName: configuredFolder);
             },
-            errorLog,
             CancellationToken.None,
             reporter);
 
@@ -1355,7 +1328,7 @@ public class ScanTests
         Assert.Single(reporter.Failed);
         Assert.Equal("important", reporter.Failed[0].Folder);
         Assert.Contains("important", reporter.Failed[0].Exception.Message, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("important", errorLog.ToString(), StringComparison.OrdinalIgnoreCase);
+        Assert.Equal("work", reporter.Failed[0].Account);
 
         // Other folders still scanned and produced pending state updates.
         Assert.Equal(5, result.Messages.Count);
@@ -1385,8 +1358,7 @@ public class ScanTests
             (min, max, _) => FakeSearch(uids, min, max),
             (batch, _) => FakeFetch("personal", resolved1, batch),
             store,
-            new ScanOptions(Limit: 5),
-            TextWriter.Null);
+            new ScanOptions(Limit: 5));
         CommitIfAny(store, first.PendingUpdate);
 
         Assert.Null(store.Get("personal", "all"));
@@ -1405,8 +1377,7 @@ public class ScanTests
             (min, max, _) => FakeSearch(uids, min, max),
             (batch, _) => FakeFetch("personal", resolved2, batch),
             store,
-            new ScanOptions(Backfill: true, BackfillSize: 5),
-            TextWriter.Null);
+            new ScanOptions(Backfill: true, BackfillSize: 5));
         CommitIfAny(store, bfLiteral.PendingUpdate);
 
         var afterLiteral = store.Get("personal", realAllMail)!;
@@ -1423,8 +1394,7 @@ public class ScanTests
             (min, max, _) => FakeSearch(uids, min, max),
             (batch, _) => FakeFetch("personal", resolved3, batch),
             store,
-            new ScanOptions(Backfill: true, BackfillSize: 20),
-            TextWriter.Null);
+            new ScanOptions(Backfill: true, BackfillSize: 20));
         CommitIfAny(store, bfKeyword.PendingUpdate);
 
         var afterKeyword = store.Get("personal", realAllMail)!;
@@ -1470,10 +1440,8 @@ public class ScanTests
                     (batch, _) => Task.FromResult<IReadOnlyList<ScannedMessage>>(msgs.Where(m => batch.Contains(m.Uid)).ToList()),
                     store,
                     new ScanOptions(Limit: 10),
-                    TextWriter.Null,
                     ct);
-            },
-            TextWriter.Null);
+            });
 
         // Both folders' state updates include every scanned message before dedupe.
         store.ApplyUpdates(folderScan.PendingStateUpdates);
@@ -1733,12 +1701,11 @@ public class ScanTests
         // Case 1: BackfillSize (15) > Limit (10) -> scans newest 15 (36..50).
         using (var store1 = new StateStore(":memory:", TextWriter.Null))
         {
-            var log1 = new StringWriter();
             var res1 = await ImapScanner.ScanFolderAsync(
                 "personal", "INBOX", uidValidity: 100, folderCount: uids.Count,
                 (min, max, _) => FakeSearch(uids, min, max),
                 (batch, _) => FakeFetch("personal", "INBOX", batch),
-                store1, new ScanOptions(Limit: 10, Backfill: true, BackfillSize: 15), log1);
+                store1, new ScanOptions(Limit: 10, Backfill: true, BackfillSize: 15));
             CommitIfAny(store1, res1.PendingUpdate);
 
             Assert.Equal(15, res1.Messages.Count);
@@ -1750,12 +1717,11 @@ public class ScanTests
         // Case 2: Limit (20) > BackfillSize (10) -> scans newest 20 (31..50).
         using (var store2 = new StateStore(":memory:", TextWriter.Null))
         {
-            var log2 = new StringWriter();
             var res2 = await ImapScanner.ScanFolderAsync(
                 "personal", "INBOX", uidValidity: 100, folderCount: uids.Count,
                 (min, max, _) => FakeSearch(uids, min, max),
                 (batch, _) => FakeFetch("personal", "INBOX", batch),
-                store2, new ScanOptions(Limit: 20, Backfill: true, BackfillSize: 10), log2);
+                store2, new ScanOptions(Limit: 20, Backfill: true, BackfillSize: 10));
             CommitIfAny(store2, res2.PendingUpdate);
 
             Assert.Equal(20, res2.Messages.Count);
@@ -1767,16 +1733,16 @@ public class ScanTests
         // Case 3: Folder fits inside limit -> scans all and reports fully covered.
         using (var store3 = new StateStore(":memory:", TextWriter.Null))
         {
-            var log3 = new StringWriter();
+            var reporter3 = new RecordingScanReporter();
             var res3 = await ImapScanner.ScanFolderAsync(
                 "personal", "INBOX", uidValidity: 100, folderCount: uids.Count,
                 (min, max, _) => FakeSearch(uids, min, max),
                 (batch, _) => FakeFetch("personal", "INBOX", batch),
-                store3, new ScanOptions(Limit: 100, Backfill: true, BackfillSize: 50), log3);
+                store3, new ScanOptions(Limit: 100, Backfill: true, BackfillSize: 50), reporter: reporter3);
             CommitIfAny(store3, res3.PendingUpdate);
 
             Assert.Equal(50, res3.Messages.Count);
-            Assert.Contains("fully covered", log3.ToString(), StringComparison.OrdinalIgnoreCase);
+            Assert.Contains(reporter3.Finished, f => f.Note == "fully covered");
         }
 
         // Dead CSV fallback removed from ParseStoredLabels: non-JSON input returns empty.

@@ -770,7 +770,7 @@ public class PlannerTests
         using (var store = new StateStore(dbPath, TextWriter.Null))
         {
             var bf = await ImapScanner.ScanFolderAsync("personal", AllFolder, 100, liveUids.Count, Search, Fetch, store,
-                new ScanOptions(Backfill: true, BackfillSize: 10), TextWriter.Null, specialUse: "All");
+                new ScanOptions(Backfill: true, BackfillSize: 10), specialUse: "All");
             Assert.Empty(bf.Messages);
             store.ApplyUpdates([bf.PendingUpdate!]);
             Assert.Equal(1u, store.Get("personal", AllFolder)!.FirstUid);
@@ -794,9 +794,9 @@ public class PlannerTests
 
         // First run that fetches every UID records 1; a first run capped by --limit keeps the lowest fetched UID.
         using var mem = new StateStore(":memory:", TextWriter.Null);
-        var full = await ImapScanner.ScanFolderAsync("personal", "F1", 100, liveUids.Count, Search, Fetch, mem, new ScanOptions(Limit: 10), TextWriter.Null);
+        var full = await ImapScanner.ScanFolderAsync("personal", "F1", 100, liveUids.Count, Search, Fetch, mem, new ScanOptions(Limit: 10));
         Assert.Equal(1u, full.PendingUpdate!.MinUid);
-        var capped = await ImapScanner.ScanFolderAsync("personal", "F2", 100, liveUids.Count, Search, Fetch, mem, new ScanOptions(Limit: 3), TextWriter.Null);
+        var capped = await ImapScanner.ScanFolderAsync("personal", "F2", 100, liveUids.Count, Search, Fetch, mem, new ScanOptions(Limit: 3));
         Assert.Equal(52u, capped.PendingUpdate!.MinUid);
     }
 
