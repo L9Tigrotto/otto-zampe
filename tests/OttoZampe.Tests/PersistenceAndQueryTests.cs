@@ -747,11 +747,8 @@ public class PersistenceAndQueryTests
         Assert.NotNull(CliOptions.Parse(["--sort", "invalid"]).Error);
     }
 
-    [Fact]
-    public async Task VerdictProvenance_AgentAndHumanRules_NoteSanitizationAndCaps_AndSummaryDisplay()
+    private static (string DbPath, string CfgPath, DateTimeOffset T0) SeedVerdictProvenanceDb(string dir)
     {
-        using var tmp = new TempDir("pq");
-        var dir = tmp.Path;
         var dbPath = Path.Combine(dir, "state.db");
         var cfgPath = Path.Combine(dir, "accounts.json");
         var t0 = new DateTimeOffset(2026, 11, 25, 10, 0, 0, TimeSpan.Zero);
@@ -768,23 +765,28 @@ public class PersistenceAndQueryTests
                 ]);
         }
 
+        return (dbPath, cfgPath, t0);
+    }
+
+    [Fact]
+    public async Task VerdictProvenance_ImportRecordsAgentProposalsAndSanitizesNotes_AndAgentCannotSetVerdict()
+    {
+        using var tmp = new TempDir("pq");
+        var dir = tmp.Path;
+        var (dbPath, cfgPath, _) = SeedVerdictProvenanceDb(dir);
+
         Func<string, string?> agentEnv = name => name switch
         {
             "OTTOZAMPE_AGENT" => "1",
             "OTTOZAMPE_HOME" => dir,
             _ => null
         };
-        Func<string, string?> humanEnv = _ => null;
 
-        Task<(int Code, string Out, string Err)> Run(string[] args, Func<string, string?> env, bool redirected = true, string? stdin = null) =>
-            Cli.RunAsync(args, env, isInputRedirected: redirected, isOutputRedirected: redirected, stdin: stdin);
-
-        // 1) --import-verdicts (without --approve) records source='agent', approved_by NULL, sanitizes note & caps stored=200.
         var tagA = new System.Text.Rune(0xE0041).ToString();
         var hostileLongNote = "Bad\u200B\u202E" + tagA + "\r\n" + new string('n', 250);
         var csv1Path = Path.Combine(dir, "batch1.csv");
         File.WriteAllText(csv1Path, $"sender_address,verdict,note\nagent@ex.com,junk,\"{hostileLongNote}\"\n");
-        var (c1, out1, _) = await Run(["--import-verdicts", csv1Path, "--config", cfgPath], humanEnv);
+        var (c1, out1, _) = await Cli.RunAsync(["--import-verdicts", csv1Path, "--config", cfgPath]);
         Assert.Equal(0, c1);
         Assert.Contains("proposals", out1, StringComparison.OrdinalIgnoreCase);
 
@@ -803,16 +805,27 @@ public class PersistenceAndQueryTests
         // Re-importing updates an existing agent-proposed verdict.
         var csv1bPath = Path.Combine(dir, "batch1b.csv");
         File.WriteAllText(csv1bPath, "sender_address,verdict,note\nagent@ex.com,unsure,recheck\n");
-        var (c1b, _, _) = await Run(["--import-verdicts", csv1bPath, "--config", cfgPath], humanEnv);
+        var (c1b, _, _) = await Cli.RunAsync(["--import-verdicts", csv1bPath, "--config", cfgPath]);
         Assert.Equal(0, c1b);
 
         // Agent mode rejects --set-verdict with exit code 2.
-        var (agentSvCode, _, agentSvErr) = await Run(["--set-verdict", "agent@ex.com", "junk"], agentEnv);
+        var (agentSvCode, _, agentSvErr) = await Cli.RunAsync(["--set-verdict", "agent@ex.com", "junk"], agentEnv);
         Assert.Equal(CliDispatcher.AgentBlockedExitCode, agentSvCode);
         Assert.Contains("not allowed in agent mode", agentSvErr, StringComparison.OrdinalIgnoreCase);
+    }
 
-        // 2) Normal terminal --set-verdict records source='cli', approved_by='human', approved_at=now, sanitizes note (stored=200, echo=80), and can overwrite any row.
-        var (c2, out2, _) = await Run(["--set-verdict", "human@ex.com", "keep", "--note", hostileLongNote, "--config", cfgPath], humanEnv, redirected: false);
+    [Fact]
+    public async Task VerdictProvenance_SetVerdictRecordsHumanApproval_CapsNoteAndOverwritesAgentProposal()
+    {
+        using var tmp = new TempDir("pq");
+        var dir = tmp.Path;
+        var (dbPath, cfgPath, _) = SeedVerdictProvenanceDb(dir);
+
+        var tagA = new System.Text.Rune(0xE0041).ToString();
+        var hostileLongNote = "Bad\u200B\u202E" + tagA + "\r\n" + new string('n', 250);
+        var (c2, out2, _) = await Cli.RunAsync(
+            ["--set-verdict", "human@ex.com", "keep", "--note", hostileLongNote, "--config", cfgPath],
+            isInputRedirected: false, isOutputRedirected: false);
         Assert.Equal(0, c2);
         var line2 = out2.Trim();
         Assert.StartsWith("Verdict set: human@ex.com -> keep (", line2);
@@ -830,24 +843,32 @@ public class PersistenceAndQueryTests
         Assert.Equal(StateStore.MaxVerdictNoteLength, Assert.IsType<string>(q2.Rows[0][3]).Length);
 
         // Human can overwrite an agent-proposed row -> becomes human-approved.
-        var (c2b, _, _) = await Run(["--set-verdict", "agent@ex.com", "junk", "--note", "human confirmed", "--config", cfgPath], humanEnv, redirected: false, stdin: "APPROVE 1\n");
+        using (var store = new StateStore(dbPath, TextWriter.Null))
+            store.SetVerdict("agent@ex.com", "unsure", "recheck", source: "agent");
+        var (c2b, _, _) = await Cli.RunAsync(
+            ["--set-verdict", "agent@ex.com", "junk", "--note", "human confirmed", "--config", cfgPath],
+            isInputRedirected: false, isOutputRedirected: false, stdin: "APPROVE 1\n");
         Assert.Equal(0, c2b);
         var q2b = DatabaseQuery.ExecuteReadOnlyQuery(dbPath, "SELECT source, approved_by, approved_at FROM verdicts WHERE sender_address='agent@ex.com'");
         Assert.Equal("cli", q2b.Rows[0][0]);
         Assert.Equal("human", q2b.Rows[0][1]);
         Assert.NotNull(q2b.Rows[0][2]);
+    }
 
-        // 3) --import-verdicts without --overwrite-human protects: (a) source='cli' & approved_by='human', (b) source='agent' & approved_by='human', (c) source='cli' & approved_by=NULL.
-        using (var raw = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = dbPath, Pooling = false }.ToString()))
-        {
-            raw.Open();
-            using var cmd = raw.CreateCommand();
-            cmd.CommandText = """
-                INSERT INTO verdicts VALUES ('approved@ex.com', 'keep', 'ok', '2026-11-25T10:00:00Z', 'agent', 'human', '2026-11-25T11:00:00Z');
-                INSERT INTO verdicts VALUES ('legacycli@ex.com', 'keep', 'ok', '2026-11-25T10:00:00Z', 'cli', NULL, NULL);
-                """;
-            cmd.ExecuteNonQuery();
-        }
+    [Fact]
+    public async Task VerdictProvenance_ImportWithoutOverwriteHuman_ProtectsAllHumanApprovedRows()
+    {
+        using var tmp = new TempDir("pq");
+        var dir = tmp.Path;
+        var (dbPath, cfgPath, _) = SeedVerdictProvenanceDb(dir);
+
+        // Protects: (a) source='cli' & approved_by='human', (b) source='agent' & approved_by='human', (c) source='cli' & approved_by=NULL.
+        using (var store = new StateStore(dbPath, TextWriter.Null))
+            store.SetVerdict("human@ex.com", "keep", "ok", source: "cli");
+        TempDir.ExecSql(dbPath, """
+            INSERT INTO verdicts VALUES ('approved@ex.com', 'keep', 'ok', '2026-11-25T10:00:00Z', 'agent', 'human', '2026-11-25T11:00:00Z');
+            INSERT INTO verdicts VALUES ('legacycli@ex.com', 'keep', 'ok', '2026-11-25T10:00:00Z', 'cli', NULL, NULL);
+            """);
 
         var protectedCsvPath = Path.Combine(dir, "protected.csv");
         File.WriteAllText(protectedCsvPath, """
@@ -857,7 +878,7 @@ public class PersistenceAndQueryTests
             legacycli@ex.com,junk,try overwrite 3
             """);
 
-        var (skipCode, skipOut, _) = await Run(["--import-verdicts", protectedCsvPath, "--config", cfgPath], humanEnv);
+        var (skipCode, skipOut, _) = await Cli.RunAsync(["--import-verdicts", protectedCsvPath, "--config", cfgPath]);
         Assert.Equal(0, skipCode);
         Assert.Contains("skipped (human-approved): 3", skipOut);
 
@@ -866,17 +887,26 @@ public class PersistenceAndQueryTests
             var check = DatabaseQuery.ExecuteReadOnlyQuery(dbPath, $"SELECT verdict FROM verdicts WHERE sender_address='{protectedAddr}'");
             Assert.Equal("keep", check.Rows[0][0]);
         }
+    }
 
-        // Re-seed one agent-proposed verdict so --summary has both human-approved and agent-proposed rows.
+    [Fact]
+    public void VerdictProvenance_SummaryDisplaysAgentTagAcrossAllFormats_AndFiltersBySource()
+    {
+        using var tmp = new TempDir("pq");
+        var dir = tmp.Path;
+        var (dbPath, _, t0) = SeedVerdictProvenanceDb(dir);
+
         using (var store = new StateStore(dbPath, TextWriter.Null))
         {
             store.ApplyUpdates(
                 [new PendingStateUpdate("p", "INBOX", 1, 5, 5, 1)],
                 [new ScannedMessage("p", "INBOX", 5, "proposed@ex.com", "Ad", t0, "<mailto:u@ex.com>", null, UidValidity: 1)]);
+            store.SetVerdict("human@ex.com", "keep", "ok", source: "cli");
+            store.SetVerdict("agent@ex.com", "junk", "human confirmed", source: "cli");
             store.SetVerdict("proposed@ex.com", "junk", "agent guess", source: "agent");
         }
 
-        // 4) --summary displays junk(agent) vs junk across compact, md, plain, rich, and JSON + supports --verdict agent|human.
+        // --summary displays junk(agent) vs junk across compact, md, plain, rich, and JSON + supports --verdict agent|human.
         var summary = DatabaseQuery.LoadSummary(dbPath, new SummaryOptions());
         var compact = DatabaseQuery.FormatSummaryCompact(summary);
         Assert.Contains("proposed@ex.com | 1 | yes | p | 2026-11-25 | - | junk(agent) |", compact);

@@ -12,17 +12,13 @@ namespace OttoZampe.Tests;
 [Collection(SqliteTempDirCollection.Name)]
 public class ApplyUndoTests
 {
-    [Fact]
-    public async Task Apply_LiveChecks_BatchingOf500_Confirmation_DryRun_Idempotency_Expiry_AndUndo()
+    private static (string DbPath, AccountConfig Account, string PlanId, string RunLabel) SeedSixteenMessageLiveCheckPlan(string dir)
     {
-        using var tmp = new TempDir("cleanup");
-        var dir = tmp.Path;
         var dbPath = Path.Combine(dir, "state.db");
         var cfgPath = WriteAccountsConfig(dir, "personal", "me@example.com");
         var account = ConfigLoader.Load(cfgPath)[0];
         var runLabel = CleanupRunner.FormatRunLabel(NowUtc);
 
-        // Seed 6 messages for live-check matrix + 10 more for normal apply/undo.
         using (var store = new StateStore(dbPath, TextWriter.Null))
         {
             var msgs = new List<ScannedMessage>();
@@ -35,67 +31,87 @@ public class ApplyUndoTests
         var plan = CleanupPlanner.CreatePlan(dbPath, CleanupPolicy.Default, new PlanOptions(), NowUtc);
         Assert.NotNull(plan.PlanId);
         Assert.Equal(16, plan.TotalEligibleMessages);
+        return (dbPath, account, plan.PlanId!, runLabel);
+    }
 
-        // Build fake live state where UIDs 1..9 and 16 fail each distinct live check and UIDs 10..15 pass.
+    // Builds live state where UIDs 1..9 and 16 fail each distinct live check and UIDs 10..15 pass.
+    private static FakeMessageLabeler BuildSixteenMessageLiveFake(string runLabel, uint uidValidity = 100)
+    {
         const string promoSubj = "Weekly deals 50% off";
-        FakeMessageLabeler BuildLiveFake(uint uidValidity = 100)
-        {
-            var fake = new FakeMessageLabeler { LiveUidValidity = uidValidity };
-            // 1: message_key mismatch
-            fake.LiveMessages[1] = new LiveMessageMetadata(1, 999_999UL, 5001UL, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox"], promoSubj);
-            // 2: sender mismatch
-            fake.LiveMessages[2] = new LiveMessageMetadata(2, 1002UL, 5002UL, "other@shop.example", OldDate, MessageFlags.None, ["\\Inbox"], promoSubj);
-            // 3: INTERNALDATE too recent (even though stored Date header was old!)
-            fake.LiveMessages[3] = new LiveMessageMetadata(3, 1003UL, 5003UL, "promo@shop.example", RecentDate, MessageFlags.None, ["\\Inbox"], promoSubj);
-            // 4: starred/flagged
-            fake.LiveMessages[4] = new LiveMessageMetadata(4, 1004UL, 5004UL, "promo@shop.example", OldDate, MessageFlags.Flagged, ["\\Inbox", "\\Starred"], promoSubj);
-            // 5: sent
-            fake.LiveMessages[5] = new LiveMessageMetadata(5, 1005UL, 5005UL, "promo@shop.example", OldDate, MessageFlags.None, ["\\Sent"], promoSubj);
-            // 6: drafts
-            fake.LiveMessages[6] = new LiveMessageMetadata(6, 1006UL, 5006UL, "promo@shop.example", OldDate, MessageFlags.Draft, ["\\Drafts"], promoSubj);
-            // 7: user-created label
-            fake.LiveMessages[7] = new LiveMessageMetadata(7, 1007UL, 5007UL, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox", "Receipts"], promoSubj);
-            // 8: already carrying run label
-            fake.LiveMessages[8] = new LiveMessageMetadata(8, 1008UL, 5008UL, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox", runLabel], promoSubj);
-            // 9: live thread id changed
-            fake.LiveMessages[9] = new LiveMessageMetadata(9, 1009UL, 99999UL, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox"], promoSubj);
-            // 10..15: clean passing
-            for (uint u = 10; u <= 15; u++)
-                fake.LiveMessages[u] = new LiveMessageMetadata(u, 1000UL + u, 5000UL + u, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox"], promoSubj);
-            // 16: carries an older OttoZampe/junk-* label -> skipped as already_labelled (no double labelling across plans!)
-            fake.LiveMessages[16] = new LiveMessageMetadata(16, 1016UL, 5016UL, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox", "OttoZampe/junk-20260101-0000"], promoSubj);
-            return fake;
-        }
+        var fake = new FakeMessageLabeler { LiveUidValidity = uidValidity };
+        // 1: message_key mismatch
+        fake.LiveMessages[1] = new LiveMessageMetadata(1, 999_999UL, 5001UL, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox"], promoSubj);
+        // 2: sender mismatch
+        fake.LiveMessages[2] = new LiveMessageMetadata(2, 1002UL, 5002UL, "other@shop.example", OldDate, MessageFlags.None, ["\\Inbox"], promoSubj);
+        // 3: INTERNALDATE too recent (even though stored Date header was old!)
+        fake.LiveMessages[3] = new LiveMessageMetadata(3, 1003UL, 5003UL, "promo@shop.example", RecentDate, MessageFlags.None, ["\\Inbox"], promoSubj);
+        // 4: starred/flagged
+        fake.LiveMessages[4] = new LiveMessageMetadata(4, 1004UL, 5004UL, "promo@shop.example", OldDate, MessageFlags.Flagged, ["\\Inbox", "\\Starred"], promoSubj);
+        // 5: sent
+        fake.LiveMessages[5] = new LiveMessageMetadata(5, 1005UL, 5005UL, "promo@shop.example", OldDate, MessageFlags.None, ["\\Sent"], promoSubj);
+        // 6: drafts
+        fake.LiveMessages[6] = new LiveMessageMetadata(6, 1006UL, 5006UL, "promo@shop.example", OldDate, MessageFlags.Draft, ["\\Drafts"], promoSubj);
+        // 7: user-created label
+        fake.LiveMessages[7] = new LiveMessageMetadata(7, 1007UL, 5007UL, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox", "Receipts"], promoSubj);
+        // 8: already carrying run label
+        fake.LiveMessages[8] = new LiveMessageMetadata(8, 1008UL, 5008UL, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox", runLabel], promoSubj);
+        // 9: live thread id changed
+        fake.LiveMessages[9] = new LiveMessageMetadata(9, 1009UL, 99999UL, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox"], promoSubj);
+        // 10..15: clean passing
+        for (uint u = 10; u <= 15; u++)
+            fake.LiveMessages[u] = new LiveMessageMetadata(u, 1000UL + u, 5000UL + u, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox"], promoSubj);
+        // 16: carries an older OttoZampe/junk-* label -> skipped as already_labelled (no double labelling across plans!)
+        fake.LiveMessages[16] = new LiveMessageMetadata(16, 1016UL, 5016UL, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox", "OttoZampe/junk-20260101-0000"], promoSubj);
+        return fake;
+    }
 
+    [Fact]
+    public async Task Apply_ExpiredPlan_RefusedBeforeOpeningImap()
+    {
+        using var tmp = new TempDir("cleanup");
+        var (dbPath, account, planId, runLabel) = SeedSixteenMessageLiveCheckPlan(tmp.Path);
         using var storeOpen = new StateStore(dbPath, TextWriter.Null, allowMigrate: false);
 
-        // 1. Plan expired (>7 days) refused before touching IMAP.
-        var expiredFake = BuildLiveFake();
+        var expiredFake = BuildSixteenMessageLiveFake(runLabel);
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             CleanupRunner.ApplyAsync(
                 storeOpen, account, expiredFake,
-                new ApplyOptions(plan.PlanId!, "personal"),
+                new ApplyOptions(planId, "personal"),
                 _ => { }, _ => "LABEL 6",
                 nowUtc: NowUtc.AddDays(8), batchDelay: TimeSpan.Zero));
         Assert.Empty(expiredFake.OpenedFolders);
+    }
 
-        // 2. UIDVALIDITY mismatch aborts everything with zero label creations and zero store calls.
-        var badUidValFake = BuildLiveFake(uidValidity: 999);
+    [Fact]
+    public async Task Apply_UidValidityMismatch_AbortsWithNoLabelOrStoreCalls()
+    {
+        using var tmp = new TempDir("cleanup");
+        var (dbPath, account, planId, runLabel) = SeedSixteenMessageLiveCheckPlan(tmp.Path);
+        using var storeOpen = new StateStore(dbPath, TextWriter.Null, allowMigrate: false);
+
+        var badUidValFake = BuildSixteenMessageLiveFake(runLabel, uidValidity: 999);
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             CleanupRunner.ApplyAsync(
                 storeOpen, account, badUidValFake,
-                new ApplyOptions(plan.PlanId!, "personal"),
+                new ApplyOptions(planId, "personal"),
                 _ => { }, _ => "LABEL 6",
                 nowUtc: NowUtc, batchDelay: TimeSpan.Zero));
         Assert.Empty(badUidValFake.CreatedLabels);
         Assert.Empty(badUidValFake.AddedBatches);
+    }
 
-        // 3. --dry-run runs fetches/checks, counts skips, creates NO label, makes ZERO store calls.
-        var dryFake = BuildLiveFake();
+    [Fact]
+    public async Task Apply_DryRun_RunsLiveChecksAndSkipsWithoutCreatingOrApplyingLabels()
+    {
+        using var tmp = new TempDir("cleanup");
+        var (dbPath, account, planId, runLabel) = SeedSixteenMessageLiveCheckPlan(tmp.Path);
+        using var storeOpen = new StateStore(dbPath, TextWriter.Null, allowMigrate: false);
+
+        var dryFake = BuildSixteenMessageLiveFake(runLabel);
         ApplyPreview? dryPreview = null;
         var dryRes = await CleanupRunner.ApplyAsync(
             storeOpen, account, dryFake,
-            new ApplyOptions(plan.PlanId!, "personal", DryRun: true),
+            new ApplyOptions(planId, "personal", DryRun: true),
             p => dryPreview = p,
             _ => throw new InvalidOperationException("Dry-run must not prompt."),
             nowUtc: NowUtc, batchDelay: TimeSpan.Zero);
@@ -118,14 +134,21 @@ public class ApplyUndoTests
         Assert.Equal(2, dryPreview.SkippedByReason[CleanupReasons.AlreadyLabelled]); // UID 8 + UID 16
         Assert.Equal(1, dryPreview.SkippedByReason[CleanupReasons.ThreadChanged]);
         Assert.Equal(0L, TempDir.ScalarLong(dbPath, "SELECT COUNT(*) FROM actions;"));
+    }
 
-        // 4. Wrong confirmation token aborts with zero label creation and zero store calls.
+    [Fact]
+    public async Task Apply_WrongConfirmationToken_AbortsWithNoLabelOrStoreCalls()
+    {
+        using var tmp = new TempDir("cleanup");
+        var (dbPath, account, planId, runLabel) = SeedSixteenMessageLiveCheckPlan(tmp.Path);
+        using var storeOpen = new StateStore(dbPath, TextWriter.Null, allowMigrate: false);
+
         foreach (var badToken in new[] { "", "label 6", "LABEL 7", "YES", "LABEL 6 " })
         {
-            var abortFake = BuildLiveFake();
+            var abortFake = BuildSixteenMessageLiveFake(runLabel);
             var abortRes = await CleanupRunner.ApplyAsync(
                 storeOpen, account, abortFake,
-                new ApplyOptions(plan.PlanId!, "personal"),
+                new ApplyOptions(planId, "personal"),
                 _ => { }, _ => badToken,
                 nowUtc: NowUtc, batchDelay: TimeSpan.Zero);
             Assert.True(abortRes.Aborted);
@@ -133,12 +156,19 @@ public class ApplyUndoTests
             Assert.Empty(abortFake.CreatedLabels);
             Assert.Empty(abortFake.AddedBatches);
         }
+    }
 
-        // 5. Exact confirmation applies label, creates label ONCE, records actions.
-        var applyFake = BuildLiveFake();
+    [Fact]
+    public async Task Apply_ExactConfirmation_LabelsEligibleAndSecondRunIsIdempotent()
+    {
+        using var tmp = new TempDir("cleanup");
+        var (dbPath, account, planId, runLabel) = SeedSixteenMessageLiveCheckPlan(tmp.Path);
+        using var storeOpen = new StateStore(dbPath, TextWriter.Null, allowMigrate: false);
+
+        var applyFake = BuildSixteenMessageLiveFake(runLabel);
         var applyRes = await CleanupRunner.ApplyAsync(
             storeOpen, account, applyFake,
-            new ApplyOptions(plan.PlanId!, "personal"),
+            new ApplyOptions(planId, "personal"),
             _ => { }, expected => expected,
             nowUtc: NowUtc, batchDelay: TimeSpan.Zero);
         Assert.False(applyRes.Aborted);
@@ -152,10 +182,10 @@ public class ApplyUndoTests
         Assert.Equal(new uint[] { 10, 11, 12, 13, 14, 15 }, applyFake.AddedBatches[0].Uids);
         Assert.Equal(6L, TempDir.ScalarLong(dbPath, "SELECT COUNT(*) FROM actions WHERE status = 'applied';"));
 
-        // 6. Idempotent second apply skips all already-recorded (actions) and already-labelled messages, making zero store calls.
+        // Idempotent second apply skips all already-recorded (actions) and already-labelled messages, making zero store calls.
         var secondRes = await CleanupRunner.ApplyAsync(
             storeOpen, account, applyFake,
-            new ApplyOptions(plan.PlanId!, "personal"),
+            new ApplyOptions(planId, "personal"),
             _ => { }, _ => throw new InvalidOperationException("Nothing to label; must not prompt."),
             nowUtc: NowUtc, batchDelay: TimeSpan.Zero);
         Assert.Equal(0, secondRes.LabelledCount);
@@ -164,18 +194,32 @@ public class ApplyUndoTests
         Assert.Single(applyFake.AddedBatches); // still 1 batch from first run
 
         // Also verify cross-minute idempotency via actions table (new run label timestamp still skips all 6 recorded messages).
-        var laterFake = BuildLiveFake();
+        var laterFake = BuildSixteenMessageLiveFake(runLabel);
         laterFake.LiveMessages[8] = laterFake.LiveMessages[8] with { GmailLabels = ["\\Inbox", CleanupRunner.FormatRunLabel(NowUtc.AddMinutes(5))] };
         var thirdRes = await CleanupRunner.ApplyAsync(
             storeOpen, account, laterFake,
-            new ApplyOptions(plan.PlanId!, "personal"),
+            new ApplyOptions(planId, "personal"),
             _ => { }, _ => throw new InvalidOperationException("Nothing to label; must not prompt."),
             nowUtc: NowUtc.AddMinutes(5), batchDelay: TimeSpan.Zero);
         Assert.Equal(0, thirdRes.LabelledCount);
         Assert.Equal(6, thirdRes.SkippedByReason[CleanupReasons.AlreadyApplied]);
         Assert.Empty(laterFake.AddedBatches);
+    }
 
-        // 7. Undo verifies message_key (mismatch skipped), requires UNDO <count>, removes label, marks undone.
+    [Fact]
+    public async Task Undo_VerifiesMessageKeyAndConfirmationToken_RemovesLabelAndMarksUndone()
+    {
+        using var tmp = new TempDir("cleanup");
+        var (dbPath, account, planId, runLabel) = SeedSixteenMessageLiveCheckPlan(tmp.Path);
+        using var storeOpen = new StateStore(dbPath, TextWriter.Null, allowMigrate: false);
+
+        var applyFake = BuildSixteenMessageLiveFake(runLabel);
+        var applyRes = await CleanupRunner.ApplyAsync(
+            storeOpen, account, applyFake,
+            new ApplyOptions(planId, "personal"),
+            _ => { }, expected => expected,
+            nowUtc: NowUtc, batchDelay: TimeSpan.Zero);
+
         // Tamper UID 10's live message_key so undo skips it and only undoes 5.
         applyFake.LiveMessages[10] = applyFake.LiveMessages[10] with { GmailMessageId = 777_777UL };
 
@@ -266,11 +310,8 @@ public class ApplyUndoTests
         Assert.Equal(250, fake.AddedBatches[2].Uids.Count);
     }
 
-    [Fact]
-    public async Task Cli_ApplyAndUndo_RefuseNonInteractiveTty_EnforceEndpointBinding_AndRefuseAgentMode()
+    private static async Task<(string CfgPath, string PlanId, FakeCredentialStore CredStore, FakeMessageLabeler Fake)> SeedSixMessageCliPlanAsync(string dir)
     {
-        using var tmp = new TempDir("cleanup");
-        var dir = tmp.Path;
         var dbPath = Path.Combine(dir, "state.db");
         var cfgPath = WriteAccountsConfig(dir, "personal", "me@example.com");
 
@@ -283,7 +324,6 @@ public class ApplyUndoTests
             store.SetVerdict("promo@shop.example", "junk", null, source: "agent");
         }
 
-        // Create plan via CLI
         var (planCode, planOut, _) = await Cli.RunAsync(
             ["--plan", "--format", "json", "--config", cfgPath],
             clock: () => NowUtc);
@@ -299,7 +339,15 @@ public class ApplyUndoTests
         for (uint u = 1; u <= 6; u++)
             fake.LiveMessages[u] = new LiveMessageMetadata(u, 10_000UL + u, 20_000UL + u, "promo@shop.example", OldDate, MessageFlags.None, ["\\Inbox"], "Weekly deals 50% off");
 
-        // 1. Stdin redirected -> refused, zero store calls.
+        return (cfgPath, planId, credStore, fake);
+    }
+
+    [Fact]
+    public async Task Cli_Apply_RefusesRedirectedStdinOrStdout()
+    {
+        using var tmp = new TempDir("cleanup");
+        var (cfgPath, planId, credStore, fake) = await SeedSixMessageCliPlanAsync(tmp.Path);
+
         var (codeStdin, _, errStdin) = await Cli.RunAsync(
             ["--apply", planId, "--account", "personal", "--config", cfgPath],
             isInputRedirected: true, isOutputRedirected: false,
@@ -309,7 +357,6 @@ public class ApplyUndoTests
         Assert.Contains("Interactive terminal required", errStdin);
         Assert.Empty(fake.AddedBatches);
 
-        // 2. Stdout redirected -> refused, zero store calls.
         var (codeStdout, _, errStdout) = await Cli.RunAsync(
             ["--apply", planId, "--account", "personal", "--config", cfgPath],
             isInputRedirected: false, isOutputRedirected: true,
@@ -318,8 +365,14 @@ public class ApplyUndoTests
         Assert.Equal(1, codeStdout);
         Assert.Contains("Interactive terminal required", errStdout);
         Assert.Empty(fake.AddedBatches);
+    }
 
-        // 3. Mismatched credential binding -> refused!
+    [Fact]
+    public async Task Cli_Apply_RefusesMismatchedCredentialBinding()
+    {
+        using var tmp = new TempDir("cleanup");
+        var (cfgPath, planId, _, fake) = await SeedSixMessageCliPlanAsync(tmp.Path);
+
         var badCreds = new FakeCredentialStore(isAvailable: true);
         badCreds.Set("personal", "app-pw-1234", "evil.example.com|993|me@example.com");
         var (codeBind, _, errBind) = await Cli.RunAsync(
@@ -331,8 +384,14 @@ public class ApplyUndoTests
         Assert.Equal(1, codeBind);
         Assert.Contains("mismatch", errBind, StringComparison.OrdinalIgnoreCase);
         Assert.Empty(fake.AddedBatches);
+    }
 
-        // 4. Interactive TTY + exact confirmation -> succeeds via CLI, prints run_id, then --undo succeeds via CLI.
+    [Fact]
+    public async Task Cli_ApplyAndUndo_InteractiveTtySucceeds_AndUndoRefusesNonInteractive()
+    {
+        using var tmp = new TempDir("cleanup");
+        var (cfgPath, planId, credStore, fake) = await SeedSixMessageCliPlanAsync(tmp.Path);
+
         var (applyCode, applyOut, _) = await Cli.RunAsync(
             ["--apply", planId, "--account", "personal", "--config", cfgPath],
             isInputRedirected: false, isOutputRedirected: false,
@@ -362,8 +421,16 @@ public class ApplyUndoTests
         Assert.Equal(0, undoCode);
         Assert.Single(fake.RemovedBatches);
         Assert.Contains("removed label from 6", undoOut);
+    }
 
-        // 5. Agent mode refuses --plan, --apply, --undo (exit code 2).
+    [Fact]
+    public async Task Cli_AgentMode_RefusesPlanApplyAndUndoWithExitCode2()
+    {
+        using var tmp = new TempDir("cleanup");
+        var dir = tmp.Path;
+        var (_, planId, _, _) = await SeedSixMessageCliPlanAsync(dir);
+        const string runId = "run-20261127-120000-00000000";
+
         Func<string, string?> agentEnv = name => name switch
         {
             "OTTOZAMPE_AGENT" => "1",

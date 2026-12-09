@@ -237,19 +237,16 @@ public class PlannerTests
         }
     }
 
-    [Fact]
-    public void Plan_HumanJunkOverride_RespectsProtectedNoAllAndMessageRules_AndTagsPlanOutputs()
+    private static CleanupPlanResult SeedHumanJunkOverridePlan(string dir)
     {
-        using var tmp = new TempDir("cleanup");
-        var dir = tmp.Path;
         var dbPath = Path.Combine(dir, "state.db");
         using (var store = new StateStore(dbPath, TextWriter.Null))
         {
             var msgs = new List<ScannedMessage>();
             uint uid = 1;
 
-            // 1. Human-approved junk sender failing statistical rules (0% unsub, >10% important, has tx, conv, starred, too-recent, unsafe thread):
-            //    Only the 2 clean old non-tx non-conv non-starred safe-thread messages must be eligible.
+            // Human-approved junk sender failing statistical rules (0% unsub, >10% important, has tx, conv, starred, too-recent, unsafe thread):
+            // only the 2 clean old non-tx non-conv non-starred safe-thread messages must be eligible.
             msgs.Add(MakePromoMessage("gmail1", "override-mix@shop.example", uid++, listUnsub: null, labels: ["\\Inbox", "\\Important"], subject: "Clearance sale #1"));
             msgs.Add(MakePromoMessage("gmail1", "override-mix@shop.example", uid++, listUnsub: null, labels: ["\\Inbox", "\\Important"], subject: "Clearance sale #2"));
             msgs.Add(MakePromoMessage("gmail1", "override-mix@shop.example", uid++, listUnsub: null, subject: "Your invoice #999"));
@@ -259,27 +256,27 @@ public class PlannerTests
             msgs.Add(MakePromoMessage("gmail1", "override-mix@shop.example", uid++, listUnsub: null, gmThreadId: 77_777UL, subject: "Thread with other sender"));
             msgs.Add(MakePromoMessage("gmail1", "other@personal.example", uid++, listUnsub: null, gmThreadId: 77_777UL, folder: "INBOX", uidValidity: 200, subject: "Reply in thread"));
 
-            // 2. Human-approved junk sender failing min_sender_messages (only 2 clean messages) -> eligible via override.
+            // Human-approved junk sender failing min_sender_messages (only 2 clean messages) -> eligible via override.
             msgs.Add(MakePromoMessage("gmail1", "override-few@shop.example", uid++, subject: "Small sender deal #1"));
             msgs.Add(MakePromoMessage("gmail1", "override-few@shop.example", uid++, subject: "Small sender deal #2"));
 
-            // 3. Human-approved junk sender failing min_sender_messages where ALL messages are too recent -> skipped only as too_recent.
+            // Human-approved junk sender failing min_sender_messages where ALL messages are too recent -> skipped only as too_recent.
             msgs.Add(MakePromoMessage("gmail1", "override-recent@shop.example", uid++, date: RecentDate, subject: "Brand new #1"));
             msgs.Add(MakePromoMessage("gmail1", "override-recent@shop.example", uid++, date: RecentDate, subject: "Brand new #2"));
 
-            // 4. Agent-proposed junk sender failing min_sender_messages + low_unsub -> blocked by statistical rules.
+            // Agent-proposed junk sender failing min_sender_messages + low_unsub -> blocked by statistical rules.
             msgs.Add(MakePromoMessage("gmail1", "agent-small@shop.example", uid++, listUnsub: null, subject: "Agent small #1"));
             msgs.Add(MakePromoMessage("gmail1", "agent-small@shop.example", uid++, listUnsub: null, subject: "Agent small #2"));
 
-            // 5. Human-approved junk sender on protected domain failing stats -> blocked with ONLY 'protected'.
+            // Human-approved junk sender on protected domain failing stats -> blocked with ONLY 'protected'.
             msgs.Add(MakePromoMessage("gmail1", "promo@paypal.com", uid++, listUnsub: null, subject: "Protected promo #1"));
             msgs.Add(MakePromoMessage("gmail1", "promo@paypal.com", uid++, listUnsub: null, subject: "Protected promo #2"));
 
-            // 6. Human-approved junk sender that already passes all statistical rules -> eligible, NOT tagged as override.
+            // Human-approved junk sender that already passes all statistical rules -> eligible, NOT tagged as override.
             for (int i = 0; i < 6; i++)
                 msgs.Add(MakePromoMessage("gmail1", "normal-pass@shop.example", uid++, subject: $"Regular newsletter #{i + 1}"));
 
-            // 7. Human keep / mixed / unsure senders -> still blocked.
+            // Human keep / mixed / unsure senders -> still blocked.
             foreach (var (addr, verdict) in new[]
             {
                 ("human-keep@shop.example", "keep"),
@@ -291,7 +288,7 @@ public class PlannerTests
                     msgs.Add(MakePromoMessage("gmail1", addr, uid++, subject: $"{verdict} msg #{i + 1}"));
             }
 
-            // 8. Account without Gmail all folder with a human-approved junk sender -> still refused with no_all_folder.
+            // Account without Gmail all folder with a human-approved junk sender -> still refused with no_all_folder.
             for (int i = 0; i < 3; i++)
                 msgs.Add(MakePromoMessage("imaponly", "override-few@shop.example", uid++, folder: "INBOX", gmThreadId: null, gmMsgId: null, subject: $"No all #{i + 1}"));
 
@@ -308,7 +305,15 @@ public class PlannerTests
             store.SetVerdict("human-unsure@shop.example", "unsure", null, source: "cli");
         }
 
-        var plan = CleanupPlanner.CreatePlan(dbPath, CleanupPolicy.Default, new PlanOptions(), NowUtc);
+        return CleanupPlanner.CreatePlan(dbPath, CleanupPolicy.Default, new PlanOptions(), NowUtc);
+    }
+
+    [Fact]
+    public void Plan_HumanJunkOverride_AppliesMessageRulesAndAllowsLowVolumeHumanJunk()
+    {
+        using var tmp = new TempDir("cleanup");
+        var plan = SeedHumanJunkOverridePlan(tmp.Path);
+
         Assert.True(plan.Persisted);
         Assert.Equal(3, plan.TotalEligibleSenders);
         Assert.Equal(2, plan.TotalHumanOverrideSenders);
@@ -339,24 +344,38 @@ public class PlannerTests
         Assert.Equal(3, gmailAcc.ExcludedMessagesByReason[CleanupReasons.TooRecent]); // 1 override-mix + 2 override-recent
         Assert.Equal(1, gmailAcc.ExcludedMessagesByReason[CleanupReasons.ThreadUnsafe]);
 
-        // Skipped senders accuracy for human-approved vs agent-proposed junk.
         var skippedRecent = Assert.Single(gmailAcc.SkippedSenders, s => s.Sender == "override-recent@shop.example");
         Assert.Equal([CleanupReasons.TooRecent], skippedRecent.Reasons);
-
-        var skippedProt = Assert.Single(gmailAcc.SkippedSenders, s => s.Sender == "promo@paypal.com");
-        Assert.Equal([CleanupReasons.Protected], skippedProt.Reasons);
 
         var skippedAgent = Assert.Single(gmailAcc.SkippedSenders, s => s.Sender == "agent-small@shop.example");
         Assert.Contains(CleanupReasons.FewMessages, skippedAgent.Reasons);
         Assert.Contains(CleanupReasons.LowUnsub, skippedAgent.Reasons);
 
         Assert.DoesNotContain(gmailAcc.EligibleSenders, s => s.Sender.StartsWith("human-", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Plan_HumanJunkOverride_StillBlocksProtectedDomainsAndAccountsWithoutAllFolder()
+    {
+        using var tmp = new TempDir("cleanup");
+        var plan = SeedHumanJunkOverridePlan(tmp.Path);
+
+        var gmailAcc = Assert.Single(plan.Accounts, a => a.Account == "gmail1");
+        var skippedProt = Assert.Single(gmailAcc.SkippedSenders, s => s.Sender == "promo@paypal.com");
+        Assert.Equal([CleanupReasons.Protected], skippedProt.Reasons);
 
         // imaponly still refused with no_all_folder even for human-approved junk.
         var imapAcc = Assert.Single(plan.Accounts, a => a.Account == "imaponly");
         Assert.True(imapAcc.Refused);
         var skippedNoAll = Assert.Single(imapAcc.SkippedSenders, s => s.Sender == "override-few@shop.example");
         Assert.Equal([CleanupReasons.NoAllFolder], skippedNoAll.Reasons);
+    }
+
+    [Fact]
+    public void Plan_HumanJunkOverride_TagsOverrideSendersAcrossCompactRichAndJsonOutputs()
+    {
+        using var tmp = new TempDir("cleanup");
+        var plan = SeedHumanJunkOverridePlan(tmp.Path);
 
         // Compact output tags override senders, does not tag non-override senders, and reports override count in totals.
         var compact = CleanupPlanner.FormatPlanCompact(plan);

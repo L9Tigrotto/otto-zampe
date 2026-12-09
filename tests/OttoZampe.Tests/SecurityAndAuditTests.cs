@@ -623,11 +623,8 @@ public class SecurityAndAuditTests
         Assert.Contains(@"\[non-ascii\]", scanMd);
     }
 
-    [Fact]
-    public async Task DataOriginNoticeAndPipeNewlineNeutralization_VerifiedAcrossEveryOutputFormat()
+    private static (string DbPath, string CfgPath, string ReportsDir, DateTimeOffset T0, ScannedMessage Msg) SeedHostileDataOriginDb(string dir)
     {
-        using var tmp = new TempDir("sec");
-        var dir = tmp.Path;
         var dbPath = Path.Combine(dir, "state.db");
         var cfgPath = Path.Combine(dir, "accounts.json");
         var reportsDir = Path.Combine(dir, "reports");
@@ -647,9 +644,17 @@ public class SecurityAndAuditTests
         using (var store = new StateStore(dbPath, TextWriter.Null))
             store.ApplyUpdates([new PendingStateUpdate("personal", "INBOX", 1, 1, 1, 1)], [msg]);
 
+        return (dbPath, cfgPath, reportsDir, t0, msg);
+    }
+
+    [Fact]
+    public void DataOriginNotice_VerifiedAcrossSummaryCompactMarkdownJsonPlainAndRich()
+    {
+        using var tmp = new TempDir("sec");
+        var (dbPath, _, _, _, _) = SeedHostileDataOriginDb(tmp.Path);
         var summary = DatabaseQuery.LoadSummary(dbPath, new SummaryOptions());
 
-        // 1. --summary compact
+        // --summary compact
         var sumCompact = DatabaseQuery.FormatSummaryCompact(summary);
         var compactLines = sumCompact.Split('\n').Select(l => l.TrimEnd('\r')).ToArray();
         Assert.Equal(DatabaseQuery.UntrustedCompactHeader, compactLines[0]);
@@ -657,14 +662,14 @@ public class SecurityAndAuditTests
         Assert.Contains("evil/sender line2@example.com", compactLines[1]);
         Assert.Contains("Lead/pipe Line2", compactLines[1]);
 
-        // 2. --summary md
+        // --summary md
         var sumMd = DatabaseQuery.FormatSummaryMarkdown(summary);
         var mdLines = sumMd.Split('\n').Select(l => l.TrimEnd('\r')).ToArray();
         Assert.Equal(DatabaseQuery.UntrustedCompactHeader, mdLines[0]);
         Assert.Contains(@"evil\|sender line2@example.com", sumMd);
         Assert.Contains(@"Lead\|pipe Line2", sumMd);
 
-        // 3. --summary json
+        // --summary json
         var sumJson = DatabaseQuery.FormatSummaryJson(summary);
         using (var doc = JsonDocument.Parse(sumJson))
         {
@@ -672,7 +677,7 @@ public class SecurityAndAuditTests
             Assert.Equal(DatabaseQuery.UntrustedJsonNote, doc.RootElement.GetProperty("note").GetString());
         }
 
-        // 4. --summary plain table
+        // --summary plain table
         var plainDbOut = new StringWriter();
         var plainConsole = AnsiConsole.Create(new AnsiConsoleSettings
         {
@@ -690,7 +695,7 @@ public class SecurityAndAuditTests
         Assert.Contains("evil/sender line2@example.com", senderDataLine);
         Assert.Contains("Lead/pipe Line2", senderDataLine);
 
-        // 5. --summary rich Spectre table
+        // --summary rich Spectre table
         var richDbOut = new StringWriter();
         var richConsole = AnsiConsole.Create(new AnsiConsoleSettings
         {
@@ -703,8 +708,14 @@ public class SecurityAndAuditTests
         var richUi = new ConsoleUi(richConsole, richConsole, plain: false);
         richUi.WriteDatabaseSummaryTable(summary);
         Assert.StartsWith(DatabaseQuery.UntrustedCompactHeader, richDbOut.ToString().TrimStart());
+    }
 
-        // 6. --query compact, json, plain table, rich table
+    [Fact]
+    public void DataOriginNotice_VerifiedAcrossQueryCompactJsonPlainAndRich()
+    {
+        using var tmp = new TempDir("sec");
+        var (dbPath, _, _, _, _) = SeedHostileDataOriginDb(tmp.Path);
+
         var qr = DatabaseQuery.ExecuteReadOnlyQuery(dbPath, "SELECT sender_address, subject FROM messages");
         var qCompact = DatabaseQuery.FormatQueryCompact(qr);
         Assert.StartsWith(DatabaseQuery.UntrustedCompactHeader, qCompact);
@@ -715,6 +726,13 @@ public class SecurityAndAuditTests
             Assert.True(doc.RootElement.GetProperty("untrusted_email_data").GetBoolean());
 
         var plainQOut = new StringWriter();
+        var plainConsole = AnsiConsole.Create(new AnsiConsoleSettings
+        {
+            Ansi = AnsiSupport.No,
+            ColorSystem = ColorSystemSupport.NoColors,
+            Interactive = InteractionSupport.No,
+            Out = new AnsiConsoleOutput(plainQOut)
+        });
         var plainQUi = new ConsoleUi(plainConsole, plainConsole, plain: true, plainOut: plainQOut);
         plainQUi.WriteQueryTable(qr);
         Assert.StartsWith(DatabaseQuery.UntrustedCompactHeader, plainQOut.ToString());
@@ -730,10 +748,24 @@ public class SecurityAndAuditTests
         richQConsole.Profile.Width = 160;
         new ConsoleUi(richQConsole, richQConsole, plain: false).WriteQueryTable(qr);
         Assert.StartsWith(DatabaseQuery.UntrustedCompactHeader, richQOut.ToString().TrimStart());
+    }
 
-        // 7. Scan summary plain + rich
+    [Fact]
+    public void DataOriginNotice_VerifiedAcrossScanSummaryAndReportFile()
+    {
+        using var tmp = new TempDir("sec");
+        var (_, _, reportsDir, t0, msg) = SeedHostileDataOriginDb(tmp.Path);
+
+        // Scan summary plain + rich
         var groups = Reporter.GroupBySender([msg]);
         var scanPlainOut = new StringWriter();
+        var plainConsole = AnsiConsole.Create(new AnsiConsoleSettings
+        {
+            Ansi = AnsiSupport.No,
+            ColorSystem = ColorSystemSupport.NoColors,
+            Interactive = InteractionSupport.No,
+            Out = new AnsiConsoleOutput(scanPlainOut)
+        });
         new ConsoleUi(plainConsole, plainConsole, plain: true, plainOut: scanPlainOut)
             .WriteSummary(groups, totalMessages: 1, backfill: false, []);
         var scanPlainLines = scanPlainOut.ToString().Split('\n').Select(l => l.TrimEnd('\r')).ToArray();
@@ -756,7 +788,7 @@ public class SecurityAndAuditTests
             .WriteSummary(groups, totalMessages: 1, backfill: false, []);
         Assert.StartsWith(DatabaseQuery.UntrustedCompactHeader, scanRichOut.ToString().TrimStart());
 
-        // 8. Generated report file in reports/ has notice at top, neutralized pipes/newlines, and 120-char subject cap.
+        // Generated report file in reports/ has notice at top, neutralized pipes/newlines, and 120-char subject cap.
         var reportPath = Reporter.WriteReport(reportsDir, t0, [msg]);
         var reportText = File.ReadAllText(reportPath);
         var reportLines = reportText.Split('\n').Select(l => l.TrimEnd('\r')).ToArray();
@@ -766,8 +798,16 @@ public class SecurityAndAuditTests
         Assert.Contains("...", reportTableRow);
         // Subject in report is capped to 120 raw chars (so well under 200 X's).
         Assert.DoesNotContain(new string('X', 120), reportTableRow, StringComparison.Ordinal);
+    }
 
-        // 9. Agent mode defaults --query to compact too.
+    [Fact]
+    public async Task DataOriginNotice_AgentModeQueryAndNormalMarkdownCliIncludeHeader()
+    {
+        using var tmp = new TempDir("sec");
+        var dir = tmp.Path;
+        var (_, cfgPath, _, _, _) = SeedHostileDataOriginDb(dir);
+
+        // Agent mode defaults --query to compact too.
         Func<string, string?> agentEnv = name => name switch
         {
             "OTTOZAMPE_AGENT" => "1",
