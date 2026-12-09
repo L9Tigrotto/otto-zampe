@@ -628,6 +628,18 @@ public static class ImapScanner
             account.Folders ?? ["INBOX"],
             async (configuredFolder, ct) =>
             {
+                if (!client.IsConnected)
+                {
+                    outLog.WriteLine($"[{account.Name}] Reconnecting to {endpoint.Host}:{endpoint.Port}...");
+                    reporter?.ReportStatus(account.Name, configuredFolder, $"reconnecting to {endpoint.Host}:{endpoint.Port}");
+                }
+                await EnsureConnectedAsync(
+                    () => client.IsConnected,
+                    () => client.IsAuthenticated,
+                    ct2 => client.ConnectAsync(endpoint.Host, endpoint.Port, socketOptions, ct2),
+                    ct2 => client.AuthenticateAsync(account.Username, password, ct2),
+                    ct);
+
                 reporter?.ReportStatus(account.Name, configuredFolder, "opening");
                 var resolvedName = await ResolveFolderNameAsync(configuredFolder, folderClient, ct);
                 var folder = string.Equals(resolvedName, "INBOX", StringComparison.OrdinalIgnoreCase)
@@ -875,6 +887,12 @@ public static class ImapScanner
                 progressList.Add(folderResult.Progress);
                 if (folderResult.PendingUpdate is not null)
                     pendingUpdates.Add(folderResult.PendingUpdate);
+                if (folderResult.Failure is not null)
+                {
+                    errorLog.WriteLine($"[{accountName}/{folderName}] Folder scan failed after fetching {folderResult.Messages.Count} message(s): {folderResult.Failure.Message}");
+                    reporter?.ReportFolderFailed(accountName, folderName, folderResult.Failure);
+                    failedFolders.Add(folderName);
+                }
             }
             catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
             {
@@ -965,19 +983,23 @@ public static class ImapScanner
                 ? $"[{accountName}/{folderName}] Backfill: scanning remaining {toScan.Count} older message(s)..."
                 : $"[{accountName}/{folderName}] Backfill: found {olderUids.Count} older message(s); scanning newest {toScan.Count}...");
 
-            var (minUid, maxUid, fetchedCount) = await FetchInBatchesAsync(
+            var (minUid, maxUid, fetchedCount, backfillFailure) = await FetchInBatchesAsync(
                 accountName, folderName, reportFolder, uidValidity, toScan, fetchBatchAsync, results, log, "Backfill progress", reporter, cancellationToken);
 
-            if (reachesStart)
+            if (backfillFailure is null)
             {
-                log.WriteLine($"[{accountName}/{folderName}] Folder is fully covered.");
-                minUid = 1; // every UID below first_uid was fetched; UIDs never reappear lower, so coverage reaches UID 1
+                if (reachesStart)
+                {
+                    log.WriteLine($"[{accountName}/{folderName}] Folder is fully covered.");
+                    minUid = 1; // every UID below first_uid was fetched; UIDs never reappear lower, so coverage reaches UID 1
+                }
+
+                reporter?.ReportFolderFinished(accountName, reportFolder, reachesStart ? "fully covered" : null);
             }
 
-            reporter?.ReportFolderFinished(accountName, reportFolder, reachesStart ? "fully covered" : null);
             pendingUpdate = new PendingStateUpdate(accountName, folderName, uidValidity, minUid, maxUid, fetchedCount, SpecialUse: specialUse);
             var nextBackfillState = StateStore.ComputeNextState(stored, uidValidity, minUid, maxUid, fetchedCount);
-            return new FolderScanResult(results, BuildProgress(accountName, folderName, nextBackfillState, folderCount), pendingUpdate);
+            return new FolderScanResult(results, BuildProgress(accountName, folderName, nextBackfillState, folderCount), pendingUpdate, Failure: backfillFailure);
         }
 
         // First run (normal mode or --backfill when folder has no prior state)
@@ -1018,18 +1040,22 @@ public static class ImapScanner
             }
 
             // Descending order on first run keeps [first_uid, last_uid] contiguous at the newest end if interrupted.
-            var (minUid, maxUid, fetchedCount) = await FetchInBatchesAsync(
+            var (minUid, maxUid, fetchedCount, firstRunFailure) = await FetchInBatchesAsync(
                 accountName, folderName, reportFolder, uidValidity, toScan, fetchBatchAsync, results, log, "Progress", reporter, cancellationToken);
 
-            if (options.Backfill && reachesStart)
-                log.WriteLine($"[{accountName}/{folderName}] Folder is fully covered.");
-            if (reachesStart)
-                minUid = 1; // the whole folder was fetched, so coverage reaches UID 1 even if the lowest UIDs were deleted
+            if (firstRunFailure is null)
+            {
+                if (options.Backfill && reachesStart)
+                    log.WriteLine($"[{accountName}/{folderName}] Folder is fully covered.");
+                if (reachesStart)
+                    minUid = 1; // the whole folder was fetched, so coverage reaches UID 1 even if the lowest UIDs were deleted
 
-            reporter?.ReportFolderFinished(accountName, reportFolder, options.Backfill && reachesStart ? "fully covered" : null);
+                reporter?.ReportFolderFinished(accountName, reportFolder, options.Backfill && reachesStart ? "fully covered" : null);
+            }
+
             pendingUpdate = new PendingStateUpdate(accountName, folderName, uidValidity, minUid, maxUid, fetchedCount, SpecialUse: specialUse);
             var nextFirstState = StateStore.ComputeNextState(stored, uidValidity, minUid, maxUid, fetchedCount);
-            return new FolderScanResult(results, BuildProgress(accountName, folderName, nextFirstState, folderCount), pendingUpdate);
+            return new FolderScanResult(results, BuildProgress(accountName, folderName, nextFirstState, folderCount), pendingUpdate, Failure: firstRunFailure);
         }
 
         List<uint> newUids = [];
@@ -1063,14 +1089,17 @@ public static class ImapScanner
         log.WriteLine($"[{accountName}/{folderName}] Fetching headers for {newUids.Count} new message(s)...");
 
         // Ascending order after first run ensures last_uid advances without gaps even if interrupted.
-        var (newMinUid, newMaxUid, newFetchedCount) = await FetchInBatchesAsync(
+        var (newMinUid, newMaxUid, newFetchedCount, normalFailure) = await FetchInBatchesAsync(
             accountName, folderName, reportFolder, uidValidity, newUids, fetchBatchAsync, results, log, "Progress", reporter, cancellationToken);
 
-        reporter?.ReportFolderFinished(accountName, reportFolder, removedNote);
+        if (normalFailure is null)
+            reporter?.ReportFolderFinished(accountName, reportFolder, removedNote);
+
+        // Skip pruning on partial fetch failure so deleted rows are only pruned on a clean folder scan.
         pendingUpdate = new PendingStateUpdate(accountName, folderName, uidValidity, newMinUid, newMaxUid, newFetchedCount, SpecialUse: specialUse,
-            RemovedUids: removedUids.Count > 0 ? removedUids : null);
+            RemovedUids: normalFailure is null && removedUids.Count > 0 ? removedUids : null);
         var nextNormalState = StateStore.ComputeNextState(stored, uidValidity, newMinUid, newMaxUid, newFetchedCount);
-        return new FolderScanResult(results, BuildProgress(accountName, folderName, nextNormalState, folderCount), pendingUpdate);
+        return new FolderScanResult(results, BuildProgress(accountName, folderName, nextNormalState, folderCount), pendingUpdate, Failure: normalFailure);
     }
 
     // Stored UIDs up to last_uid that the server no longer has (deleted or moved out of this folder).
@@ -1104,7 +1133,25 @@ public static class ImapScanner
         return removed;
     }
 
-    private static async Task<(uint MinUid, uint MaxUid, int FetchedCount)> FetchInBatchesAsync(
+    public static async Task EnsureConnectedAsync(
+        Func<bool> isConnected,
+        Func<bool> isAuthenticated,
+        Func<CancellationToken, Task> connectAsync,
+        Func<CancellationToken, Task> authenticateAsync,
+        CancellationToken cancellationToken)
+    {
+        if (!isConnected())
+        {
+            await connectAsync(cancellationToken);
+            await authenticateAsync(cancellationToken);
+        }
+        else if (!isAuthenticated())
+        {
+            await authenticateAsync(cancellationToken);
+        }
+    }
+
+    private static async Task<(uint MinUid, uint MaxUid, int FetchedCount, Exception? Failure)> FetchInBatchesAsync(
         string accountName,
         string folderName,
         string reportFolder,
@@ -1121,6 +1168,7 @@ public static class ImapScanner
         int fetchedCount = 0;
         uint minUid = uint.MaxValue;
         uint maxUid = 0;
+        bool completedAnyBatch = false;
 
         reporter?.ReportProgress(accountName, reportFolder, 0, uidsToScan.Count);
 
@@ -1128,7 +1176,17 @@ public static class ImapScanner
         {
             cancellationToken.ThrowIfCancellationRequested();
             var batch = uidsToScan.GetRange(offset, Math.Min(BatchSize, uidsToScan.Count - offset));
-            var fetched = await fetchBatchAsync(batch, cancellationToken);
+            IReadOnlyList<ScannedMessage> fetched;
+            try
+            {
+                fetched = await fetchBatchAsync(batch, cancellationToken);
+            }
+            catch (Exception ex) when (completedAnyBatch && (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested))
+            {
+                return (minUid, maxUid, fetchedCount, ex);
+            }
+
+            completedAnyBatch = true;
             foreach (var msg in fetched)
                 results.Add(msg.UidValidity == 0 ? msg with { UidValidity = uidValidity } : msg);
             fetchedCount += fetched.Count;
@@ -1144,7 +1202,7 @@ public static class ImapScanner
             reporter?.ReportProgress(accountName, reportFolder, processed, uidsToScan.Count);
         }
 
-        return (minUid, maxUid, fetchedCount);
+        return (minUid, maxUid, fetchedCount, null);
     }
 
     private static FolderProgress BuildProgress(string accountName, string folderName, FolderState? state, int folderCount)

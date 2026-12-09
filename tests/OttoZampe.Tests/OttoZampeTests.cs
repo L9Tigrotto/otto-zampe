@@ -543,32 +543,34 @@ public class OttoZampeTests
     }
 
     [Fact]
-    public async Task FetchThrowsOnBatchN_DoesNotAdvanceFailedFolder_AndReportsFinishedFolders()
+    public async Task FetchThrowsOnBatchN_PreservesCompletedBatchesAndStillMarksFolderFailed()
     {
         using var store = new StateStore(":memory:", TextWriter.Null);
-        // Seed prior state for INBOX so we prove nothing is advanced past it on failure.
+        // Seed prior state for INBOX (UIDs 1..10).
         store.RecordScanned("personal", "INBOX", uidValidity: 100, batchMinUid: 1, batchMaxUid: 10, scannedInBatch: 10);
 
         var archiveUids = Enumerable.Range(1, 10).Select(i => (uint)i).ToList();
         var inboxUids = Enumerable.Range(1, 460).Select(i => (uint)i).ToList(); // 450 new -> 3 batches (200, 200, 50)
         var sentUids = Enumerable.Range(1, 250).Select(i => (uint)i).ToList(); // 2 batches (200, 50)
+        var spamUids = Enumerable.Range(1, 50).Select(i => (uint)i).ToList(); // 1 batch -> fails on batch 1 (0 completed)
         var receiptsUids = Enumerable.Range(1, 5).Select(i => (uint)i).ToList();
 
         var inboxBatchCount = 0;
         var sentBatchCount = 0;
         var log = new StringWriter();
         var errorLog = new StringWriter();
+        var reporter = new RecordingScanReporter();
 
         var accountResult = await ImapScanner.ScanFoldersAsync(
             "personal",
-            ["Archive", "INBOX", "Sent", "Receipts"],
+            ["Archive", "INBOX", "Sent", "Spam", "Receipts"],
             (folderName, ct) => folderName switch
             {
                 "Archive" => ImapScanner.ScanFolderAsync(
                     "personal", "Archive", 200, archiveUids.Count,
                     (min, max, _) => FakeSearch(archiveUids, min, max),
                     (batch, _) => FakeFetch("personal", "Archive", batch),
-                    store, new ScanOptions(Limit: 50), log, ct),
+                    store, new ScanOptions(Limit: 50), log, ct, reporter: reporter),
                 "INBOX" => ImapScanner.ScanFolderAsync(
                     "personal", "INBOX", 100, inboxUids.Count,
                     (min, max, _) => FakeSearch(inboxUids, min, max),
@@ -579,7 +581,7 @@ public class OttoZampeTests
                             throw new IOException("Simulated IMAP drop on batch 2");
                         return FakeFetch("personal", "INBOX", batch);
                     },
-                    store, new ScanOptions(Limit: 50), log, ct),
+                    store, new ScanOptions(Limit: 50), log, ct, reporter: reporter),
                 "Sent" => ImapScanner.ScanFolderAsync(
                     "personal", "Sent", 300, sentUids.Count,
                     (min, max, _) => FakeSearch(sentUids, min, max),
@@ -590,44 +592,45 @@ public class OttoZampeTests
                             throw new IOException("Simulated IMAP drop on Sent batch 2");
                         return FakeFetch("personal", "Sent", batch);
                     },
-                    store, new ScanOptions(Limit: 500), log, ct),
+                    store, new ScanOptions(Limit: 500), log, ct, reporter: reporter),
+                "Spam" => ImapScanner.ScanFolderAsync(
+                    "personal", "Spam", 350, spamUids.Count,
+                    (min, max, _) => FakeSearch(spamUids, min, max),
+                    (_, _) => throw new IOException("Simulated IMAP drop on Spam batch 1"),
+                    store, new ScanOptions(Limit: 50), log, ct, reporter: reporter),
                 "Receipts" => ImapScanner.ScanFolderAsync(
                     "personal", "Receipts", 400, receiptsUids.Count,
                     (min, max, _) => FakeSearch(receiptsUids, min, max),
                     (batch, _) => FakeFetch("personal", "Receipts", batch),
-                    store, new ScanOptions(Limit: 50), log, ct),
+                    store, new ScanOptions(Limit: 50), log, ct, reporter: reporter),
                 _ => throw new InvalidOperationException($"Unexpected folder {folderName}")
             },
-            errorLog);
+            errorLog,
+            reporter: reporter);
 
-        // Batch 1 succeeded and batch 2 threw for both failing folders.
+        // Batch 1 succeeded and batch 2 threw for both mid-fetch failing folders.
         Assert.Equal(2, inboxBatchCount);
         Assert.Equal(2, sentBatchCount);
-        Assert.Equal(["INBOX", "Sent"], accountResult.FailedFolders);
+        Assert.Equal(["INBOX", "Sent", "Spam"], accountResult.FailedFolders);
         Assert.Contains("INBOX", errorLog.ToString());
         Assert.Contains("Sent", errorLog.ToString());
+        Assert.Contains("Spam", errorLog.ToString());
 
-        // Finished folders are returned; no state committed yet before WriteReport.
-        Assert.Equal(15, accountResult.Messages.Count);
+        // Finished folders + completed batches from mid-fetch failures are returned (10 + 200 + 200 + 5 = 415).
+        Assert.Equal(415, accountResult.Messages.Count);
         Assert.Null(store.Get("personal", "Archive"));
         Assert.Null(store.Get("personal", "Receipts"));
 
         var reportsDir = Path.Combine(Path.GetTempPath(), $"OttoZampe-fail-{Guid.NewGuid():N}");
         try
         {
-            var reportPath = Reporter.WriteReportAndCommit(
+            Reporter.WriteReportAndCommit(
                 reportsDir,
                 new DateTimeOffset(2026, 11, 27, 12, 0, 0, TimeSpan.Zero),
                 accountResult.Messages,
                 accountResult.FolderProgress,
                 store,
                 accountResult.PendingStateUpdates);
-
-            var reportText = File.ReadAllText(reportPath);
-            Assert.Contains("(Archive)", reportText);
-            Assert.Contains("(Receipts)", reportText);
-            Assert.DoesNotContain("(INBOX)", reportText);
-            Assert.DoesNotContain("(Sent)", reportText);
 
             // Finished folders advanced.
             var archiveState = store.Get("personal", "Archive")!;
@@ -639,19 +642,108 @@ public class OttoZampeTests
             Assert.Equal(1u, receiptsState.FirstUid);
             Assert.Equal(5u, receiptsState.LastUid);
 
-            // Failed folders did NOT advance (not even batch 1).
+            // INBOX kept batch 1 (UIDs 11..210) contiguously above prior last_uid 10.
             var inboxState = store.Get("personal", "INBOX")!;
             Assert.Equal(1u, inboxState.FirstUid);
-            Assert.Equal(10u, inboxState.LastUid);
-            Assert.Equal(10, inboxState.ScannedCount);
+            Assert.Equal(210u, inboxState.LastUid);
+            Assert.Equal(210, inboxState.ScannedCount);
 
-            Assert.Null(store.Get("personal", "Sent"));
+            // Sent kept batch 1 (descending UIDs 250..51) WITHOUT promoting first_uid to 1.
+            var sentState = store.Get("personal", "Sent")!;
+            Assert.Equal(51u, sentState.FirstUid);
+            Assert.Equal(250u, sentState.LastUid);
+            Assert.Equal(200, sentState.ScannedCount);
+
+            // Spam failed on batch 1 (0 completed batches) -> no state written.
+            Assert.Null(store.Get("personal", "Spam"));
         }
         finally
         {
             if (Directory.Exists(reportsDir))
                 Directory.Delete(reportsDir, recursive: true);
         }
+    }
+
+    [Fact]
+    public async Task FetchThrowsOnBatch2_BackfillDoesNotPromoteTo1_AndNormalRunDoesNotPrune()
+    {
+        // 1. Backfill reaching start (<= BackfillSize) that fails on batch 2 must keep batch 1 and NOT promote minUid to 1.
+        using (var store = new StateStore(":memory:", TextWriter.Null))
+        {
+            store.RecordScanned("personal", "INBOX", uidValidity: 100, batchMinUid: 301, batchMaxUid: 350, scannedInBatch: 50);
+            var olderUids = Enumerable.Range(1, 300).Select(i => (uint)i).ToList(); // 2 batches (200, 100), <= BackfillSize 500
+            int batchNo = 0;
+            var res = await ImapScanner.ScanFolderAsync(
+                "personal", "INBOX", 100, 350,
+                (min, max, _) => FakeSearch(olderUids, min, max),
+                (batch, _) => ++batchNo == 2 ? throw new IOException("drop on backfill batch 2") : FakeFetch("personal", "INBOX", batch),
+                store, new ScanOptions(Backfill: true, BackfillSize: 500), TextWriter.Null);
+
+            Assert.NotNull(res.PendingUpdate);
+            Assert.Equal(200, res.Messages.Count);
+            Assert.Equal(101u, res.PendingUpdate!.MinUid); // descending 300..101, NOT 1
+            Assert.Equal(300u, res.PendingUpdate.MaxUid);
+            store.ApplyUpdates([res.PendingUpdate], res.Messages);
+            Assert.Equal(101u, store.Get("personal", "INBOX")!.FirstUid);
+        }
+
+        // 2. Normal run with deleted UIDs that fails on batch 2 must keep batch 1 and NOT prune deleted UIDs.
+        using (var store = await StoreWithTenInboxRowsAsync())
+        {
+            // UIDs 1..5 deleted on server; live = [6..10] + [11..260] (250 new -> 2 batches).
+            var live = Enumerable.Range(6, 255).Select(i => (uint)i).ToList();
+            int batchNo = 0;
+            var res = await ImapScanner.ScanFolderAsync(
+                "personal", "INBOX", 100, live.Count,
+                (min, max, _) => FakeSearch(live, min, max),
+                (batch, _) => ++batchNo == 2 ? throw new IOException("drop on normal batch 2") : FakeFetch("personal", "INBOX", batch),
+                store, new ScanOptions(Limit: 10), TextWriter.Null);
+
+            Assert.NotNull(res.PendingUpdate);
+            Assert.Null(res.PendingUpdate!.RemovedUids);
+            Assert.Equal(200, res.Messages.Count);
+            Assert.Equal(210u, res.PendingUpdate.MaxUid);
+            store.ApplyUpdates([res.PendingUpdate], res.Messages);
+            // Deleted UIDs 1..5 were NOT pruned on the failed folder.
+            Assert.Contains(1u, store.GetStoredUids("personal", "INBOX", 100, 10));
+            Assert.Equal(210u, store.Get("personal", "INBOX")!.LastUid);
+        }
+    }
+
+    [Fact]
+    public async Task EnsureConnectedAsync_ReconnectsAndAuthenticatesWhenDropped()
+    {
+        int connects = 0;
+        int auths = 0;
+        bool connected = false;
+        bool authenticated = false;
+
+        await ImapScanner.EnsureConnectedAsync(
+            () => connected, () => authenticated,
+            _ => { connects++; connected = true; return Task.CompletedTask; },
+            _ => { auths++; authenticated = true; return Task.CompletedTask; },
+            CancellationToken.None);
+        Assert.Equal(1, connects);
+        Assert.Equal(1, auths);
+
+        // Already connected and authenticated -> no-op.
+        await ImapScanner.EnsureConnectedAsync(
+            () => connected, () => authenticated,
+            _ => { connects++; return Task.CompletedTask; },
+            _ => { auths++; return Task.CompletedTask; },
+            CancellationToken.None);
+        Assert.Equal(1, connects);
+        Assert.Equal(1, auths);
+
+        // Connected but unauthenticated -> authenticates without reconnecting.
+        authenticated = false;
+        await ImapScanner.EnsureConnectedAsync(
+            () => connected, () => authenticated,
+            _ => { connects++; return Task.CompletedTask; },
+            _ => { auths++; authenticated = true; return Task.CompletedTask; },
+            CancellationToken.None);
+        Assert.Equal(1, connects);
+        Assert.Equal(2, auths);
     }
 
     [Fact]

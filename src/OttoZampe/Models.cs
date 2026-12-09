@@ -75,7 +75,8 @@ public sealed record PendingStateUpdate(
 public sealed record FolderScanResult(
     List<ScannedMessage> Messages,
     FolderProgress Progress,
-    PendingStateUpdate? PendingUpdate);
+    PendingStateUpdate? PendingUpdate,
+    Exception? Failure = null);
 
 public sealed record ScanOptions(
     int Limit = 2000,
