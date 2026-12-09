@@ -6,6 +6,7 @@ state.db-shm
 state.db-wal
 *.db
 reports/
+backups/
 
 # build output
 bin/
