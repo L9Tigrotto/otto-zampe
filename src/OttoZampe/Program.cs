@@ -505,13 +505,13 @@ public static class CliDispatcher
                         break;
                     default:
                         ui.WritePlanTable(planResult);
-                        var eligibleAccounts = planResult.Accounts
-                            .Where(a => !a.Refused && a.TotalEligibleMessages > 0)
-                            .ToList();
-                        if (planResult.PlanId is not null && eligibleAccounts.Count == 1)
+                        if (planResult.PlanId is not null)
                         {
-                            var quotedPlanAccount = ConsoleUi.SanitizeForTerminal(eligibleAccounts[0].Account);
-                            ui.WriteCommandHint("Next (dry run):", $"{SelfCommand()} --apply {planResult.PlanId} --account \"{quotedPlanAccount}\" --dry-run");
+                            foreach (var eligible in planResult.Accounts.Where(a => !a.Refused && a.TotalEligibleMessages > 0))
+                            {
+                                var quotedPlanAccount = ConsoleUi.SanitizeForTerminal(eligible.Account);
+                                ui.WriteCommandHint("Next (dry run):", $"{SelfCommand()} --apply {planResult.PlanId} --account \"{quotedPlanAccount}\" --dry-run");
+                            }
                         }
                         break;
                 }

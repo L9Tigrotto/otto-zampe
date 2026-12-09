@@ -2087,6 +2087,49 @@ public class CleanupTests
     }
 
     [Fact]
+    public async Task Plan_PrintsDryRunHintForEveryEligibleAccount()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var dbPath = Path.Combine(dir, "state.db");
+            var cfgPath = Path.Combine(dir, "accounts.json");
+            File.WriteAllText(cfgPath, """
+                {
+                  "accounts": [
+                    { "name": "first", "provider": "gmail", "username": "first@example.com", "folders": ["all"] },
+                    { "name": "second", "provider": "gmail", "username": "second@example.com", "folders": ["all"] }
+                  ]
+                }
+                """);
+
+            using (var store = new StateStore(dbPath, TextWriter.Null))
+            {
+                foreach (var account in new[] { "first", "second" })
+                {
+                    var msgs = Enumerable.Range(1, 5)
+                        .Select(i => MakePromoMessage(account, "promo@shop.example", (uint)i))
+                        .ToList();
+                    store.ApplyUpdates([new PendingStateUpdate(account, AllFolder, 100, 1, 5, 5)], msgs);
+                }
+                store.SetVerdict("promo@shop.example", "junk", null, source: "agent");
+            }
+
+            var planOut = new StringWriter();
+            Assert.Equal(0, await CliDispatcher.RunAsync(
+                ["--plan", "--config", cfgPath],
+                planOut, new StringWriter(), _ => null, isInputRedirected: true, isOutputRedirected: true, clock: () => NowUtc));
+            var text = planOut.ToString();
+            Assert.Contains("--account \"first\" --dry-run", text);
+            Assert.Contains("--account \"second\" --dry-run", text);
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
     public async Task Hints_IgnoredFlagWarnings_AndLauncherMissingDistExitCode3()
     {
         var dir = CreateTempDir();
