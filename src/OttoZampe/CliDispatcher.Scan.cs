@@ -79,7 +79,7 @@ public static partial class CliDispatcher
         if (redundantGmailAccounts.Count > 0)
             ctx.Ui.WriteInfo($"Hint: on Gmail ({string.Join(", ", redundantGmailAccounts)}), 'all' already contains INBOX.");
 
-        using var state = TryOpenStore(statePath, ctx.Ui, ctx.Ui.WriteWarning);
+        using var state = TryOpenStore(statePath, ctx.Ui);
         if (state is null)
             return 1;
 

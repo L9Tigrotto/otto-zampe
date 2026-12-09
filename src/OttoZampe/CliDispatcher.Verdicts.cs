@@ -17,7 +17,7 @@ public static partial class CliDispatcher
 
         try
         {
-            using var verdictStore = OpenStore(verdictStatePath, ctx.Ui.WriteInfo);
+            using var verdictStore = OpenStore(verdictStatePath, ctx.Ui);
 
             var (normalizedAddress, normalizedVerdict) = verdictStore.ValidateSetVerdict(
                 cli.SetVerdictAddress!,
@@ -65,7 +65,7 @@ public static partial class CliDispatcher
         try
         {
             var parsedRows = VerdictImporter.ParseFile(cli.ImportVerdictsPath!);
-            using var importStore = OpenStore(importStatePath, ctx.Ui.WriteInfo);
+            using var importStore = OpenStore(importStatePath, ctx.Ui);
 
             IReadOnlyList<string>? confirmedJunk = null;
             if (cli.Approve && !cli.DryRun)

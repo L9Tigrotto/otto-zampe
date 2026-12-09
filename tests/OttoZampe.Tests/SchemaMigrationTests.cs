@@ -735,4 +735,20 @@ public class SchemaMigrationTests
         Assert.Equal(0, schemaCode);
         Assert.Contains("snapshot_last_uid", schemaOut);
     }
+
+    [Fact]
+    public async Task MigrationNotice_GoesToStderrOnWriteCommands()
+    {
+        using var tmp = new TempDir("pq");
+        var cfgPath = WriteAccountsConfig(tmp.Path);
+        CreateV2Database(tmp.Combine("state.db"));
+
+        var (code, stdout, stderr) = await Cli.RunAsync(
+            ["--set-verdict", "news@example.com", "keep", "--force", "--config", cfgPath],
+            isInputRedirected: false, isOutputRedirected: false);
+
+        Assert.Equal(0, code);
+        Assert.Contains("Schema migrated (v2 -> v3)", stderr);
+        Assert.DoesNotContain("Schema migrated", stdout);
+    }
 }

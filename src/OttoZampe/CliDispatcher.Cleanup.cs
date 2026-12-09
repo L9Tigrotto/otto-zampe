@@ -35,7 +35,7 @@ public static partial class CliDispatcher
                 migrationLog: planSchemaLog,
                 steps: planSteps);
 
-            FlushMigrationNotice(planSchemaLog, ctx.Ui.WriteWarning);
+            FlushMigrationNotice(planSchemaLog, ctx.Ui);
 
             if (cli.AccountFilter is not null && planResult.Accounts.Count == 0)
             {
@@ -111,7 +111,7 @@ public static partial class CliDispatcher
             // Declared inside try so it stops (disposes) before a catch block writes the error or cancel line.
             using var applySteps = ctx.Ui.CreateCleanupProgress();
             var applyPolicy = CleanupPolicy.LoadOrDefault(CleanupPolicy.ResolvePolicyPath(cli.ConfigPath));
-            using var applyStore = OpenStore(applyStatePath, ctx.Ui.WriteInfo);
+            using var applyStore = OpenStore(applyStatePath, ctx.Ui);
 
             await using var labeler = ctx.CreateLabeler(matchedAccount, applyPassword!.Password);
             var applyOptions = new ApplyOptions(
@@ -213,7 +213,7 @@ public static partial class CliDispatcher
         try
         {
             using var undoSteps = ctx.Ui.CreateCleanupProgress();
-            using var undoStore = OpenStore(undoStatePath, ctx.Ui.WriteInfo);
+            using var undoStore = OpenStore(undoStatePath, ctx.Ui);
 
             var undoOptions = new UndoOptions(cli.UndoRunId!, cli.AccountFilter);
             string? expectedUndoToken = null;

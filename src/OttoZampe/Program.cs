@@ -268,26 +268,26 @@ public static partial class CliDispatcher
         return false;
     }
 
-    private static void FlushMigrationNotice(StringWriter schemaLog, Action<string> writeNotice)
+    private static void FlushMigrationNotice(StringWriter schemaLog, ConsoleUi ui)
     {
         var message = schemaLog.ToString().Trim();
         if (message.Length > 0)
-            writeNotice(message);
+            ui.WriteWarning(message);
     }
 
-    private static StateStore OpenStore(string path, Action<string> writeNotice)
+    private static StateStore OpenStore(string path, ConsoleUi ui)
     {
         var schemaLog = new StringWriter();
         var store = new StateStore(path, schemaLog, allowMigrate: true);
-        FlushMigrationNotice(schemaLog, writeNotice);
+        FlushMigrationNotice(schemaLog, ui);
         return store;
     }
 
-    private static StateStore? TryOpenStore(string path, ConsoleUi ui, Action<string> writeNotice)
+    private static StateStore? TryOpenStore(string path, ConsoleUi ui)
     {
         try
         {
-            return OpenStore(path, writeNotice);
+            return OpenStore(path, ui);
         }
         catch (Exception ex)
         {
