@@ -1353,8 +1353,11 @@ public class CleanupTests
         ("Close(true)/CloseAsync(true)", new Regex(@"\bClose(?:Async)?\s*\(\s*(?:expunge\s*:\s*)?true\b", RegexOptions.Compiled)),
         ("SetLabelsAsync/SetLabels", new Regex(@"\bSetLabels(?:Async)?\b", RegexOptions.Compiled)),
         ("ReplaceAsync", new Regex(@"\bReplaceAsync\b", RegexOptions.Compiled)),
-        ("Sync Replace", new Regex(@"(?<!password)(?<!Regex)(?<!\))\.\s*Replace\b", RegexOptions.Compiled)),
+        ("Sync Replace", new Regex(@"(?<!\bpassword)(?<!Regex)(?<!\bSanitizeForTerminal\([^)]*\))\.\s*Replace\b", RegexOptions.Compiled)),
         ("RenameAsync/Rename", new Regex(@"\bRename(?:Async)?\b", RegexOptions.Compiled)),
+        ("Subscribe/Unsubscribe", new Regex(@"\.\s*(?:Sub|Unsub)scribe(?:Async)?\b", RegexOptions.Compiled)),
+        ("SetMetadata/SetQuota", new Regex(@"\bSet(?:Metadata|Quota)(?:Async)?\b", RegexOptions.Compiled)),
+        ("AccessRights/RemoveAccess", new Regex(@"\b(?:(?:Set|Add|Remove)AccessRights|RemoveAccess)(?:Async)?\b", RegexOptions.Compiled)),
         ("Numeric FolderAccess cast", new Regex(@"\(\s*FolderAccess\s*\)\s*(?:0x[0-9a-fA-F]+|\d+)", RegexOptions.Compiled)),
         ("Dynamic FolderAccess conversion", new Regex(@"\bEnum\s*\.\s*(?:ToObject|Parse)\b[^;\n]*\bFolderAccess\b", RegexOptions.Compiled)),
         ("System.Reflection", new Regex(@"\bSystem\s*\.\s*Reflection\b", RegexOptions.Compiled)),
@@ -1366,7 +1369,14 @@ public class CleanupTests
         ("FolderAccess.ReadWrite", new Regex(@"\bFolderAccess\s*\.\s*ReadWrite\b", RegexOptions.Compiled)),
         ("AddLabelsAsync/AddLabels", new Regex(@"\bAddLabels(?:Async)?\b", RegexOptions.Compiled)),
         ("RemoveLabelsAsync/RemoveLabels", new Regex(@"\bRemoveLabels(?:Async)?\b", RegexOptions.Compiled)),
-        ("CreateAsync", new Regex(@"\bCreateAsync\b", RegexOptions.Compiled))
+        ("CreateAsync", new Regex(@"\bCreateAsync\b", RegexOptions.Compiled)),
+        ("Sync Create", new Regex(@"(?<!\bAnsiConsole)(?<!\bstring)\.\s*Create\s*\(", RegexOptions.Compiled))
+    ];
+
+    private static readonly (string Name, Regex Pattern, string[] AllowedFiles)[] ScopedSourcePatterns =
+    [
+        ("IMessageLabeler write method", new Regex(@"\b(?:AddLabel|RemoveLabel|EnsureLabelExists|OpenFolderReadWrite)Async\b", RegexOptions.Compiled), ["GmailLabeler.cs", "CleanupRunner.cs"]),
+        ("new GmailLabeler", new Regex(@"\bnew\s+GmailLabeler\s*\(", RegexOptions.Compiled), ["Program.cs"])
     ];
 
     private static List<string> ScanSourceText(string fileName, string text, out bool foundReadWrite)
@@ -1389,6 +1399,12 @@ public class CleanupTests
                 else if (name == "FolderAccess.ReadWrite")
                     foundReadWrite = true;
             }
+        }
+
+        foreach (var (name, regex, allowedFiles) in ScopedSourcePatterns)
+        {
+            if (regex.IsMatch(text) && !allowedFiles.Any(f => string.Equals(fileName, f, StringComparison.OrdinalIgnoreCase)))
+                violations.Add($"{fileName}: '{name}' is only permitted in {string.Join(", ", allowedFiles)}.");
         }
 
         return violations;
@@ -1457,6 +1473,25 @@ public class CleanupTests
     [InlineData("typeof(ImapFolder).GetMethod(\"Expu\" + \"ngeAsync\");")]
     [InlineData("folder.AddLabels(uids, labels, true);")]
     [InlineData("folder.RemoveLabels(uids, labels, true);")]
+    [InlineData("folder.Create(\"x\", true);")]
+    [InlineData("GetFolder(x).Replace(uid, msg);")]
+    [InlineData("await folder.SubscribeAsync(ct);")]
+    [InlineData("folder.Subscribe();")]
+    [InlineData("await folder.UnsubscribeAsync(ct);")]
+    [InlineData("folder.Unsubscribe();")]
+    [InlineData("await folder.SetMetadataAsync(tags, ct);")]
+    [InlineData("folder.SetMetadata(tags);")]
+    [InlineData("await folder.SetQuotaAsync(quota, ct);")]
+    [InlineData("folder.SetQuota(quota);")]
+    [InlineData("await folder.SetAccessRightsAsync(id, rights, ct);")]
+    [InlineData("folder.AddAccessRights(id, rights);")]
+    [InlineData("await folder.RemoveAccessRightsAsync(id, rights, ct);")]
+    [InlineData("folder.RemoveAccess(id);")]
+    [InlineData("await labeler.AddLabelAsync(uids, label, ct);")]
+    [InlineData("await labeler.RemoveLabelAsync(uids, label, ct);")]
+    [InlineData("await labeler.EnsureLabelExistsAsync(label, ct);")]
+    [InlineData("await labeler.OpenFolderReadWriteAsync(folder, ct);")]
+    [InlineData("using var l = new GmailLabeler(acc, pwd);")]
     public void SourceScan_CatchesBypassSnippetsOutsideGmailLabeler(string snippet)
     {
         var violations = ScanSourceText("OtherFile.cs", snippet, out _);
