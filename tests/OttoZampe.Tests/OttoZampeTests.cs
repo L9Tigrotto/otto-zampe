@@ -258,6 +258,25 @@ public class OttoZampeTests
     }
 
     [Fact]
+    public async Task NormalRun_PartialLiveSearch_DoesNotPrune()
+    {
+        using var store = await StoreWithTenInboxRowsAsync();
+        var log = new StringWriter();
+        var reporter = new RecordingScanReporter();
+
+        // Server says folder has 10 messages (0 new), but UID SEARCH 1:10 returns only 1 UID.
+        var result = await ImapScanner.ScanFolderAsync("personal", "INBOX", 100, folderCount: 10,
+            (min, max, _) => min == 1 ? Task.FromResult<IReadOnlyList<uint>>([1]) : Task.FromResult<IReadOnlyList<uint>>([]),
+            (batch, _) => FakeFetch("personal", "INBOX", batch),
+            store, new ScanOptions(Limit: 10), log, reporter: reporter);
+
+        Assert.Null(result.PendingUpdate);
+        Assert.Contains(reporter.Finished, f => f.Note == "prune skipped");
+        Assert.Contains("skipping prune", log.ToString());
+        Assert.Equal(10, store.GetStoredUids("personal", "INBOX", 100, uint.MaxValue).Count);
+    }
+
+    [Fact]
     public async Task NormalRun_PruneSearchThrows_PrunesNothing()
     {
         using var store = await StoreWithTenInboxRowsAsync();

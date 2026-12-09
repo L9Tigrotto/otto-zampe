@@ -1090,9 +1090,9 @@ public static class ImapScanner
             .Where(uid => uid > 0 && uid <= lastUid)
             .ToHashSet();
 
-        if (live.Count == 0 && expectedOldCount > 0)
+        if (live.Count < expectedOldCount)
         {
-            log.WriteLine($"[{accountName}/{folderName}] Live search returned no UIDs; skipping prune.");
+            log.WriteLine($"[{accountName}/{folderName}] Live search returned {live.Count} UID(s) (expected at least {expectedOldCount}); skipping prune.");
             return null;
         }
 
