@@ -3,6 +3,8 @@ using OttoZampe;
 
 public static partial class CliDispatcher
 {
+    private static bool IsLatestKeyword(string id) => string.Equals(id, "latest", StringComparison.OrdinalIgnoreCase);
+
     internal static string FormatNonDefaultConfigArg(string configPath) =>
         ConfigLoader.IsNonDefaultConfigPath(configPath)
             ? $" --config \"{TerminalText.SanitizeForTerminal(Path.GetFullPath(configPath))}\""
@@ -92,6 +94,19 @@ public static partial class CliDispatcher
         if (!TryRequireDatabase(applyStatePath, msg => ctx.Ui.WriteError(msg)))
             return 1;
 
+        var planId = cli.ApplyPlanId!;
+        if (IsLatestKeyword(planId))
+        {
+            using (var lookupStore = OpenStore(applyStatePath, ctx.Ui))
+                planId = lookupStore.FindLatestPlanId(cli.AccountFilter!) ?? "";
+            if (planId.Length == 0)
+            {
+                ctx.Ui.WriteError($"No saved plan has messages for account '{TerminalText.SanitizeForTerminal(cli.AccountFilter!)}'. Run --plan first.");
+                return 1;
+            }
+            ctx.Ui.WriteInfo($"Latest plan: {planId}");
+        }
+
         if (!TryLoadAccounts(cli.ConfigPath, ctx.Ui, out var applyAccounts))
             return 1;
 
@@ -122,7 +137,7 @@ public static partial class CliDispatcher
 
             await using var labeler = ctx.CreateLabeler(matchedAccount, applyPassword!.Password);
             var applyOptions = new ApplyOptions(
-                PlanId: cli.ApplyPlanId!,
+                PlanId: planId,
                 AccountName: matchedAccount.Name,
                 SenderFilter: cli.SenderFilter,
                 Limit: cli.Limit,
@@ -210,6 +225,20 @@ public static partial class CliDispatcher
         if (!TryRequireDatabase(undoStatePath, msg => ctx.Ui.WriteError(msg)))
             return 1;
 
+        var runId = cli.UndoRunId!;
+        if (IsLatestKeyword(runId))
+        {
+            using (var lookupStore = OpenStore(undoStatePath, ctx.Ui))
+                runId = lookupStore.FindLatestUndoableRunId(cli.AccountFilter) ?? "";
+            if (runId.Length == 0)
+            {
+                var scope = cli.AccountFilter is null ? "" : $" for account '{TerminalText.SanitizeForTerminal(cli.AccountFilter)}'";
+                ctx.Ui.WriteError($"No run has labels left to undo{scope}.");
+                return 1;
+            }
+            ctx.Ui.WriteInfo($"Latest run: {runId}");
+        }
+
         if (!TryLoadAccounts(cli.ConfigPath, ctx.Ui, out var undoAccounts))
             return 1;
 
@@ -222,7 +251,7 @@ public static partial class CliDispatcher
             using var undoSteps = ctx.Ui.CreateCleanupProgress();
             using var undoStore = OpenStore(undoStatePath, ctx.Ui);
 
-            var undoOptions = new UndoOptions(cli.UndoRunId!, cli.AccountFilter);
+            var undoOptions = new UndoOptions(runId, cli.AccountFilter);
             string? expectedUndoToken = null;
             string? typedUndoToken = null;
             var result = await CleanupRunner.UndoAsync(

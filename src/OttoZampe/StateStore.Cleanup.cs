@@ -16,6 +16,43 @@ public sealed partial class StateStore
         }
     }
 
+    // Newest plan with messages for the account; expiry is left to ApplyAsync so an expired one is reported, not skipped.
+    public string? FindLatestPlanId(string account)
+    {
+        lock (_sync)
+        {
+            using var cmd = _connection.CreateCommand();
+            cmd.CommandText = """
+                SELECT p.plan_id FROM plans p
+                WHERE EXISTS (SELECT 1 FROM plan_messages m WHERE m.plan_id = p.plan_id AND LOWER(m.account) = LOWER($account))
+                ORDER BY p.created_at DESC, p.plan_id DESC
+                LIMIT 1;
+                """;
+            cmd.Parameters.AddWithValue("$account", account.Trim());
+            return cmd.ExecuteScalar() as string;
+        }
+    }
+
+    // Newest run that still has labels to take back (pending or applied), optionally for one account.
+    public string? FindLatestUndoableRunId(string? account)
+    {
+        lock (_sync)
+        {
+            var accountClause = account is null ? "" : " AND LOWER(account) = LOWER($account)";
+            using var cmd = _connection.CreateCommand();
+            cmd.CommandText = $"""
+                SELECT run_id FROM actions
+                WHERE status IN ('pending', 'applied'){accountClause}
+                GROUP BY run_id
+                ORDER BY MAX(applied_at) DESC, run_id DESC
+                LIMIT 1;
+                """;
+            if (account is not null)
+                cmd.Parameters.AddWithValue("$account", account.Trim());
+            return cmd.ExecuteScalar() as string;
+        }
+    }
+
     public void SavePlan(StoredPlanRecord plan)
     {
         InTransaction(tx =>

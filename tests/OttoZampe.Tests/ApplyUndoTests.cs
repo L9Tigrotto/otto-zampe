@@ -387,6 +387,67 @@ public class ApplyUndoTests
     }
 
     [Fact]
+    public async Task Cli_ApplyAndUndo_LatestResolvesNewestPlanAndRun_StillAsksForTypedCount()
+    {
+        using var tmp = new TempDir("cleanup");
+        var (cfgPath, planId, credStore, fake) = await SeedSixMessageCliPlanAsync(tmp.Path);
+
+        // Nothing applied yet: undo latest has nothing to take back.
+        var (noRunCode, _, noRunErr) = await Cli.RunAsync(
+            ["--undo", "latest", "--config", cfgPath],
+            isInputRedirected: false, isOutputRedirected: false,
+            credentialStore: credStore, labelerFactory: (_, _) => fake);
+        Assert.Equal(1, noRunCode);
+        Assert.Contains("No run has labels left to undo.", noRunErr);
+
+        // Unknown account: no plan to pick.
+        var (noPlanCode, _, noPlanErr) = await Cli.RunAsync(
+            ["--apply", "latest", "--account", "nobody", "--config", cfgPath],
+            isInputRedirected: false, isOutputRedirected: false,
+            credentialStore: credStore, clock: () => NowUtc, labelerFactory: (_, _) => fake);
+        Assert.Equal(1, noPlanCode);
+        Assert.Contains("No saved plan has messages for account 'nobody'.", noPlanErr);
+
+        // A wrong typed count still aborts: latest only replaces the id.
+        var (abortCode, abortOut, _) = await Cli.RunAsync(
+            ["--apply", "LATEST", "--account", "Personal", "--config", cfgPath],
+            isInputRedirected: false, isOutputRedirected: false,
+            credentialStore: credStore, clock: () => NowUtc,
+            stdin: "LABEL 5\n",
+            labelerFactory: (_, _) => fake);
+        Assert.Equal(1, abortCode);
+        Assert.Contains($"Latest plan: {planId}", abortOut);
+        Assert.Empty(fake.AddedBatches);
+
+        var (applyCode, applyOut, _) = await Cli.RunAsync(
+            ["--apply", "latest", "--account", "personal", "--config", cfgPath],
+            isInputRedirected: false, isOutputRedirected: false,
+            credentialStore: credStore, clock: () => NowUtc,
+            stdin: "LABEL 6\n",
+            labelerFactory: (_, _) => fake);
+        Assert.Equal(0, applyCode);
+        Assert.Single(fake.AddedBatches);
+        var runId = Regex.Match(applyOut, @"run-\d{8}-\d{6}-[0-9a-f]{8}").Value;
+
+        var (undoCode, undoOut, _) = await Cli.RunAsync(
+            ["--undo", "latest", "--account", "personal", "--config", cfgPath],
+            isInputRedirected: false, isOutputRedirected: false,
+            credentialStore: credStore, stdin: "UNDO 6\n",
+            labelerFactory: (_, _) => fake);
+        Assert.Equal(0, undoCode);
+        Assert.Contains($"Latest run: {runId}", undoOut);
+        Assert.Single(fake.RemovedBatches);
+
+        // The undone run no longer counts as latest.
+        var (againCode, _, againErr) = await Cli.RunAsync(
+            ["--undo", "latest", "--account", "personal", "--config", cfgPath],
+            isInputRedirected: false, isOutputRedirected: false,
+            credentialStore: credStore, labelerFactory: (_, _) => fake);
+        Assert.Equal(1, againCode);
+        Assert.Contains("No run has labels left to undo for account 'personal'.", againErr);
+    }
+
+    [Fact]
     public async Task Cli_ApplyAndUndo_InteractiveTtySucceeds_AndUndoRefusesNonInteractive()
     {
         using var tmp = new TempDir("cleanup");

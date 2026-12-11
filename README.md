@@ -47,9 +47,9 @@ function ottozampe { & "$env:OTTOZAMPE_HOME\dist\OttoZampe.exe" @args }
 | Import verdicts from a CSV | `--import-verdicts verdicts.csv --dry-run`, then without `--dry-run` |
 | Build a cleanup plan | `--plan` |
 | Check live state, label nothing | `--apply <plan_id> --account <name> --dry-run` |
-| Label the messages | `--apply <plan_id> --account <name>` |
+| Label the messages | `--apply <plan_id> --account <name>` (or `--apply latest`) |
 | Delete | In Gmail, open the label, select all, delete (Trash keeps it 30 days) |
-| Take a label back | `--undo <run_id> [--account <name>]` |
+| Take a label back | `--undo <run_id> [--account <name>]` (or `--undo latest`) |
 
 Start small: apply one sender with `--sender <address> --limit 20` and check the label in Gmail before a full run.
 
