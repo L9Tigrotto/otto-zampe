@@ -28,6 +28,15 @@ dotnet dist\OttoZampe.dll --scan --limit 20000
 
 From the repo you can use `dotnet run --project src/OttoZampe -- <command>` instead of `dotnet dist\OttoZampe.dll <command>`.
 
+To run it from any folder as `ottozampe <command>`, add this to your PowerShell profile (`notepad $PROFILE`), with your repo path:
+
+```powershell
+$env:OTTOZAMPE_HOME = 'D:\Projects\otto-zampe'
+function ottozampe { & "$env:OTTOZAMPE_HOME\dist\OttoZampe.exe" @args }
+```
+
+`OTTOZAMPE_HOME` makes commands without `--config` use the `accounts.json` and `state.db` in that folder. Use a PowerShell function, not a `.cmd` or batch wrapper: `cmd.exe` re-parses arguments. Hints the tool prints still show the full `dotnet ...\OttoZampe.dll` command, which works too.
+
 ## Typical workflow
 
 | Step | Command |
