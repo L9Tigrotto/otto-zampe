@@ -422,25 +422,32 @@ public sealed partial class ConsoleUi
         }
     }
 
-    private static readonly (string Command, string? Options)[] UsageLines =
+    private static readonly (string Group, string Command, string Summary, string? Options)[] UsageLines =
     [
-        ("[--scan]", $"[--config accounts.json] [--account <name>] [--limit {CliOptions.DefaultScanLimit}] [--backfill] [--backfill-size {CliOptions.DefaultBackfillSize}] [--parallel N] [--include-conversations] [--plain] [--verbose]"),
-        ("--list-folders", "[--config accounts.json] [--account <name>] [--parallel N] [--plain] [--verbose]"),
-        ("--summary", $"[--config accounts.json] [--account <name>] [--top {CliOptions.DefaultEvidenceTop}] [--min-count {CliOptions.DefaultSummaryMinCount}] [--unsub-only] [--sort count|recent] [--unverdicted] [--verdict keep|junk|unsure|mixed|none|agent|human] [--format table|md|json|compact] [--include-conversations] [--plain]"),
-        ("--evidence", $"[--config accounts.json] [--account <name>] [--top {CliOptions.DefaultEvidenceTop}] [--offset 0] [--min-count {CliOptions.DefaultEvidenceMinCount}] [--unverdicted] [--verdict keep|junk|unsure|mixed|none] [--format compact|json|table] [--plain]"),
-        ("--schema", null),
-        ("--query \"SELECT ...\"", $"[--config accounts.json] [--rows {CliOptions.DefaultQueryRows}] [--format compact|json|table] [--plain]"),
-        ("--set-verdict <sender_address> <keep|junk|unsure|mixed>", "[--note \"text\"] [--force] [--config accounts.json] [--plain]"),
-        ("--import-verdicts <file.csv>", "[--dry-run] [--approve] [--overwrite-human] [--force] [--config accounts.json] [--plain]"),
-        ("--plan", "[--account <name>] [--min-age-days 30] [--top N] [--allow-incomplete-backfill] [--format table|compact|json] [--config accounts.json] [--plain]"),
-        ("--apply <plan_id> --account <name>", "[--sender <address>] [--limit N] [--dry-run] [--thorough-threads] [--config accounts.json] [--plain]"),
-        ("--undo <run_id>", "[--account <name>] [--config accounts.json] [--plain]"),
-        ("--agent <command>", "(or OTTOZAMPE_AGENT=1; allows --schema, --query, --summary, --evidence, --help)"),
-        ("--set-password <account>", "[--config accounts.json] [--plain]"),
-        ("--delete-password <account>", "[--plain]"),
-        ("--list-passwords", "[--config accounts.json] [--plain]"),
-        ("--rebind-credentials", "[--config accounts.json] [--plain]"),
-        ("--help | -h | -? | /?", null)
+        ("Scan", "[--scan]", "fetch new mail headers into state.db", $"[--account <name>] [--limit {CliOptions.DefaultScanLimit}] [--backfill] [--backfill-size {CliOptions.DefaultBackfillSize}] [--parallel N] [--include-conversations]"),
+        ("Scan", "--list-folders", "list each account's IMAP folders", "[--account <name>] [--parallel N]"),
+        ("Classify", "--summary", "sender table from state.db", $"[--account <name>] [--top {CliOptions.DefaultEvidenceTop}] [--min-count {CliOptions.DefaultSummaryMinCount}] [--unsub-only] [--sort count|recent] [--unverdicted] [--verdict keep|junk|unsure|mixed|none|agent|human] [--format table|md|json|compact] [--include-conversations]"),
+        ("Classify", "--evidence", "per-sender stats for classifying", $"[--account <name>] [--top {CliOptions.DefaultEvidenceTop}] [--offset 0] [--min-count {CliOptions.DefaultEvidenceMinCount}] [--unverdicted] [--verdict keep|junk|unsure|mixed|none] [--format compact|json|table]"),
+        ("Classify", "--schema", "tables and columns for --query", null),
+        ("Classify", "--query \"SELECT ...\"", "read-only SQL on state.db", $"[--rows {CliOptions.DefaultQueryRows}] [--format compact|json|table]"),
+        ("Classify", "--set-verdict <address> <verdict>", "set one sender's verdict", "<verdict>: keep|junk|unsure|mixed  [--note \"text\"] [--force]"),
+        ("Classify", "--import-verdicts <file.csv>", "import verdicts from a CSV file", "[--dry-run] [--approve] [--overwrite-human] [--force]"),
+        ("Clean up", "--plan", "save a plan of old junk mail to label", "[--account <name>] [--min-age-days 30] [--top N] [--allow-incomplete-backfill] [--format table|compact|json]"),
+        ("Clean up", "--apply <plan_id|latest> --account <name>", "add the Gmail label to a plan's mail", "[--sender <address>] [--limit N] [--dry-run] [--thorough-threads]"),
+        ("Clean up", "--undo <run_id|latest>", "remove a run's label again", "[--account <name>]"),
+        ("Passwords", "--set-password <account>", "store an app password (hidden input)", null),
+        ("Passwords", "--delete-password <account>", "remove a stored password", null),
+        ("Passwords", "--list-passwords", "list stored passwords", null),
+        ("Passwords", "--rebind-credentials", "bind stored passwords to the config's hosts", null),
+        ("Other", "--agent <command>", "read-only mode for AI assistants", "(or OTTOZAMPE_AGENT=1; allows --schema, --query, --summary, --evidence, --help)"),
+        ("Other", "--help | -h | -? | /?", "this help; add a command to see only that one", null)
+    ];
+
+    private static readonly (string Flag, string Summary)[] GlobalOptions =
+    [
+        ("--config <path>", "accounts.json to use; state.db and reports/ sit next to it (default: OTTOZAMPE_HOME\\accounts.json, else .\\accounts.json)"),
+        ("--plain", "plain text: no colours, panels or live progress"),
+        ("--verbose", "more detail")
     ];
 
     private static readonly string[] UsageNotes =
@@ -453,38 +460,79 @@ public sealed partial class ConsoleUi
         "--thorough-threads (apply only) checks every candidate thread with its own IMAP search instead of one search for mail newer than the plan; much slower."
     ];
 
-    public void WriteUsage()
+    private static string UsageKey(string command) => command.Split(' ')[0].Trim('[', ']');
+
+    // The first argument that names a command in the usage, so "--summary --help" shows only --summary.
+    public static string? FindUsageTopic(IEnumerable<string> args)
+    {
+        foreach (var arg in args)
+        {
+            var key = arg.Split('=', 2)[0];
+            if (key != "--help" && UsageLines.Any(l => UsageKey(l.Command) == key))
+                return key;
+        }
+        return null;
+    }
+
+    public void WriteUsage(string? topic = null)
     {
         var cmd = CliDispatcher.SelfCommand();
+        var lines = UsageLines.Where(l => topic is null || UsageKey(l.Command) == topic).ToList();
+        var notes = UsageNotes.Where(n => topic is null || n.Contains(topic, StringComparison.Ordinal)).ToList();
+        var width = lines.Max(l => l.Command.Length);
+        var flagWidth = GlobalOptions.Max(o => o.Flag.Length);
         if (_plain)
         {
             _plainOut.WriteLine("otto-zampe - read-only IMAP inbox scanner");
-            _plainOut.WriteLine("Usage:");
-            foreach (var (command, options) in UsageLines)
+            _plainOut.WriteLine($"Usage: {cmd} <command> [options]");
+            foreach (var group in lines.GroupBy(l => l.Group))
             {
-                var cmdPart = command.Length > 0 ? " " + command : "";
-                var optPart = !string.IsNullOrEmpty(options) ? " " + options : "";
-                _plainOut.WriteLine($"  {cmd}{cmdPart}{optPart}");
+                _plainOut.WriteLine();
+                _plainOut.WriteLine($"{group.Key}:");
+                foreach (var (_, command, summary, options) in group)
+                {
+                    _plainOut.WriteLine($"  {command.PadRight(width)}  {summary}");
+                    if (!string.IsNullOrEmpty(options))
+                        _plainOut.WriteLine($"      {options}");
+                }
             }
-            _plainOut.WriteLine("Notes:");
-            foreach (var note in UsageNotes)
-                _plainOut.WriteLine($"  {note}");
+            _plainOut.WriteLine();
+            _plainOut.WriteLine("Global options:");
+            foreach (var (flag, summary) in GlobalOptions)
+                _plainOut.WriteLine($"  {flag.PadRight(flagWidth)}  {summary}");
+            if (notes.Count > 0)
+            {
+                _plainOut.WriteLine();
+                _plainOut.WriteLine("Notes:");
+                foreach (var note in notes)
+                    _plainOut.WriteLine($"  {note}");
+            }
             return;
         }
 
-        var escapedCmd = EscapeMarkup(cmd);
         _out.MarkupLine("[bold]otto-zampe[/] [dim]- read-only IMAP inbox scanner[/]");
-        _out.WriteLine();
-        _out.MarkupLine("[bold]Usage:[/]");
-        foreach (var (command, options) in UsageLines)
+        _out.MarkupLine($"[bold]Usage:[/] {EscapeMarkup(cmd)} <command> [[options]]");
+        foreach (var group in lines.GroupBy(l => l.Group))
         {
-            _out.MarkupLine($"  {escapedCmd}{(command.Length > 0 ? " " + Markup.Escape(command) : "")}");
-            if (!string.IsNullOrEmpty(options))
-                _out.MarkupLine($"      [dim]{Markup.Escape(options)}[/]");
+            _out.WriteLine();
+            _out.MarkupLine($"[bold]{Markup.Escape(group.Key)}:[/]");
+            foreach (var (_, command, summary, options) in group)
+            {
+                _out.MarkupLine($"  {Markup.Escape(command.PadRight(width))}  [dim]{Markup.Escape(summary)}[/]");
+                if (!string.IsNullOrEmpty(options))
+                    _out.MarkupLine($"      [dim]{Markup.Escape(options)}[/]");
+            }
         }
         _out.WriteLine();
-        _out.MarkupLine("[bold]Notes:[/]");
-        foreach (var note in UsageNotes)
-            _out.MarkupLine($"  [dim]{Markup.Escape(note)}[/]");
+        _out.MarkupLine("[bold]Global options:[/]");
+        foreach (var (flag, summary) in GlobalOptions)
+            _out.MarkupLine($"  {Markup.Escape(flag.PadRight(flagWidth))}  [dim]{Markup.Escape(summary)}[/]");
+        if (notes.Count > 0)
+        {
+            _out.WriteLine();
+            _out.MarkupLine("[bold]Notes:[/]");
+            foreach (var note in notes)
+                _out.MarkupLine($"  [dim]{Markup.Escape(note)}[/]");
+        }
     }
 }

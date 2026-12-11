@@ -198,7 +198,7 @@ Options:
 - `--delete-password <account>`: delete the account password from Windows Credential Manager (requires an interactive terminal)
 - `--list-passwords`: list configured accounts and whether a credential is stored (`yes`/`no`)
 - `--rebind-credentials [--config accounts.json] [--plain]`: preview stored-to-configured endpoint binding changes (`old -> new`) and, after typing `REBIND <n>`, rebind stored credentials in Windows Credential Manager (requires an interactive terminal)
-- `--help`, `-h`, `-?`, `/?`: show usage and option notes
+- `--help`, `-h`, `-?`, `/?`: show usage grouped by task, the global options and notes; with a command (`--apply --help`) only that command is shown. Help wins over a parse error on the same line
 
 ## Persistent message store (`state.db`)
 

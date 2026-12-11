@@ -520,6 +520,35 @@ public class CliUxTests
     }
 
     [Fact]
+    public async Task Help_PrintsPrefixOnce_GroupsCommands_AndShowsOneCommandWhenNamed()
+    {
+        var (code, text, _) = await Cli.RunAsync(["--help"]);
+        Assert.Equal(0, code);
+        var prefix = CliDispatcher.SelfCommand();
+        Assert.Single(Regex.Matches(text, Regex.Escape(prefix)));
+        Assert.Contains($"Usage: {prefix} <command> [options]", text);
+        foreach (var heading in new[] { "Scan:", "Classify:", "Clean up:", "Passwords:", "Other:", "Global options:" })
+            Assert.Contains(heading, text);
+        Assert.Contains("per-sender stats for classifying", text);
+        Assert.Contains("OTTOZAMPE_HOME\\accounts.json", text);
+        Assert.DoesNotContain("[--config accounts.json]", text);
+
+        // A command next to --help narrows the help to that command, even when its value is missing.
+        var (applyCode, applyText, applyErr) = await Cli.RunAsync(["--apply", "--help"]);
+        Assert.Equal(0, applyCode);
+        Assert.Empty(applyErr);
+        Assert.Contains("--apply <plan_id|latest> --account <name>", applyText);
+        Assert.DoesNotContain("--summary", applyText);
+        Assert.DoesNotContain("Passwords:", applyText);
+        Assert.Contains("Global options:", applyText);
+
+        var (inlineCode, inlineText, _) = await Cli.RunAsync(["--undo=latest", "-?"]);
+        Assert.Equal(0, inlineCode);
+        Assert.Contains("--undo <run_id|latest>", inlineText);
+        Assert.DoesNotContain("--plan ", inlineText);
+    }
+
+    [Fact]
     public async Task OttozampeHome_DefaultsConfig_WarnsWithHosts_AndExplicitConfigWins()
     {
         using var home = new TempDir("home");

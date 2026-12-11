@@ -137,9 +137,9 @@ public static partial class CliDispatcher
                 return AgentBlockedExitCode;
             }
 
-            if (cli.ShowHelp && cli.Error is null)
+            if (cli.ShowHelp)
             {
-                ui.WriteUsage();
+                ui.WriteUsage(ConsoleUi.FindUsageTopic(args));
                 return 0;
             }
 
@@ -157,9 +157,9 @@ public static partial class CliDispatcher
             }
         }
 
-        if (cli.ShowHelp && cli.Error is null)
+        if (cli.ShowHelp)
         {
-            ui.WriteUsage();
+            ui.WriteUsage(ConsoleUi.FindUsageTopic(args));
             return 0;
         }
 
