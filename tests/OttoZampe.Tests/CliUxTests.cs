@@ -518,4 +518,34 @@ public class CliUxTests
         Assert.Equal(2, agentEnvCode);
         Assert.Contains("not allowed in agent mode", agentEnvErr, StringComparison.OrdinalIgnoreCase);
     }
+
+    [Fact]
+    public async Task OttozampeHome_DefaultsConfig_WarnsWithHosts_AndExplicitConfigWins()
+    {
+        using var home = new TempDir("home");
+        using var other = new TempDir("other");
+        string? Env(string k) => k == "OTTOZAMPE_HOME" ? "  " + home.Path + "  " : null;
+
+        // Without --config, state.db and accounts.json are looked up in OTTOZAMPE_HOME.
+        var (sumCode, _, sumErr) = await Cli.RunAsync(["--summary"], env: Env);
+        Assert.Equal(1, sumCode);
+        Assert.Contains($"Database not found: {home.Combine("state.db")}", sumErr);
+
+        // A config chosen by OTTOZAMPE_HOME still prints the non-default host warning.
+        WriteAccountsConfig(home.Path, "main", "me@example.com");
+        var (_, _, foldersErr) = await Cli.RunAsync(["--list-folders"], env: Env, credentialStore: new FakeCredentialStore());
+        Assert.Contains("Using non-default config", foldersErr);
+        Assert.Contains("imap.gmail.com:993", foldersErr);
+
+        // An explicit --config wins over OTTOZAMPE_HOME.
+        var otherCfg = other.Combine("accounts.json");
+        var (cfgCode, _, cfgErr) = await Cli.RunAsync(["--summary", "--config", otherCfg], env: Env);
+        Assert.Equal(1, cfgCode);
+        Assert.Contains($"Database not found: {other.Combine("state.db")}", cfgErr);
+
+        // A blank OTTOZAMPE_HOME is ignored.
+        var (blankCode, _, blankErr) = await Cli.RunAsync(["--summary"], env: k => k == "OTTOZAMPE_HOME" ? " " : null);
+        Assert.Equal(1, blankCode);
+        Assert.Contains($"Database not found: {Path.GetFullPath("state.db")}", blankErr);
+    }
 }

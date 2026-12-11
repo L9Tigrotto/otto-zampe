@@ -33,6 +33,14 @@ Read-only IMAP inbox scanner in C# (.NET 10, MailKit, SQLite). Fetches headers a
 
 Recommended Gmail config: `"folders": ["all"]` (add `"spam"` if you also want spam scanned).
 
+### Default config folder (`OTTOZAMPE_HOME`)
+
+Without `--config`, the config is `accounts.json` in the current folder. Set `OTTOZAMPE_HOME` to the folder that holds `accounts.json` to run from any folder: commands without `--config` then use `OTTOZAMPE_HOME\accounts.json`, with `state.db` and `reports/` next to it. An explicit `--config` always wins. Commands that load the config print the non-default config warning with the resolved hosts, the same as a non-default `--config`. Agent mode already reads `state.db` from `OTTOZAMPE_HOME` (see [Using it with an AI agent](#using-it-with-an-ai-agent)).
+
+```powershell
+$env:OTTOZAMPE_HOME = 'D:\Projects\otto-zampe'
+```
+
 ### Folder keywords and Gmail localization
 
 Entries in `folders` can be literal IMAP folder names or case-insensitive keywords resolved through IMAP `SPECIAL-USE` (falling back to folder attributes when the server does not advertise the capability):

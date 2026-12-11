@@ -76,6 +76,9 @@ public static partial class CliDispatcher
         var outputRedirected = isOutputRedirected ?? Console.IsOutputRedirected;
         var envLookup = getEnvVar ?? Environment.GetEnvironmentVariable;
         var agentMode = IsAgentMode(cli, envLookup);
+        // Agent mode reads OTTOZAMPE_HOME itself (ResolveAgentStatePath); humans get it as the --config default.
+        if (!agentMode && !cli.ConfigSpecified && envLookup("OTTOZAMPE_HOME") is { } home && !string.IsNullOrWhiteSpace(home))
+            cli = cli with { ConfigPath = Path.Combine(Path.GetFullPath(home.Trim()), "accounts.json") };
         var nowUtc = (clock ?? (() => DateTimeOffset.UtcNow))();
         var createLabeler = labelerFactory ?? ((acc, pwd) => new GmailLabeler(acc, pwd));
 
