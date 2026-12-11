@@ -66,13 +66,12 @@ public class CliUxTests
 
         // Ignored flags warn clearly on stderr (without doubling "Warning:") and keep --format json stdout valid.
         var (planCode, planOut, planErr) = await Cli.RunAsync(
-            ["--plan", "--sender", "x@y.com", "--approve", "--overwrite-human", "--dry-run", "--format", "json", "--config", cfgPath],
+            ["--plan", "--sender", "x@y.com", "--approve", "--overwrite-human", "--format", "json", "--config", cfgPath],
             clock: () => NowUtc);
         Assert.Equal(0, planCode);
         Assert.Contains("Warning: --sender is ignored", planErr);
         Assert.Contains("Warning: --approve is ignored", planErr);
         Assert.Contains("Warning: --overwrite-human is ignored", planErr);
-        Assert.Contains("Warning: --dry-run is ignored", planErr);
         Assert.DoesNotContain("Warning: Warning:", planErr);
         using (var planDoc = JsonDocument.Parse(planOut))
             Assert.True(planDoc.RootElement.TryGetProperty("accounts", out _));
@@ -378,5 +377,97 @@ public class CliUxTests
             Assert.Equal(1, code);
             Assert.StartsWith("[error] ", err);
         }
+    }
+
+    [Fact]
+    public async Task FlagCombinations_SummaryUnverdicted_BackfillConflict_DryRunRefusal_AndIgnoredFlagWarnings()
+    {
+        using var tmp = new TempDir("cli");
+        var cfgPath = WriteAccountsConfig(tmp.Path, "personal", "me@example.com");
+        var dbPath = tmp.Combine("state.db");
+        using (var store = new StateStore(dbPath, TextWriter.Null))
+        {
+            var msgs = new List<ScannedMessage>();
+            for (uint i = 1; i <= 4; i++)
+                msgs.Add(MakePromoMessage("personal", "known@shop.example", i));
+            for (uint i = 5; i <= 8; i++)
+                msgs.Add(MakePromoMessage("personal", "unclassified@shop.example", i));
+            store.ApplyUpdates([new PendingStateUpdate("personal", AllFolder, 100, 1, 8, 8, SpecialUse: "All")], msgs);
+            store.SetVerdict("known@shop.example", "keep", null, source: "cli");
+        }
+
+        // 1. --summary --unverdicted filters to unverdicted senders (same as --verdict none).
+        var (sumCode, sumOut, sumErr) = await Cli.RunAsync(["--summary", "--unverdicted", "--format", "compact", "--config", cfgPath]);
+        Assert.Equal(0, sumCode);
+        Assert.Contains("unclassified@shop.example", sumOut);
+        Assert.DoesNotContain("known@shop.example", sumOut);
+        Assert.Equal("", sumErr);
+
+        // --summary --unverdicted --verdict ... is rejected like --evidence.
+        Assert.Equal("Cannot combine --unverdicted with --verdict.",
+            CliOptions.Parse(["--summary", "--unverdicted", "--verdict", "junk"]).Error);
+
+        // 2. --backfill-size implies --backfill, and --backfill conflicts with other commands.
+        var bfSize = CliOptions.Parse(["--backfill-size", "20000"]);
+        Assert.Null(bfSize.Error);
+        Assert.True(bfSize.Backfill);
+        Assert.Equal(20000, bfSize.BackfillSize);
+
+        var (bfConflictCode, _, bfConflictErr) = await Cli.RunAsync(["--backfill", "--summary", "--config", cfgPath]);
+        Assert.Equal(1, bfConflictCode);
+        Assert.Contains("Specify only one of", bfConflictErr);
+
+        var (bfSizeConflictCode, _, bfSizeConflictErr) = await Cli.RunAsync(["--backfill-size", "20000", "--summary", "--config", cfgPath]);
+        Assert.Equal(1, bfSizeConflictCode);
+        Assert.Contains("Specify only one of", bfSizeConflictErr);
+
+        // --backfill-size is still blocked in agent mode (exit 2).
+        var (bfAgentCode, _, bfAgentErr) = await Cli.RunAsync(["--agent", "--backfill-size", "500"]);
+        Assert.Equal(2, bfAgentCode);
+        Assert.Contains("not allowed in agent mode", bfAgentErr, StringComparison.OrdinalIgnoreCase);
+
+        // 3. --dry-run fails with exit 1 on commands that do not support it and writes nothing.
+        var (svDryCode, _, svDryErr) = await Cli.RunAsync(
+            ["--set-verdict", "unclassified@shop.example", "keep", "--dry-run", "--config", cfgPath],
+            isInputRedirected: false, isOutputRedirected: false);
+        Assert.Equal(1, svDryCode);
+        Assert.Contains("--dry-run is only supported by --import-verdicts and --apply.", svDryErr);
+        var verifyUnwritten = DatabaseQuery.ExecuteReadOnlyQuery(dbPath, "SELECT verdict FROM verdicts WHERE sender_address='unclassified@shop.example'");
+        Assert.Empty(verifyUnwritten.Rows);
+
+        var (planDryCode, _, planDryErr) = await Cli.RunAsync(["--plan", "--dry-run", "--config", cfgPath], clock: () => NowUtc);
+        Assert.Equal(1, planDryCode);
+        Assert.Contains("--dry-run is only supported by --import-verdicts and --apply.", planDryErr);
+
+        // 4. WarnIgnoredCommandFlags covers every remaining ignored combination.
+        var (_, _, applyWarnErr) = await Cli.RunAsync(
+            ["--apply", "plan-1", "--account", "personal", "--min-age-days", "10", "--config", cfgPath],
+            credentialStore: new FakeCredentialStore());
+        Assert.Contains("Warning: --min-age-days is ignored", applyWarnErr);
+
+        var (sumOffCode, _, sumOffErr) = await Cli.RunAsync(
+            ["--summary", "--offset", "30", "--rows", "50", "--format", "compact", "--config", cfgPath]);
+        Assert.Equal(0, sumOffCode);
+        Assert.Contains("Warning: --offset is ignored", sumOffErr);
+        Assert.Contains("Warning: --rows is ignored", sumOffErr);
+
+        var (evWarnCode, _, evWarnErr) = await Cli.RunAsync(
+            ["--evidence", "--unsub-only", "--sort", "recent", "--include-conversations", "--config", cfgPath]);
+        Assert.Equal(0, evWarnCode);
+        Assert.Contains("Warning: --unsub-only is ignored", evWarnErr);
+        Assert.Contains("Warning: --sort is ignored", evWarnErr);
+        Assert.Contains("Warning: --include-conversations is ignored", evWarnErr);
+
+        var (qryWarnCode, _, qryWarnErr) = await Cli.RunAsync(
+            ["--query", "SELECT 1", "--account", "personal", "--top", "5", "--config", cfgPath]);
+        Assert.Equal(0, qryWarnCode);
+        Assert.Contains("Warning: --account is ignored by --query", qryWarnErr);
+        Assert.Contains("Warning: --top is ignored by --query", qryWarnErr);
+
+        var (planWarnCode, _, planWarnErr) = await Cli.RunAsync(
+            ["--plan", "--limit", "10", "--include-conversations", "--config", cfgPath], clock: () => NowUtc);
+        Assert.Equal(0, planWarnCode);
+        Assert.Contains("Warning: --limit is ignored by --plan", planWarnErr);
+        Assert.Contains("Warning: --include-conversations is ignored", planWarnErr);
     }
 }

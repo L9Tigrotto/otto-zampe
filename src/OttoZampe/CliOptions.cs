@@ -48,7 +48,10 @@ public sealed record CliOptions(
     string? UndoRunId,
     string? SenderFilter,
     bool AllowIncompleteBackfill,
-    bool ThoroughThreads)
+    bool ThoroughThreads,
+    bool OffsetSpecified = false,
+    bool SortSpecified = false,
+    bool RowsSpecified = false)
 {
     public const int DefaultScanLimit = 2000;
     public const int DefaultBackfillSize = 5000;
@@ -185,6 +188,9 @@ public sealed record CliOptions(
         string? senderFilter = null;
         var allowIncompleteBackfill = false;
         var thoroughThreads = false;
+        var offsetSpecified = false;
+        var sortSpecified = false;
+        var rowsSpecified = false;
         string? argError = null;
         var seenSingleUseFlags = new HashSet<string>(StringComparer.Ordinal);
 
@@ -276,15 +282,20 @@ public sealed record CliOptions(
                     }
                     break;
                 case "--backfill":
+                    hasDisallowedAgentCommand = true;
                     backfill = true;
                     break;
                 case "--backfill-size":
+                    hasDisallowedAgentCommand = true;
                     if (TryTakeValue(out var backfillSizeVal))
                     {
                         if (!int.TryParse(backfillSizeVal, out var parsedBackfillSize) || parsedBackfillSize <= 0)
                             argError ??= "--backfill-size must be a positive integer.";
                         else
+                        {
+                            backfill = true;
                             backfillSize = parsedBackfillSize;
+                        }
                     }
                     else
                     {
@@ -420,6 +431,7 @@ public sealed record CliOptions(
                     }
                     break;
                 case "--offset":
+                    offsetSpecified = true;
                     if (TryTakeValue(out var offsetVal))
                     {
                         if (!int.TryParse(offsetVal, out var parsedOffset) || parsedOffset < 0)
@@ -452,6 +464,7 @@ public sealed record CliOptions(
                     unsubOnly = true;
                     break;
                 case "--sort":
+                    sortSpecified = true;
                     if (TryTakeValue(out var sortVal))
                     {
                         sort = sortVal.Trim().ToLowerInvariant();
@@ -497,6 +510,7 @@ public sealed record CliOptions(
                         argError ??= "--query requires a SQL query (values starting with '--' must use --query=...).";
                     break;
                 case "--rows":
+                    rowsSpecified = true;
                     if (TryTakeValue(out var rowsVal))
                     {
                         if (!int.TryParse(rowsVal, out var parsedRows) || parsedRows <= 0 || parsedRows > MaxQueryRows)
@@ -574,11 +588,17 @@ public sealed record CliOptions(
                 argError = "Cannot combine --unverdicted with --verdict.";
         }
 
+        if (argError is null && summary && unverdicted && verdictFilter is not null)
+            argError = "Cannot combine --unverdicted with --verdict.";
+
         if (argError is null && plan && format is "md")
             argError = "--plan supports --format table, compact, or json.";
 
         if (argError is null && applyPlanId is not null && string.IsNullOrWhiteSpace(accountFilter))
             argError = "--apply requires --account <name>.";
+
+        if (argError is null && dryRun && importVerdictsPath is null && applyPlanId is null)
+            argError = "--dry-run is only supported by --import-verdicts and --apply.";
 
         return new CliOptions(
             ConfigPath: configPath,
@@ -628,6 +648,9 @@ public sealed record CliOptions(
             UndoRunId: undoRunId,
             SenderFilter: senderFilter,
             AllowIncompleteBackfill: allowIncompleteBackfill,
-            ThoroughThreads: thoroughThreads);
+            ThoroughThreads: thoroughThreads,
+            OffsetSpecified: offsetSpecified,
+            SortSpecified: sortSpecified,
+            RowsSpecified: rowsSpecified);
     }
 }

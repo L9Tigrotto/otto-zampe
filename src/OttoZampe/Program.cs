@@ -80,6 +80,7 @@ public static partial class CliDispatcher
         var createLabeler = labelerFactory ?? ((acc, pwd) => new GmailLabeler(acc, pwd));
 
         var commandCount =
+            (cli.Backfill ? 1 : 0) +
             (cli.SetPasswordAccount is not null ? 1 : 0) +
             (cli.DeletePasswordAccount is not null ? 1 : 0) +
             (cli.ListPasswords ? 1 : 0) +
@@ -104,6 +105,7 @@ public static partial class CliDispatcher
             }
 
             if (cli.HasDisallowedAgentCommand
+                || cli.Backfill
                 || cli.SetPasswordAccount is not null
                 || cli.DeletePasswordAccount is not null
                 || cli.ListPasswords
@@ -166,11 +168,12 @@ public static partial class CliDispatcher
 
         if (commandCount > 1)
         {
-            ui.WriteError("Specify only one of --set-password, --delete-password, --list-passwords, --rebind-credentials, --list-folders, --summary, --evidence, --schema, --query, --set-verdict, --import-verdicts, --plan, --apply, or --undo.");
+            ui.WriteError("Specify only one of --backfill, --set-password, --delete-password, --list-passwords, --rebind-credentials, --list-folders, --summary, --evidence, --schema, --query, --set-verdict, --import-verdicts, --plan, --apply, or --undo.");
             return 1;
         }
 
-        WarnIgnoredCommandFlags(cli, ui);
+        var isScan = commandCount == 0 || cli.Backfill;
+        WarnIgnoredCommandFlags(cli, ui, isScan);
 
         var ctx = new DispatchContext(
             cli,
@@ -370,7 +373,7 @@ public static partial class CliDispatcher
         return $"Aborted; no changes made. Expected '{cleanExpected}' (got '{cleanTyped}').";
     }
 
-    private static void WarnIgnoredCommandFlags(CliOptions cli, ConsoleUi ui)
+    private static void WarnIgnoredCommandFlags(CliOptions cli, ConsoleUi ui, bool isScan)
     {
         if (cli.SenderFilter is not null && cli.ApplyPlanId is null)
             ui.WriteWarning("--sender is ignored by this command (applies only to --apply).");
@@ -378,12 +381,28 @@ public static partial class CliDispatcher
             ui.WriteWarning("--approve is ignored by this command (applies only to --import-verdicts).");
         if (cli.OverwriteHuman && cli.ImportVerdictsPath is null)
             ui.WriteWarning("--overwrite-human is ignored by this command (applies only to --import-verdicts).");
-        if (cli.DryRun && cli.ImportVerdictsPath is null && cli.ApplyPlanId is null)
-            ui.WriteWarning("--dry-run is ignored by this command (applies only to --import-verdicts and --apply).");
         if (cli.AllowIncompleteBackfill && !cli.Plan)
             ui.WriteWarning("--allow-incomplete-backfill is ignored by this command (applies only to --plan).");
         if (cli.ThoroughThreads && cli.ApplyPlanId is null)
             ui.WriteWarning("--thorough-threads is ignored by this command (applies only to --apply).");
+        if (cli.MinAgeDays is not null && !cli.Plan)
+            ui.WriteWarning("--min-age-days is ignored by this command (applies only to --plan).");
+        if (cli.OffsetSpecified && !cli.Evidence)
+            ui.WriteWarning("--offset is ignored by this command (applies only to --evidence).");
+        if (cli.UnsubOnly && !cli.Summary)
+            ui.WriteWarning("--unsub-only is ignored by this command (applies only to --summary).");
+        if (cli.SortSpecified && !cli.Summary)
+            ui.WriteWarning("--sort is ignored by this command (applies only to --summary).");
+        if (cli.IncludeConversations && !cli.Summary && !isScan)
+            ui.WriteWarning("--include-conversations is ignored by this command (applies only to scanning and --summary).");
+        if (cli.AccountFilter is not null && cli.Query is not null)
+            ui.WriteWarning("--account is ignored by --query (filter in SQL instead).");
+        if (cli.Top is not null && cli.Query is not null)
+            ui.WriteWarning("--top is ignored by --query (use --rows or SQL LIMIT instead).");
+        if (cli.Limit is not null && cli.Plan)
+            ui.WriteWarning("--limit is ignored by --plan (use --top for --plan, or --limit on --apply).");
+        if (cli.RowsSpecified && cli.Query is null)
+            ui.WriteWarning("--rows is ignored by this command (applies only to --query).");
     }
 
     private static ConsoleUi CreatePlainUi(TextWriter outWriter, TextWriter errWriter, bool verbose) =>

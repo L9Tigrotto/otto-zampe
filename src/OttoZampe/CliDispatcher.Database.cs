@@ -24,7 +24,7 @@ public static partial class CliDispatcher
                 UnsubOnly: cli.UnsubOnly,
                 Sort: cli.Sort,
                 IncludeConversations: cli.IncludeConversations,
-                VerdictFilter: cli.VerdictFilter);
+                VerdictFilter: cli.Unverdicted ? "none" : cli.VerdictFilter);
             var summaryResult = DatabaseQuery.LoadSummary(summaryStatePath, summaryOptions);
             var format = cli.Format ?? (ctx.AgentMode ? "compact" : "table");
             switch (format)
