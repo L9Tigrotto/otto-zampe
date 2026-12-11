@@ -186,6 +186,17 @@ public sealed record CliOptions(
         var allowIncompleteBackfill = false;
         var thoroughThreads = false;
         string? argError = null;
+        var seenSingleUseFlags = new HashSet<string>(StringComparer.Ordinal);
+
+        bool RecordSingleUse(string flag)
+        {
+            if (!seenSingleUseFlags.Add(flag))
+            {
+                argError ??= $"{flag} given more than once.";
+                return false;
+            }
+            return true;
+        }
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -230,7 +241,10 @@ public sealed record CliOptions(
             {
                 case "--config":
                     configSpecified = true;
-                    if (TryTakeValue(out var cfgVal))
+                    var hasCfgVal = TryTakeValue(out var cfgVal);
+                    if (!RecordSingleUse("--config"))
+                        break;
+                    if (hasCfgVal)
                         configPath = cfgVal;
                     else
                         argError ??= "--config requires <path>.";
@@ -323,7 +337,10 @@ public sealed record CliOptions(
                     listFolders = true;
                     break;
                 case "--account":
-                    if (TryTakeValue(out var accVal))
+                    var hasAccVal = TryTakeValue(out var accVal);
+                    if (!RecordSingleUse("--account"))
+                        break;
+                    if (hasAccVal)
                         accountFilter = accVal;
                     else
                         argError ??= "--account requires <name>.";
@@ -362,20 +379,29 @@ public sealed record CliOptions(
                     break;
                 case "--apply":
                     hasDisallowedAgentCommand = true;
-                    if (TryTakeValue(out var applyVal))
+                    var hasApplyVal = TryTakeValue(out var applyVal);
+                    if (!RecordSingleUse("--apply"))
+                        break;
+                    if (hasApplyVal)
                         applyPlanId = applyVal;
                     else
                         argError ??= "--apply requires <plan_id>.";
                     break;
                 case "--undo":
                     hasDisallowedAgentCommand = true;
-                    if (TryTakeValue(out var undoVal))
+                    var hasUndoVal = TryTakeValue(out var undoVal);
+                    if (!RecordSingleUse("--undo"))
+                        break;
+                    if (hasUndoVal)
                         undoRunId = undoVal;
                     else
                         argError ??= "--undo requires <run_id>.";
                     break;
                 case "--sender":
-                    if (TryTakeValue(out var senderVal))
+                    var hasSenderVal = TryTakeValue(out var senderVal);
+                    if (!RecordSingleUse("--sender"))
+                        break;
+                    if (hasSenderVal)
                         senderFilter = senderVal;
                     else
                         argError ??= "--sender requires <address>.";

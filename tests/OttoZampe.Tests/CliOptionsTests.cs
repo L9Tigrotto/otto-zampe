@@ -158,4 +158,25 @@ public class CliOptionsTests
             Assert.True(parsed.ShowHelp);
         }
     }
+
+    [Theory]
+    [InlineData("--account", "main", "work")]
+    [InlineData("--sender", "a@example.com", "b@example.com")]
+    [InlineData("--config", "a.json", "b.json")]
+    [InlineData("--apply", "plan-1", "plan-2")]
+    [InlineData("--undo", "run-1", "run-2")]
+    public void CliOptions_RepeatedSingleUseFlags_Fail(string flag, string first, string second)
+    {
+        Assert.Equal($"{flag} given more than once.", CliOptions.Parse([flag, first, flag, second]).Error);
+        Assert.Equal($"{flag} given more than once.", CliOptions.Parse([$"{flag}={first}", $"{flag}={second}"]).Error);
+    }
+
+    [Fact]
+    public void CliOptions_OtherRepeatedValueFlags_KeepLastWins()
+    {
+        var parsed = CliOptions.Parse(["--summary", "--top", "10", "--top", "25", "--format", "table", "--format=json"]);
+        Assert.Null(parsed.Error);
+        Assert.Equal(25, parsed.Top);
+        Assert.Equal("json", parsed.Format);
+    }
 }
