@@ -54,4 +54,53 @@ public class CliOptionsTests
         Assert.NotNull(CliOptions.Parse(["--account"]).Error);
         Assert.NotNull(CliOptions.Parse(["--account", "--plain"]).Error);
     }
+
+    [Fact]
+    public void CliOptions_InlineKeyValue_WorksForEveryValueFlagAndRejectsStateAndBooleanInline()
+    {
+        var scan = CliOptions.Parse([
+            "--config=my.json", "--account=main", "--limit=100",
+            "--backfill-size=500", "--parallel=3", "--min-age-days=45",
+            "--top=25", "--offset=10", "--min-count=4",
+            "--sort=recent", "--format=json", "--verdict=none",
+            "--rows=50"
+        ]);
+        Assert.Null(scan.Error);
+        Assert.Equal("my.json", scan.ConfigPath);
+        Assert.Equal("main", scan.AccountFilter);
+        Assert.Equal(100, scan.Limit);
+        Assert.Equal(500, scan.BackfillSize);
+        Assert.Equal(3, scan.Parallel);
+        Assert.Equal(45, scan.MinAgeDays);
+        Assert.Equal(25, scan.Top);
+        Assert.Equal(10, scan.Offset);
+        Assert.Equal(4, scan.MinCount);
+        Assert.Equal("recent", scan.Sort);
+        Assert.Equal("json", scan.Format);
+        Assert.Equal("none", scan.VerdictFilter);
+        Assert.Equal(50, scan.Rows);
+
+        var setPwd = CliOptions.Parse(["--set-password=main"]);
+        Assert.Null(setPwd.Error);
+        Assert.Equal("main", setPwd.SetPasswordAccount);
+
+        var delPwd = CliOptions.Parse(["--delete-password=main"]);
+        Assert.Null(delPwd.Error);
+        Assert.Equal("main", delPwd.DeletePasswordAccount);
+
+        var setVerdict = CliOptions.Parse(["--set-verdict=a@example.com", "junk", "--note=--dash"]);
+        Assert.Null(setVerdict.Error);
+        Assert.Equal("a@example.com", setVerdict.SetVerdictAddress);
+        Assert.Equal("junk", setVerdict.SetVerdictValue);
+        Assert.Equal("--dash", setVerdict.Note);
+
+        // --state stays rejected with its dedicated explanation in both forms.
+        Assert.Equal("--state is not supported; state.db is always next to --config.",
+            CliOptions.Parse(["--state", "other.db"]).Error);
+        Assert.Equal("--state is not supported; state.db is always next to --config.",
+            CliOptions.Parse(["--state=other.db"]).Error);
+
+        // Boolean flags reject inline =value rather than silently ignoring it.
+        Assert.Equal("--plain does not take a value.", CliOptions.Parse(["--plain=false"]).Error);
+    }
 }

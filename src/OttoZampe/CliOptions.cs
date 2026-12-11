@@ -63,10 +63,6 @@ public sealed record CliOptions(
     private static bool HasValueToken(string[] args, int index) =>
         index < args.Length && !args[index].StartsWith("--", StringComparison.Ordinal);
 
-    private static bool SupportsInlineValue(string key) => key is
-        "--note" or "--query" or "--config" or "--state" or
-        "--import-verdicts" or "--apply" or "--undo" or "--sender";
-
     public static int ResolveParallelism(int? requested, int accountCount)
     {
         if (requested is int explicitValue)
@@ -135,10 +131,11 @@ public sealed record CliOptions(
             var token = args[i];
             var key = token;
             string? inlineValue = null;
+            var inlineConsumed = false;
             if (token.StartsWith("--", StringComparison.Ordinal))
             {
                 var eq = token.IndexOf('=');
-                if (eq > 2 && SupportsInlineValue(token[..eq]))
+                if (eq > 2)
                 {
                     key = token[..eq];
                     inlineValue = token[(eq + 1)..];
@@ -150,6 +147,7 @@ public sealed record CliOptions(
             {
                 if (inlineValue is not null)
                 {
+                    inlineConsumed = true;
                     if (inlineValue.Length > 0 || allowEmptyInline)
                     {
                         val = inlineValue;
@@ -178,9 +176,10 @@ public sealed record CliOptions(
                     break;
                 case "--state":
                     stateSpecified = true;
+                    inlineConsumed = true;
                     if (inlineValue is null && HasValueToken(args, i + 1))
                         i++;
-                    argError ??= "Unknown or incomplete argument: --state";
+                    argError ??= "--state is not supported; state.db is always next to --config.";
                     break;
                 case "--agent":
                     agent = true;
@@ -188,24 +187,47 @@ public sealed record CliOptions(
                 case "--force":
                     force = true;
                     break;
-                case "--limit" when HasValueToken(args, i + 1):
-                    if (!int.TryParse(args[++i], out var parsedLimit) || parsedLimit <= 0)
-                        argError ??= "--limit must be a positive integer.";
+                case "--limit":
+                    if (TryTakeValue(out var limitVal))
+                    {
+                        if (!int.TryParse(limitVal, out var parsedLimit) || parsedLimit <= 0)
+                            argError ??= "--limit must be a positive integer.";
+                        else
+                            limit = parsedLimit;
+                    }
                     else
-                        limit = parsedLimit;
+                    {
+                        argError ??= $"Unknown or incomplete argument: {token}";
+                    }
                     break;
                 case "--backfill":
                     backfill = true;
                     break;
-                case "--backfill-size" when HasValueToken(args, i + 1):
-                    if (!int.TryParse(args[++i], out backfillSize) || backfillSize <= 0)
-                        argError ??= "--backfill-size must be a positive integer.";
-                    break;
-                case "--parallel" when HasValueToken(args, i + 1):
-                    if (!int.TryParse(args[++i], out var parsedParallel) || parsedParallel <= 0)
-                        argError ??= "--parallel must be a positive integer.";
+                case "--backfill-size":
+                    if (TryTakeValue(out var backfillSizeVal))
+                    {
+                        if (!int.TryParse(backfillSizeVal, out var parsedBackfillSize) || parsedBackfillSize <= 0)
+                            argError ??= "--backfill-size must be a positive integer.";
+                        else
+                            backfillSize = parsedBackfillSize;
+                    }
                     else
-                        parallel = parsedParallel;
+                    {
+                        argError ??= $"Unknown or incomplete argument: {token}";
+                    }
+                    break;
+                case "--parallel":
+                    if (TryTakeValue(out var parallelVal))
+                    {
+                        if (!int.TryParse(parallelVal, out var parsedParallel) || parsedParallel <= 0)
+                            argError ??= "--parallel must be a positive integer.";
+                        else
+                            parallel = parsedParallel;
+                    }
+                    else
+                    {
+                        argError ??= $"Unknown or incomplete argument: {token}";
+                    }
                     break;
                 case "--plain":
                     plain = true;
@@ -213,21 +235,19 @@ public sealed record CliOptions(
                 case "--verbose":
                     verbose = true;
                     break;
-                case "--set-password" when HasValueToken(args, i + 1):
-                    hasDisallowedAgentCommand = true;
-                    setPasswordAccount = args[++i];
-                    break;
                 case "--set-password":
                     hasDisallowedAgentCommand = true;
-                    argError ??= "Unknown or incomplete argument: --set-password";
-                    break;
-                case "--delete-password" when HasValueToken(args, i + 1):
-                    hasDisallowedAgentCommand = true;
-                    deletePasswordAccount = args[++i];
+                    if (TryTakeValue(out var setPwdVal))
+                        setPasswordAccount = setPwdVal;
+                    else
+                        argError ??= "Unknown or incomplete argument: --set-password";
                     break;
                 case "--delete-password":
                     hasDisallowedAgentCommand = true;
-                    argError ??= "Unknown or incomplete argument: --delete-password";
+                    if (TryTakeValue(out var delPwdVal))
+                        deletePasswordAccount = delPwdVal;
+                    else
+                        argError ??= "Unknown or incomplete argument: --delete-password";
                     break;
                 case "--list-passwords":
                     hasDisallowedAgentCommand = true;
@@ -241,8 +261,11 @@ public sealed record CliOptions(
                     hasDisallowedAgentCommand = true;
                     listFolders = true;
                     break;
-                case "--account" when HasValueToken(args, i + 1):
-                    accountFilter = args[++i];
+                case "--account":
+                    if (TryTakeValue(out var accVal))
+                        accountFilter = accVal;
+                    else
+                        argError ??= $"Unknown or incomplete argument: {token}";
                     break;
                 case "--include-conversations":
                     includeConversations = true;
@@ -253,11 +276,18 @@ public sealed record CliOptions(
                 case "--evidence":
                     evidence = true;
                     break;
-                case "--top" when HasValueToken(args, i + 1):
-                    if (!int.TryParse(args[++i], out var parsedTop) || parsedTop <= 0)
-                        argError ??= "--top must be a positive integer.";
+                case "--top":
+                    if (TryTakeValue(out var topVal))
+                    {
+                        if (!int.TryParse(topVal, out var parsedTop) || parsedTop <= 0)
+                            argError ??= "--top must be a positive integer.";
+                        else
+                            top = parsedTop;
+                    }
                     else
-                        top = parsedTop;
+                    {
+                        argError ??= $"Unknown or incomplete argument: {token}";
+                    }
                     break;
                 case "--plan":
                     hasDisallowedAgentCommand = true;
@@ -289,21 +319,44 @@ public sealed record CliOptions(
                     else
                         argError ??= "--sender requires <address>.";
                     break;
-                case "--min-age-days" when HasValueToken(args, i + 1):
-                    if (!int.TryParse(args[++i], out var parsedMinAge) || parsedMinAge <= 0)
-                        argError ??= "--min-age-days must be a positive integer.";
+                case "--min-age-days":
+                    if (TryTakeValue(out var minAgeVal))
+                    {
+                        if (!int.TryParse(minAgeVal, out var parsedMinAge) || parsedMinAge <= 0)
+                            argError ??= "--min-age-days must be a positive integer.";
+                        else
+                            minAgeDays = parsedMinAge;
+                    }
                     else
-                        minAgeDays = parsedMinAge;
+                    {
+                        argError ??= $"Unknown or incomplete argument: {token}";
+                    }
                     break;
-                case "--offset" when HasValueToken(args, i + 1):
-                    if (!int.TryParse(args[++i], out offset) || offset < 0)
-                        argError ??= "--offset must be a non-negative integer.";
-                    break;
-                case "--min-count" when HasValueToken(args, i + 1):
-                    if (!int.TryParse(args[++i], out var parsedMinCount) || parsedMinCount <= 0)
-                        argError ??= "--min-count must be a positive integer.";
+                case "--offset":
+                    if (TryTakeValue(out var offsetVal))
+                    {
+                        if (!int.TryParse(offsetVal, out var parsedOffset) || parsedOffset < 0)
+                            argError ??= "--offset must be a non-negative integer.";
+                        else
+                            offset = parsedOffset;
+                    }
                     else
-                        minCount = parsedMinCount;
+                    {
+                        argError ??= $"Unknown or incomplete argument: {token}";
+                    }
+                    break;
+                case "--min-count":
+                    if (TryTakeValue(out var minCountVal))
+                    {
+                        if (!int.TryParse(minCountVal, out var parsedMinCount) || parsedMinCount <= 0)
+                            argError ??= "--min-count must be a positive integer.";
+                        else
+                            minCount = parsedMinCount;
+                    }
+                    else
+                    {
+                        argError ??= $"Unknown or incomplete argument: {token}";
+                    }
                     break;
                 case "--unverdicted":
                     unverdicted = true;
@@ -311,20 +364,41 @@ public sealed record CliOptions(
                 case "--unsub-only":
                     unsubOnly = true;
                     break;
-                case "--sort" when HasValueToken(args, i + 1):
-                    sort = args[++i].Trim().ToLowerInvariant();
-                    if (sort is not ("count" or "recent"))
-                        argError ??= "--sort must be 'count' or 'recent'.";
+                case "--sort":
+                    if (TryTakeValue(out var sortVal))
+                    {
+                        sort = sortVal.Trim().ToLowerInvariant();
+                        if (sort is not ("count" or "recent"))
+                            argError ??= "--sort must be 'count' or 'recent'.";
+                    }
+                    else
+                    {
+                        argError ??= $"Unknown or incomplete argument: {token}";
+                    }
                     break;
-                case "--format" when HasValueToken(args, i + 1):
-                    format = args[++i].Trim().ToLowerInvariant();
-                    if (format is not ("table" or "md" or "json" or "compact"))
-                        argError ??= "--format must be 'table', 'md', 'json', or 'compact'.";
+                case "--format":
+                    if (TryTakeValue(out var formatVal))
+                    {
+                        format = formatVal.Trim().ToLowerInvariant();
+                        if (format is not ("table" or "md" or "json" or "compact"))
+                            argError ??= "--format must be 'table', 'md', 'json', or 'compact'.";
+                    }
+                    else
+                    {
+                        argError ??= $"Unknown or incomplete argument: {token}";
+                    }
                     break;
-                case "--verdict" when HasValueToken(args, i + 1):
-                    verdictFilter = args[++i].Trim().ToLowerInvariant();
-                    if (verdictFilter is not ("keep" or "junk" or "unsure" or "mixed" or "none" or "agent" or "human"))
-                        argError ??= "--verdict must be 'keep', 'junk', 'unsure', 'mixed', 'none', 'agent', or 'human'.";
+                case "--verdict":
+                    if (TryTakeValue(out var verdictVal))
+                    {
+                        verdictFilter = verdictVal.Trim().ToLowerInvariant();
+                        if (verdictFilter is not ("keep" or "junk" or "unsure" or "mixed" or "none" or "agent" or "human"))
+                            argError ??= "--verdict must be 'keep', 'junk', 'unsure', 'mixed', 'none', 'agent', or 'human'.";
+                    }
+                    else
+                    {
+                        argError ??= $"Unknown or incomplete argument: {token}";
+                    }
                     break;
                 case "--schema":
                     schema = true;
@@ -335,18 +409,30 @@ public sealed record CliOptions(
                     else
                         argError ??= $"Unknown or incomplete argument: {token}";
                     break;
-                case "--rows" when HasValueToken(args, i + 1):
-                    if (!int.TryParse(args[++i], out rows) || rows <= 0 || rows > MaxQueryRows)
-                        argError ??= $"--rows must be an integer between 1 and {MaxQueryRows}.";
-                    break;
-                case "--set-verdict" when HasValueToken(args, i + 1) && HasValueToken(args, i + 2):
-                    hasDisallowedAgentCommand = true;
-                    setVerdictAddress = args[++i];
-                    setVerdictValue = args[++i];
+                case "--rows":
+                    if (TryTakeValue(out var rowsVal))
+                    {
+                        if (!int.TryParse(rowsVal, out var parsedRows) || parsedRows <= 0 || parsedRows > MaxQueryRows)
+                            argError ??= $"--rows must be an integer between 1 and {MaxQueryRows}.";
+                        else
+                            rows = parsedRows;
+                    }
+                    else
+                    {
+                        argError ??= $"Unknown or incomplete argument: {token}";
+                    }
                     break;
                 case "--set-verdict":
                     hasDisallowedAgentCommand = true;
-                    argError ??= "--set-verdict requires <sender_address> and <keep|junk|unsure|mixed>.";
+                    if (TryTakeValue(out var svAddr) && HasValueToken(args, i + 1))
+                    {
+                        setVerdictAddress = svAddr;
+                        setVerdictValue = args[++i];
+                    }
+                    else
+                    {
+                        argError ??= "--set-verdict requires <sender_address> and <keep|junk|unsure|mixed>.";
+                    }
                     break;
                 case "--import-verdicts":
                     hasDisallowedAgentCommand = true;
@@ -378,6 +464,9 @@ public sealed record CliOptions(
                     argError ??= $"Unknown or incomplete argument: {token}";
                     break;
             }
+
+            if (inlineValue is not null && !inlineConsumed)
+                argError ??= $"{key} does not take a value.";
         }
 
         if (argError is null && query is not null && format is "md")
