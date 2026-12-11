@@ -179,4 +179,23 @@ public class CliOptionsTests
         Assert.Equal(25, parsed.Top);
         Assert.Equal("json", parsed.Format);
     }
+
+    [Fact]
+    public void CliOptions_ScanFlag_ParsesWithOptionalBackfillAndSuggestsTypos()
+    {
+        var scan = CliOptions.Parse(["--scan", "--limit=500"]);
+        Assert.Null(scan.Error);
+        Assert.True(scan.Scan);
+        Assert.True(scan.HasDisallowedAgentCommand);
+        Assert.Equal(500, scan.Limit);
+
+        var scanBackfill = CliOptions.Parse(["--scan", "--backfill-size", "20000"]);
+        Assert.Null(scanBackfill.Error);
+        Assert.True(scanBackfill.Scan);
+        Assert.True(scanBackfill.Backfill);
+        Assert.Equal(20000, scanBackfill.BackfillSize);
+
+        Assert.Contains("Did you mean --scan?", CliOptions.Parse(["scan"]).Error);
+        Assert.Contains("Did you mean --scan?", CliOptions.Parse(["--scna"]).Error);
+    }
 }

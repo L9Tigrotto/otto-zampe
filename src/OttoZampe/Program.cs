@@ -80,7 +80,7 @@ public static partial class CliDispatcher
         var createLabeler = labelerFactory ?? ((acc, pwd) => new GmailLabeler(acc, pwd));
 
         var commandCount =
-            (cli.Backfill ? 1 : 0) +
+            (cli.Scan || cli.Backfill ? 1 : 0) +
             (cli.SetPasswordAccount is not null ? 1 : 0) +
             (cli.DeletePasswordAccount is not null ? 1 : 0) +
             (cli.ListPasswords ? 1 : 0) +
@@ -105,6 +105,7 @@ public static partial class CliDispatcher
             }
 
             if (cli.HasDisallowedAgentCommand
+                || cli.Scan
                 || cli.Backfill
                 || cli.SetPasswordAccount is not null
                 || cli.DeletePasswordAccount is not null
@@ -168,11 +169,11 @@ public static partial class CliDispatcher
 
         if (commandCount > 1)
         {
-            ui.WriteError("Specify only one of --backfill, --set-password, --delete-password, --list-passwords, --rebind-credentials, --list-folders, --summary, --evidence, --schema, --query, --set-verdict, --import-verdicts, --plan, --apply, or --undo.");
+            ui.WriteError("Specify only one of --scan, --backfill, --set-password, --delete-password, --list-passwords, --rebind-credentials, --list-folders, --summary, --evidence, --schema, --query, --set-verdict, --import-verdicts, --plan, --apply, or --undo.");
             return 1;
         }
 
-        var isScan = commandCount == 0 || cli.Backfill;
+        var isScan = commandCount == 0 || cli.Scan || cli.Backfill;
         WarnIgnoredCommandFlags(cli, ui, isScan);
 
         var ctx = new DispatchContext(

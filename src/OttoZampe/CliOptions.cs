@@ -51,7 +51,8 @@ public sealed record CliOptions(
     bool ThoroughThreads,
     bool OffsetSpecified = false,
     bool SortSpecified = false,
-    bool RowsSpecified = false)
+    bool RowsSpecified = false,
+    bool Scan = false)
 {
     public const int DefaultScanLimit = 2000;
     public const int DefaultBackfillSize = 5000;
@@ -65,7 +66,7 @@ public sealed record CliOptions(
 
     private static readonly string[] KnownFlags =
     [
-        "--config", "--agent", "--force", "--limit", "--backfill", "--backfill-size",
+        "--scan", "--config", "--agent", "--force", "--limit", "--backfill", "--backfill-size",
         "--parallel", "--plain", "--verbose", "--set-password", "--delete-password",
         "--list-passwords", "--rebind-credentials", "--list-folders", "--account",
         "--include-conversations", "--summary", "--evidence", "--top", "--plan",
@@ -191,6 +192,7 @@ public sealed record CliOptions(
         var offsetSpecified = false;
         var sortSpecified = false;
         var rowsSpecified = false;
+        var scan = false;
         string? argError = null;
         var seenSingleUseFlags = new HashSet<string>(StringComparer.Ordinal);
 
@@ -280,6 +282,10 @@ public sealed record CliOptions(
                     {
                         argError ??= "--limit requires a number.";
                     }
+                    break;
+                case "--scan":
+                    hasDisallowedAgentCommand = true;
+                    scan = true;
                     break;
                 case "--backfill":
                     hasDisallowedAgentCommand = true;
@@ -651,6 +657,7 @@ public sealed record CliOptions(
             ThoroughThreads: thoroughThreads,
             OffsetSpecified: offsetSpecified,
             SortSpecified: sortSpecified,
-            RowsSpecified: rowsSpecified);
+            RowsSpecified: rowsSpecified,
+            Scan: scan);
     }
 }

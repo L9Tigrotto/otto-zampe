@@ -480,4 +480,38 @@ public class CliUxTests
         var expectedFull = Path.GetFullPath(relativeNonDefault);
         Assert.Equal($" --config \"{expectedFull}\"", CliDispatcher.FormatNonDefaultConfigArg(relativeNonDefault));
     }
+
+    [Fact]
+    public async Task ExplicitScanFlag_MatchesBareRun_ConflictsWithOtherCommands_AndIsBlockedInAgentMode()
+    {
+        using var tmp = new TempDir("cli");
+        var missingCfg = tmp.Combine("missing.json");
+
+        // --scan and bare run dispatch identically (both stop at missing config, no IMAP call).
+        var (bareCode, _, bareErr) = await Cli.RunAsync(["--config", missingCfg], credentialStore: new FakeCredentialStore());
+        var (scanCode, _, scanErr) = await Cli.RunAsync(["--scan", "--config", missingCfg], credentialStore: new FakeCredentialStore());
+        Assert.Equal(1, bareCode);
+        Assert.Equal(1, scanCode);
+        Assert.Equal(bareErr, scanErr);
+        Assert.Contains("Config file not found", scanErr);
+
+        // --scan --backfill-size is accepted as a single scan command.
+        var (scanBfCode, _, scanBfErr) = await Cli.RunAsync(["--scan", "--backfill-size", "1000", "--config", missingCfg], credentialStore: new FakeCredentialStore());
+        Assert.Equal(1, scanBfCode);
+        Assert.Contains("Config file not found", scanBfErr);
+
+        // --scan combined with another command fails with "Specify only one of ...".
+        var (conflictCode, _, conflictErr) = await Cli.RunAsync(["--scan", "--summary", "--config", missingCfg]);
+        Assert.Equal(1, conflictCode);
+        Assert.Contains("Specify only one of --scan", conflictErr);
+
+        // --scan is blocked in agent mode (exit 2).
+        var (agentFlagCode, _, agentFlagErr) = await Cli.RunAsync(["--agent", "--scan"]);
+        Assert.Equal(2, agentFlagCode);
+        Assert.Contains("not allowed in agent mode", agentFlagErr, StringComparison.OrdinalIgnoreCase);
+
+        var (agentEnvCode, _, agentEnvErr) = await Cli.RunAsync(["--scan"], env: k => k == "OTTOZAMPE_AGENT" ? "1" : null);
+        Assert.Equal(2, agentEnvCode);
+        Assert.Contains("not allowed in agent mode", agentEnvErr, StringComparison.OrdinalIgnoreCase);
+    }
 }
