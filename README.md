@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/brand/icon.png" width="128" alt=""></p>
+
 # otto-zampe
 
 Local, read-only Gmail inbox triage. It scans message headers, helps you classify senders, and labels old junk mail so you can delete it in bulk from Gmail yourself.
@@ -65,6 +67,8 @@ dotnet test
 ```
 
 Sources are in `src/OttoZampe`, tests in `tests/OttoZampe.Tests`.
+
+`docs/brand/icon.svg` is the icon's source. `icon.png` (256 px) and `icon@2x.png` (512 px) are rendered from it with Chrome (`--headless=new --screenshot --window-size=512,512 --default-background-color=00000000`, with `--force-device-scale-factor=0.5` for the 256 px one: a headless window narrower than about 500 px lays the page out wider and cuts the icon). `docs/social-preview.html` makes the repository's social preview the same way, at 1280 x 640.
 
 ## License
 
