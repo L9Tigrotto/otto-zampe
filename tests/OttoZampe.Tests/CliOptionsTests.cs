@@ -128,4 +128,34 @@ public class CliOptionsTests
         if (flag != "--query")
             Assert.Equal(expectedError, CliOptions.Parse([$"{flag}="]).Error);
     }
+
+    [Theory]
+    [InlineData("--sumary", "--summary")]
+    [InlineData("--Summary", "--summary")]
+    [InlineData("summary", "--summary")]
+    [InlineData("help", "--help")]
+    [InlineData("--formt=json", "--format")]
+    public void CliOptions_UnknownToken_SuggestsCloseFlag(string token, string expectedFlag)
+    {
+        var error = CliOptions.Parse([token]).Error;
+        Assert.NotNull(error);
+        Assert.Contains($"Did you mean {expectedFlag}?", error);
+    }
+
+    [Fact]
+    public void CliOptions_FarUnknownTokenHasNoSuggestion_AndWindowsHelpAliasesWork()
+    {
+        var far = CliOptions.Parse(["--bogus"]).Error;
+        Assert.Equal("Unknown or incomplete argument: --bogus", far);
+
+        var shortUnknown = CliOptions.Parse(["-s"]).Error;
+        Assert.Equal("Unknown or incomplete argument: -s", shortUnknown);
+
+        foreach (var helpToken in new[] { "-?", "/?" })
+        {
+            var parsed = CliOptions.Parse([helpToken]);
+            Assert.Null(parsed.Error);
+            Assert.True(parsed.ShowHelp);
+        }
+    }
 }

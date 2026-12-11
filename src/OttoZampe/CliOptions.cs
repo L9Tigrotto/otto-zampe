@@ -60,8 +60,69 @@ public sealed record CliOptions(
     public const int DefaultSummaryMinCount = 1;
     public const int DefaultEvidenceMinCount = 3;
 
+    private static readonly string[] KnownFlags =
+    [
+        "--config", "--agent", "--force", "--limit", "--backfill", "--backfill-size",
+        "--parallel", "--plain", "--verbose", "--set-password", "--delete-password",
+        "--list-passwords", "--rebind-credentials", "--list-folders", "--account",
+        "--include-conversations", "--summary", "--evidence", "--top", "--plan",
+        "--allow-incomplete-backfill", "--thorough-threads", "--apply", "--undo",
+        "--sender", "--min-age-days", "--offset", "--min-count", "--unverdicted",
+        "--unsub-only", "--sort", "--format", "--verdict", "--schema", "--query",
+        "--rows", "--set-verdict", "--import-verdicts", "--dry-run", "--approve",
+        "--overwrite-human", "--note", "--help"
+    ];
+
     private static bool HasValueToken(string[] args, int index) =>
         index < args.Length && !args[index].StartsWith("--", StringComparison.Ordinal);
+
+    private static string? SuggestFlag(string token)
+    {
+        if (string.IsNullOrEmpty(token))
+            return null;
+
+        var candidate = token.StartsWith('-') ? token : "--" + token;
+        string? best = null;
+        var bestDist = 3;
+        foreach (var flag in KnownFlags)
+        {
+            var dist = EditDistanceIgnoreCase(candidate, flag);
+            if (dist < bestDist)
+            {
+                bestDist = dist;
+                best = flag;
+                if (dist == 0)
+                    break;
+            }
+        }
+        return best;
+    }
+
+    private static int EditDistanceIgnoreCase(string a, string b)
+    {
+        var m = a.Length;
+        var n = b.Length;
+        if (Math.Abs(m - n) > 2)
+            return 3;
+
+        var prev = new int[n + 1];
+        var curr = new int[n + 1];
+        for (int j = 0; j <= n; j++)
+            prev[j] = j;
+
+        for (int i = 1; i <= m; i++)
+        {
+            curr[0] = i;
+            var ca = char.ToLowerInvariant(a[i - 1]);
+            for (int j = 1; j <= n; j++)
+            {
+                var cost = ca == char.ToLowerInvariant(b[j - 1]) ? 0 : 1;
+                curr[j] = Math.Min(Math.Min(curr[j - 1] + 1, prev[j] + 1), prev[j - 1] + cost);
+            }
+            (prev, curr) = (curr, prev);
+        }
+        return prev[n];
+    }
 
     public static int ResolveParallelism(int? requested, int accountCount)
     {
@@ -457,11 +518,16 @@ public sealed record CliOptions(
                         argError ??= "Missing or invalid value for --note (values starting with '--' must use --note=...).";
                     break;
                 case "-h":
+                case "-?":
+                case "/?":
                 case "--help":
                     showHelp = true;
                     break;
                 default:
-                    argError ??= $"Unknown or incomplete argument: {token}";
+                    var suggestion = SuggestFlag(key);
+                    argError ??= suggestion is not null
+                        ? $"Unknown or incomplete argument: {token}. Did you mean {suggestion}?"
+                        : $"Unknown or incomplete argument: {token}";
                     break;
             }
 
