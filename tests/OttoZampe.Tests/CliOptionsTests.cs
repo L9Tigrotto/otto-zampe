@@ -103,4 +103,29 @@ public class CliOptionsTests
         // Boolean flags reject inline =value rather than silently ignoring it.
         Assert.Equal("--plain does not take a value.", CliOptions.Parse(["--plain=false"]).Error);
     }
+
+    [Theory]
+    [InlineData("--config", "--config requires <path>.")]
+    [InlineData("--limit", "--limit requires a number.")]
+    [InlineData("--backfill-size", "--backfill-size requires a number.")]
+    [InlineData("--parallel", "--parallel requires a number.")]
+    [InlineData("--set-password", "--set-password requires <account>.")]
+    [InlineData("--delete-password", "--delete-password requires <account>.")]
+    [InlineData("--account", "--account requires <name>.")]
+    [InlineData("--top", "--top requires a number.")]
+    [InlineData("--min-age-days", "--min-age-days requires a number.")]
+    [InlineData("--offset", "--offset requires a number.")]
+    [InlineData("--min-count", "--min-count requires a number.")]
+    [InlineData("--sort", "--sort requires count|recent.")]
+    [InlineData("--format", "--format requires table|md|json|compact.")]
+    [InlineData("--verdict", "--verdict requires keep|junk|unsure|mixed|none|agent|human.")]
+    [InlineData("--query", "--query requires a SQL query (values starting with '--' must use --query=...).")]
+    [InlineData("--rows", "--rows requires a number.")]
+    public void CliOptions_MissingValue_ReportsSpecificPlaceholderError(string flag, string expectedError)
+    {
+        Assert.Equal(expectedError, CliOptions.Parse([flag]).Error);
+        Assert.Equal(expectedError, CliOptions.Parse([flag, "--plain"]).Error);
+        if (flag != "--query")
+            Assert.Equal(expectedError, CliOptions.Parse([$"{flag}="]).Error);
+    }
 }

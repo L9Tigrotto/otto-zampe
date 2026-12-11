@@ -172,7 +172,7 @@ public sealed record CliOptions(
                     if (TryTakeValue(out var cfgVal))
                         configPath = cfgVal;
                     else
-                        argError ??= "Unknown or incomplete argument: --config";
+                        argError ??= "--config requires <path>.";
                     break;
                 case "--state":
                     stateSpecified = true;
@@ -197,7 +197,7 @@ public sealed record CliOptions(
                     }
                     else
                     {
-                        argError ??= $"Unknown or incomplete argument: {token}";
+                        argError ??= "--limit requires a number.";
                     }
                     break;
                 case "--backfill":
@@ -213,7 +213,7 @@ public sealed record CliOptions(
                     }
                     else
                     {
-                        argError ??= $"Unknown or incomplete argument: {token}";
+                        argError ??= "--backfill-size requires a number.";
                     }
                     break;
                 case "--parallel":
@@ -226,7 +226,7 @@ public sealed record CliOptions(
                     }
                     else
                     {
-                        argError ??= $"Unknown or incomplete argument: {token}";
+                        argError ??= "--parallel requires a number.";
                     }
                     break;
                 case "--plain":
@@ -240,14 +240,14 @@ public sealed record CliOptions(
                     if (TryTakeValue(out var setPwdVal))
                         setPasswordAccount = setPwdVal;
                     else
-                        argError ??= "Unknown or incomplete argument: --set-password";
+                        argError ??= "--set-password requires <account>.";
                     break;
                 case "--delete-password":
                     hasDisallowedAgentCommand = true;
                     if (TryTakeValue(out var delPwdVal))
                         deletePasswordAccount = delPwdVal;
                     else
-                        argError ??= "Unknown or incomplete argument: --delete-password";
+                        argError ??= "--delete-password requires <account>.";
                     break;
                 case "--list-passwords":
                     hasDisallowedAgentCommand = true;
@@ -265,7 +265,7 @@ public sealed record CliOptions(
                     if (TryTakeValue(out var accVal))
                         accountFilter = accVal;
                     else
-                        argError ??= $"Unknown or incomplete argument: {token}";
+                        argError ??= "--account requires <name>.";
                     break;
                 case "--include-conversations":
                     includeConversations = true;
@@ -286,7 +286,7 @@ public sealed record CliOptions(
                     }
                     else
                     {
-                        argError ??= $"Unknown or incomplete argument: {token}";
+                        argError ??= "--top requires a number.";
                     }
                     break;
                 case "--plan":
@@ -329,7 +329,7 @@ public sealed record CliOptions(
                     }
                     else
                     {
-                        argError ??= $"Unknown or incomplete argument: {token}";
+                        argError ??= "--min-age-days requires a number.";
                     }
                     break;
                 case "--offset":
@@ -342,7 +342,7 @@ public sealed record CliOptions(
                     }
                     else
                     {
-                        argError ??= $"Unknown or incomplete argument: {token}";
+                        argError ??= "--offset requires a number.";
                     }
                     break;
                 case "--min-count":
@@ -355,7 +355,7 @@ public sealed record CliOptions(
                     }
                     else
                     {
-                        argError ??= $"Unknown or incomplete argument: {token}";
+                        argError ??= "--min-count requires a number.";
                     }
                     break;
                 case "--unverdicted":
@@ -373,7 +373,7 @@ public sealed record CliOptions(
                     }
                     else
                     {
-                        argError ??= $"Unknown or incomplete argument: {token}";
+                        argError ??= "--sort requires count|recent.";
                     }
                     break;
                 case "--format":
@@ -385,7 +385,7 @@ public sealed record CliOptions(
                     }
                     else
                     {
-                        argError ??= $"Unknown or incomplete argument: {token}";
+                        argError ??= "--format requires table|md|json|compact.";
                     }
                     break;
                 case "--verdict":
@@ -397,7 +397,7 @@ public sealed record CliOptions(
                     }
                     else
                     {
-                        argError ??= $"Unknown or incomplete argument: {token}";
+                        argError ??= "--verdict requires keep|junk|unsure|mixed|none|agent|human.";
                     }
                     break;
                 case "--schema":
@@ -407,7 +407,7 @@ public sealed record CliOptions(
                     if (TryTakeValue(out var queryVal, allowEmptyInline: true))
                         query = queryVal;
                     else
-                        argError ??= $"Unknown or incomplete argument: {token}";
+                        argError ??= "--query requires a SQL query (values starting with '--' must use --query=...).";
                     break;
                 case "--rows":
                     if (TryTakeValue(out var rowsVal))
@@ -419,7 +419,7 @@ public sealed record CliOptions(
                     }
                     else
                     {
-                        argError ??= $"Unknown or incomplete argument: {token}";
+                        argError ??= "--rows requires a number.";
                     }
                     break;
                 case "--set-verdict":
