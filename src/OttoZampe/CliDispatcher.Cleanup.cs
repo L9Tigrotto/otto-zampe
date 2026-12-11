@@ -3,6 +3,11 @@ using OttoZampe;
 
 public static partial class CliDispatcher
 {
+    internal static string FormatNonDefaultConfigArg(string configPath) =>
+        ConfigLoader.IsNonDefaultConfigPath(configPath)
+            ? $" --config \"{TerminalText.SanitizeForTerminal(Path.GetFullPath(configPath))}\""
+            : "";
+
     private static int RunPlan(DispatchContext ctx)
     {
         var cli = ctx.Cli;
@@ -55,10 +60,11 @@ public static partial class CliDispatcher
                     ctx.Ui.WritePlanTable(planResult);
                     if (planResult.PlanId is not null)
                     {
+                        var configArg = FormatNonDefaultConfigArg(cli.ConfigPath);
                         foreach (var eligible in planResult.Accounts.Where(a => !a.Refused && a.TotalEligibleMessages > 0))
                         {
                             var quotedPlanAccount = TerminalText.SanitizeForTerminal(eligible.Account);
-                            ctx.Ui.WriteCommandHint("Next (dry run):", $"{SelfCommand()} --apply {planResult.PlanId} --account \"{quotedPlanAccount}\" --dry-run");
+                            ctx.Ui.WriteCommandHint("Next (dry run):", $"{SelfCommand()} --apply {planResult.PlanId} --account \"{quotedPlanAccount}\" --dry-run{configArg}");
                         }
                     }
                     break;
@@ -104,7 +110,8 @@ public static partial class CliDispatcher
         var applyClock = Stopwatch.StartNew();
         string? startedRunId = null;
         var quotedAccount = TerminalText.SanitizeForTerminal(matchedAccount.Name);
-        string FormatUndoCommand(string runId) => $"{SelfCommand()} --undo {runId} --account \"{quotedAccount}\"";
+        var configArg = FormatNonDefaultConfigArg(cli.ConfigPath);
+        string FormatUndoCommand(string runId) => $"{SelfCommand()} --undo {runId} --account \"{quotedAccount}\"{configArg}";
 
         try
         {

@@ -44,7 +44,7 @@ public class CliUxTests
             ["--plan", "--config", cfgPath], clock: () => NowUtc);
         Assert.Equal(0, planTableCode);
         Assert.Contains($"Next (dry run): {CliDispatcher.SelfCommand()} --apply plan-", planTableOut);
-        Assert.Contains("--account \"my account\" --dry-run", planTableOut);
+        Assert.Contains($"--account \"my account\" --dry-run --config \"{cfgPath}\"", planTableOut);
 
         // Incomplete-backfill refusal message uses SelfCommand() and preserves non-default --config.
         using (var incTmp = new TempDir("cleanup"))
@@ -98,7 +98,7 @@ public class CliUxTests
         Assert.Contains($"To undo: dotnet \"{expectedDll}\" --undo run-", applyOut);
         Assert.Equal($"dotnet \"{expectedDll}\"", CliDispatcher.SelfCommand());
         Assert.DoesNotContain("dotnet run --project src/OttoZampe -- --undo", applyOut);
-        Assert.Contains("--account \"my account\"", applyOut);
+        Assert.Contains($"--account \"my account\" --config \"{cfgPath}\"", applyOut);
         // Plain mode gains a throttled labelling line; no live widgets or ANSI codes.
         Assert.Contains("Labelling: 5/5", applyOut);
         Assert.Contains("Applied label 'OttoZampe/junk-", applyOut);
@@ -469,5 +469,15 @@ public class CliUxTests
         Assert.Equal(0, planWarnCode);
         Assert.Contains("Warning: --limit is ignored by --plan", planWarnErr);
         Assert.Contains("Warning: --include-conversations is ignored", planWarnErr);
+    }
+
+    [Fact]
+    public void FormatNonDefaultConfigArg_OmitsDefaultPath_AndResolvesNonDefaultToFullPath()
+    {
+        Assert.Equal("", CliDispatcher.FormatNonDefaultConfigArg("accounts.json"));
+
+        var relativeNonDefault = Path.Combine("..", "custom-accounts.json");
+        var expectedFull = Path.GetFullPath(relativeNonDefault);
+        Assert.Equal($" --config \"{expectedFull}\"", CliDispatcher.FormatNonDefaultConfigArg(relativeNonDefault));
     }
 }
