@@ -424,9 +424,9 @@ public sealed partial class ConsoleUi
 
     private static readonly (string Command, string? Options)[] UsageLines =
     [
-        ("", $"[--config accounts.json] [--account <name>] [--limit {CliOptions.DefaultScanLimit}] [--backfill] [--backfill-size {CliOptions.DefaultBackfillSize}] [--parallel N] [--include-conversations] [--plain] [--verbose]"),
+        ("[--scan]", $"[--config accounts.json] [--account <name>] [--limit {CliOptions.DefaultScanLimit}] [--backfill] [--backfill-size {CliOptions.DefaultBackfillSize}] [--parallel N] [--include-conversations] [--plain] [--verbose]"),
         ("--list-folders", "[--config accounts.json] [--account <name>] [--parallel N] [--plain] [--verbose]"),
-        ("--summary", $"[--config accounts.json] [--account <name>] [--top {CliOptions.DefaultEvidenceTop}] [--min-count {CliOptions.DefaultSummaryMinCount}] [--unsub-only] [--sort count|recent] [--verdict keep|junk|unsure|mixed|none|agent|human] [--format table|md|json|compact] [--include-conversations] [--plain]"),
+        ("--summary", $"[--config accounts.json] [--account <name>] [--top {CliOptions.DefaultEvidenceTop}] [--min-count {CliOptions.DefaultSummaryMinCount}] [--unsub-only] [--sort count|recent] [--unverdicted] [--verdict keep|junk|unsure|mixed|none|agent|human] [--format table|md|json|compact] [--include-conversations] [--plain]"),
         ("--evidence", $"[--config accounts.json] [--account <name>] [--top {CliOptions.DefaultEvidenceTop}] [--offset 0] [--min-count {CliOptions.DefaultEvidenceMinCount}] [--unverdicted] [--verdict keep|junk|unsure|mixed|none] [--format compact|json|table] [--plain]"),
         ("--schema", null),
         ("--query \"SELECT ...\"", $"[--config accounts.json] [--rows {CliOptions.DefaultQueryRows}] [--format compact|json|table] [--plain]"),
@@ -440,12 +440,14 @@ public sealed partial class ConsoleUi
         ("--delete-password <account>", "[--plain]"),
         ("--list-passwords", "[--config accounts.json] [--plain]"),
         ("--rebind-credentials", "[--config accounts.json] [--plain]"),
-        ("--help | -h", null)
+        ("--help | -h | -? | /?", null)
     ];
 
     private static readonly string[] UsageNotes =
     [
-        "--sender applies only to --apply; --approve and --overwrite-human apply only to --import-verdicts; --dry-run applies only to --import-verdicts and --apply.",
+        "--sender applies only to --apply; --approve and --overwrite-human apply only to --import-verdicts; --dry-run is only supported by --import-verdicts and --apply (other commands exit 1).",
+        "Every value flag also accepts --flag=value; repeating --account, --sender, --config, --apply, or --undo fails.",
+        "--backfill-size N implies --backfill; --backfill cannot be combined with other commands.",
         $"--limit caps newest messages per folder on a first scan (default {CliOptions.DefaultScanLimit}), or caps messages to label in --apply.",
         "--apply --dry-run still requires an interactive terminal and stored password because it fetches live IMAP metadata.",
         "--thorough-threads (apply only) checks every candidate thread with its own IMAP search instead of one search for mail newer than the plan; much slower."

@@ -23,7 +23,7 @@ Requires the .NET 10 SDK. Gmail needs 2-Step Verification and an app password (h
 dotnet publish src/OttoZampe -c Release -o dist
 Copy-Item accounts.example.json accounts.json   # then edit it
 dotnet dist\OttoZampe.dll --set-password main   # stores the app password, hidden input
-dotnet dist\OttoZampe.dll --config accounts.json --limit 20000
+dotnet dist\OttoZampe.dll --scan --limit 20000
 ```
 
 From the repo you can use `dotnet run --project src/OttoZampe -- <command>` instead of `dotnet dist\OttoZampe.dll <command>`.
@@ -32,15 +32,15 @@ From the repo you can use `dotnet run --project src/OttoZampe -- <command>` inst
 
 | Step | Command |
 |---|---|
-| Scan new mail | `--config accounts.json` |
-| Fill in older mail | `--config accounts.json --backfill --backfill-size 20000` |
+| Scan new mail | `--scan` |
+| Fill in older mail | `--scan --backfill-size 20000` |
 | See sender statistics | `--summary` or `--evidence --unverdicted --top 30` |
 | Import verdicts from a CSV | `--import-verdicts verdicts.csv --dry-run`, then without `--dry-run` |
 | Build a cleanup plan | `--plan` |
 | Check live state, label nothing | `--apply <plan_id> --account <name> --dry-run` |
 | Label the messages | `--apply <plan_id> --account <name>` |
 | Delete | In Gmail, open the label, select all, delete (Trash keeps it 30 days) |
-| Take a label back | `--undo <run_id> --account <name>` |
+| Take a label back | `--undo <run_id> [--account <name>]` |
 
 Start small: apply one sender with `--sender <address> --limit 20` and check the label in Gmail before a full run.
 

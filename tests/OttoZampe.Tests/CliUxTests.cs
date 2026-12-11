@@ -31,6 +31,10 @@ public class CliUxTests
         Assert.Equal(0, helpCode);
         Assert.Contains(CliDispatcher.SelfCommand(), helpText);
         Assert.DoesNotContain("dotnet run --project src/OttoZampe --", helpText);
+        Assert.Contains("[--scan]", helpText);
+        Assert.Contains("--help | -h | -? | /?", helpText);
+        Assert.Contains("--flag=value", helpText);
+        Assert.Contains("--backfill-size N implies --backfill", helpText);
         Assert.Contains("--sender applies only to --apply", helpText);
         Assert.Contains("--apply --dry-run still requires an interactive terminal", helpText);
 
