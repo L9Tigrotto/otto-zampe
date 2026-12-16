@@ -31,7 +31,7 @@ From the repo you can use `dotnet run --project src/OttoZampe -- <command>` inst
 To run it from any folder as `ottozampe <command>`, add this to your PowerShell profile (`notepad $PROFILE`), with your repo path:
 
 ```powershell
-$env:OTTOZAMPE_HOME = 'D:\Projects\otto-zampe'
+$env:OTTOZAMPE_HOME = 'C:\path\to\otto-zampe'
 function ottozampe { & "$env:OTTOZAMPE_HOME\dist\OttoZampe.exe" @args }
 ```
 

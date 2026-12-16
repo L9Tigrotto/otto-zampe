@@ -1,10 +1,13 @@
 # private data: never commit
 accounts.json
 cleanup-policy.json
+verdicts.csv
 state.db
 state.db-shm
 state.db-wal
 *.db
+*.db-shm
+*.db-wal
 reports/
 backups/
 

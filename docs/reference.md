@@ -38,7 +38,7 @@ Recommended Gmail config: `"folders": ["all"]` (add `"spam"` if you also want sp
 Without `--config`, the config is `accounts.json` in the current folder. Set `OTTOZAMPE_HOME` to the folder that holds `accounts.json` to run from any folder: commands without `--config` then use `OTTOZAMPE_HOME\accounts.json`, with `state.db` and `reports/` next to it. An explicit `--config` always wins. Commands that load the config print the non-default config warning with the resolved hosts, the same as a non-default `--config`. Agent mode already reads `state.db` from `OTTOZAMPE_HOME` (see [Using it with an AI agent](#using-it-with-an-ai-agent)).
 
 ```powershell
-$env:OTTOZAMPE_HOME = 'D:\Projects\otto-zampe'
+$env:OTTOZAMPE_HOME = 'C:\path\to\otto-zampe'
 ```
 
 ### Folder keywords and Gmail localization
